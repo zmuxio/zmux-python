@@ -62,13 +62,7 @@ pub(crate) fn config(value: &Bound<'_, PyAny>) -> PyResult<zmux::DatagramConfig>
     macro_rules! counts {
         ($($name:ident),* $(,)?) => {$(config.$name = field_count(stringify!($name), &value.getattr(stringify!($name))?)?;)*};
     }
-    counts!(
-        dedup_window,
-        send_bytes,
-        send_flow_queue,
-        send_flow_bytes,
-        replica_percent
-    );
+    counts!(dedup_window, send_bytes, send_flow_queue, replica_percent);
     let copy_limit = field_count("copy_limit", &value.getattr("copy_limit")?)?;
     config.copy_limit = NonZeroU8::new(copy_limit)
         .ok_or_else(|| PyValueError::new_err("copy_limit must be positive"))?;
@@ -97,7 +91,6 @@ pub(crate) fn defaults(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
         dedup_window,
         send_bytes,
         send_flow_queue,
-        send_flow_bytes,
         replica_percent,
         stream_receive_bytes,
         hold_packets,
@@ -177,6 +170,9 @@ pub(crate) fn stats<'py>(py: Python<'py>, s: &zmux::DatagramStats) -> PyResult<B
         s.duplicates_dropped,
         s.stale_dropped,
         drops(py, s.drops)?,
+        s.capsules_sent,
+        s.capsule_bytes_sent,
+        drops(py, s.capsules_dropped_send)?,
         replica_degradation(py, s.replica_degradation)?,
         dispatch(py, s.record)?,
         dispatch(py, s.native)?,

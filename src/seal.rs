@@ -65,7 +65,11 @@ where
         move |py| target.bind(py).call_method1(method, args(py)?),
         move |py, r| {
             r.and_then(|v| out(&v)).map_err(|e| {
-                let error = verify_err(py, &e);
+                let error = if method == "commit" {
+                    refusal_of(py, &e).unwrap_or_else(|| verify_err(py, &e))
+                } else {
+                    verify_err(py, &e)
+                };
                 if let Some(failure) = failure {
                     *lock(&failure) = Some(CallbackFailure::Verifier(e));
                 }
@@ -88,13 +92,31 @@ fn verify_err(py: Python<'_>, e: &PyErr) -> VerifyError {
     }
 }
 
+fn refusal_of(py: Python<'_>, error: &PyErr) -> Option<VerifyError> {
+    if !error
+        .matches(py, crate::err_type(py, "RefusalError"))
+        .ok()?
+    {
+        return None;
+    }
+    let value = error.value(py);
+    let code = crate::varint(value.getattr("code").ok()?.extract().ok()?).ok()?;
+    let reason = value.getattr("reason").ok()?.extract().ok()?;
+    Some(VerifyError::Refused(seal::RefusalError { code, reason }))
+}
+
+fn refusal_obj<'py>(py: Python<'py>, refusal: &seal::RefusalError) -> PyResult<Bound<'py, PyAny>> {
+    let kwargs = pyo3::types::PyDict::new(py);
+    kwargs.set_item("reason", &refusal.reason)?;
+    crate::err_type(py, "RefusalError").call((refusal.code.into_inner(),), Some(&kwargs))
+}
+
 /// A Python callback failure belonging to a single client establishment.
 enum CallbackFailure {
     Verifier(PyErr),
     AppData(PyErr),
 }
 
-// Rust's VerifyError carries text only and is currently shared by both hooks.
 // Keep the original Python value within the operation that owns the hooks.
 type ClientCallbackFailure = Arc<Mutex<Option<CallbackFailure>>>;
 
@@ -1026,10 +1048,9 @@ pub(crate) fn on_reject(f: Py<PyAny>, lp: LoopRef) -> zmux::proto::listener::OnR
                     .record_mode
                     .map(|m| record_mode_obj(py, m))
                     .transpose()?;
-                let error = info
-                    .error
-                    .source()
-                    .and_then(|cause| cause.downcast_ref::<seal::CredentialFailure>());
+                let source = info.error.source();
+                let error =
+                    source.and_then(|cause| cause.downcast_ref::<seal::CredentialFailure>());
                 let reason = match error.and_then(credential_reason) {
                     Some(reason @ ("proof" | "pq_auth_required")) => reason,
                     _ => info.reason,
@@ -1040,12 +1061,16 @@ pub(crate) fn on_reject(f: Py<PyAny>, lp: LoopRef) -> zmux::proto::listener::OnR
                         (info.reason == "credentials_failed")
                             .then(|| credentials_failed(None, None))
                     });
+                let error = match source.and_then(|cause| cause.downcast_ref::<VerifyError>()) {
+                    Some(VerifyError::Refused(refusal)) => Some(refusal_obj(py, refusal)?),
+                    _ => error.map(|e| e.into_value(py).into_any().into_bound(py)),
+                };
                 let i = types(py)?.getattr("RejectInfo")?.call1((
                     info.profile,
                     mode,
                     reason,
                     source_obj(info.source),
-                    error.map(|e| e.into_value(py)),
+                    error,
                 ))?;
                 f.call1((i,))
             },

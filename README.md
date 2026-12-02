@@ -100,6 +100,11 @@ port)` tuple of `str` and `int`. `Session.connect(pipe, config=...)`,
 | `HTTP3` | `dial_http3` | `connect_http3` | `serve_http3` | `Candidate.http3` |
 | `WEBTRANSPORT` | `dial_webtransport` | `connect_webtransport` | `serve_webtransport` | `Candidate.webtransport` |
 
+For raw QUIC, the default TLS ALPN is `qmux-02` and its draft-01 alias
+`qmux-01` is accepted. Use `zmux.next_protos()` to obtain that list, or
+pass a custom identifier and use the result as `TlsConfig(alpn=...)`.
+Use `h3` for zmux over HTTP/3 or WebTransport.
+
 TLS settings come from `TlsConfig` (PEM paths or bytes; clients default to
 the bundled web roots). `pipe_from_streams(reader, writer)` runs a session
 over any asyncio stream pair (slower: bytes pass through Python), and
@@ -157,6 +162,25 @@ await listener.serve_http("0.0.0.0", 8080, exchange=opts)  # server
 session = await zmux.connect_exchange("example.net", 8080, options=opts)  # client
 ```
 
+`Config(peer_quality=True)` (off by default) has both endpoints report their
+outbound deliveries and measure the ACK-timing queue delay of what they receive.
+`pipe.stats().receive_quality` then projects the receive direction as a
+`ReceiveQuality`: `rtt` and `queue_delay` (per inbound lane, over a sliding
+`Config(queue_delay_window=...)`, 30 s when 0) are measured here
+(`QualitySource.LOCAL`), `delivery`, `load` and `physical_loss` are the peer's
+report (`QualitySource.PEER`, aged out after `Config(peer_quality_max_age=...)`,
+60 s by default). Each is a `QualityObservation` with its `at` and
+`valid_until`; a value without a current observation is `None`, never zero.
+
+`await pipe.wait_first_rtt()` returns once the session committed the first
+protocol RTT sample of the pipe's send direction (a carrier RTT estimate or a
+QX_PING does not count) and keeps that result for every later call. Cancelling
+a wait ends only that wait. A receive-only pipe raises `zmux.PipeDirectionError`.
+After `zmux.establish` and `Session.connect`, `session.pipe(0)` is the bootstrap
+pipe; `ListenerConfig(on_pipe_attached=f)` calls `f(session, pipe)` for every
+bootstrap and Join the listener admitted (`handle_pipe` and the `serve_*`
+entries alike).
+
 The session can detect a stalled path earlier when another settled path
 shows recent delivery progress. `pipe.health().eligible_for_new_data` describes
 scheduling eligibility, while `send.can_carry` describes service. The
@@ -169,9 +193,12 @@ event identifies the installed binding, its predecessor and the target
 revision. The controller snapshot captures path health and directional
 coverage with the member table. A scheduling penalty on a path can leave
 coverage intact.
-Use `path.evidence(...)` to retain a snapshot observation and its original
-expiration in a `ReplaceIntent`. The controller checks that the evidence still
-applies when it uses it. Capacity events identify the originating binding
+Use `path.quality_reference(...)` to retain a snapshot observation and its
+original expiration in `ReplaceIntent(observations=...)`; the inbound direction
+(`direction=zmux.PipeHalf.INBOUND`) offers `current_rtt`, `delivery`, `load`,
+`queue_delay` (with its `lane`) and `peer_loss`. A reference tells its `source`,
+`direction`, `measurement`, `sampled_at` and `valid_until`. The controller
+checks that the observation still applies when it uses it. Capacity events identify the originating binding
 and batch. The controller snapshot reports opener and cleanup usage for
 the binding and the domain.
 `controller.open(target)` returns a session and its control handle. An
@@ -180,6 +207,26 @@ client and peer did not negotiate multipath.
 `CarrierCache.retry_metrics(...)` gives the candidate's ordinary and
 missing-direction retry timing. `control.release()` releases a binding
 and preserves confirmed coverage.
+
+`MemberQuota(..., affinity=QuotaAffinity())` keeps a quota on one carrier
+candidate at a time. `affinity=None` leaves it off. An unset `return_hold`
+means the default 10 minute hold before the quota returns to a better-ranked
+candidate. `ReturnHold.after(seconds)` (or a `timedelta`) sets the hold, and
+`ReturnHold.never()` turns automatic return off. Each anchor change publishes
+`QuotaCarrierChanged`, with its `cause` and, for a failover, the `blocker`.
+The controller snapshot's `affinity` gives each quota's anchor and return
+candidate. `affinity_switches` counts failovers, returns and removals.
+The shared quota-affinity scenario file is read by the three core
+implementations (Go, Rust and Java). The Python tests check only the binding
+mapping: the configuration, and that events, counters and snapshot fields
+reach Python correctly.
+A `CarrierCache` keeps at most `max_entries` keys (4096; `None`: no bound):
+past it the least recently used key that no attempt, recovery demand or
+healthy member holds is evicted and reads as never seen, and
+`cache.stats()` counts entries, pinned entries, evictions and imported rows
+skipped for the bound. `import_snapshot` takes at most `import_byte_limit`
+bytes (16 MiB) and `import_limit` rows (65536), else
+`CarrierCacheLimitError`; an import never evicts a resident key.
 
 A `ShapingProfileLimits` describes a sliding outbound overhead window
 with a minimum byte allowance, a parts-per-million allowance on proved
@@ -412,6 +459,14 @@ and items. Use `on_event` for committed hook replacements, pause acknowledgement
 and direction ends. Cancellation can
 leave already admitted inputs and forwarded prefixes in place.
 
+`on_progress` (on `splice`, `splice_packets` and the controlled forms)
+receives each direction's cumulative completion as a `SpliceProgress`, in
+order and never coalesced, and one `final` notification per direction that
+equals the result, before the splice returns. It runs on the event loop, so a
+slow callback stalls the splice; an exception is reported as unraisable and
+detaches the callback of that direction only (`on_event` follows the same
+rule).
+
 The direction's `Limiter` declares its maximum atomic grant as
 `max_burst_bytes` and reserves bytes for outgoing data. It uses
 `acquire(1, k)` for stream chunks, `acquire(n, n)` for complete capsules,
@@ -443,7 +498,12 @@ DATAGRAM capsule in its bytes, by `zmux.helpers.SendPolicy`
 context=0)` returns how it left (`zmux.helpers.Sent`), `recv()` a `Packet`
 or `None` once the peer called `close()`, and `async for` iterates the
 packets; `split()` gives a sender and a receiver for two tasks, `stats()` the
-counters. A cancelled send may already have submitted the packet. A locally
+counters. A send cancelled before its capsule was committed to the stream is
+withdrawn and sends nothing. `try_send(payload, context=0)` never waits: it
+returns `Sent.DATAGRAM`, `Sent.CAPSULE` or `Sent.CAPSULE_QUEUED`, and the
+queued packets and datagrams of a stream share
+`DatagramConfig.stream_receive_bytes` (512 KiB), dropping the oldest first;
+later drops are counted in `stats()`, never reported. A locally
 dropped original raises `DatagramDroppedError`, whose `reason` is a
 `DatagramDrop`. Packet framing errors sit under
 `zmux.PacketError`: `PacketTooLargeError` above `max_packet` (65535 by
@@ -518,6 +578,13 @@ WebTransport carriers) the connection is closed only after the zmux close was
 delivered or lingered, and with the same application code.
 
 ## Multipath and resume
+
+`PipeOptions(hold=True)` joins an attachment held, `Pipe.set_hold(True)` holds one for this end: it stays joined and
+probed and carries no traffic in either direction while either end holds it
+(`PipeStats.held`, `held_by`; the `PipeHold` event reports each change).
+Holding the last attachment that serves suspends the session, or closes it
+with `NO_VIABLE_PATH`; `NotNegotiatedError` when the peer did not negotiate
+hold.
 
 Give both ends `Config(max_pipes=8, pipe_auth=zmux.PipeAuth.psk(key).with_end_to_end())`
 (or `PipeAuth.exporter()` over TLS or QUIC; a first pipe from `establish`
@@ -630,6 +697,14 @@ pipe through `redial`; bound it with `asyncio.timeout(seconds)`.
 
 ## Admission
 
+`Config(before_active=...)` is called once for each pipe a session accepts,
+after its attachment and before its first active record, with an
+`ActivePoint`; the engine reads and writes nothing on that carrier until the
+hook returns, and an exception retires a Join or ends the session being
+accepted. `before_active_timeout` (10 s; `None`: unbounded) fires
+`point.cancel`; it never stops the wait. `Config(inbound_join=...)` receives
+one `InboundJoin` for each Join that passed `authorize_join`.
+
 `Listener.handle_pipe(pipe)` consumes the carrier on entry. Await it for
 bootstrap admission to the accept queue, join confirmation, lane attachment
 or refusal. A normal fallback return completes setup successfully; a callback error fails setup. The session owns
@@ -692,6 +767,11 @@ bounds every carrier before it enters a session.
 `max_pending_per_source` counts a source by its prefix, `source_prefix_v4`
 (1 to 32, default 32) for IPv4 and `source_prefix_v6` (1 to 128, default 64)
 for IPv6; a value outside its range raises `ValueError`.
+`ListenerConfig(max_unaccepted=...)` (1024; `None`: unlimited) bounds the
+sessions that finished establishing and wait for `accept()`; a session that
+finishes while the queue is full is refused with `CONNECTION_REFUSED`. Sessions
+still establishing and unclassified carriers do not count, and `accept()`
+frees its place before it returns.
 
 `listener.drain(reason)` refuses subsequent new sessions in the handshake.
 The client receives a `zmux.ConnectionRefusedError` carrying the reason bytes.

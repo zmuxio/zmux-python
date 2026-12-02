@@ -40,5 +40,11 @@ zmux\._types\.Auto
 zmux\._types\.Clear
 zmux\._types\.Inherit
 zmux\._types\.Staged
+zmux\._types\.DeliveryLoad
 zmux\._types\.PipeId
 zmux\._types\.SessionId
+
+# A PEP 695 generic NamedTuple: the runtime adds `__type_params__` and the
+# typing machinery's own `__class_getitem__`.
+zmux\._types\.QualityObservation\.__class_getitem__
+zmux\._types\.QualityObservation\.__type_params__

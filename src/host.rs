@@ -1,5 +1,6 @@
 //! Immutable host observations and record accounting.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use pyo3::exceptions::PyValueError;
@@ -14,8 +15,8 @@ pub(crate) fn at(py: Python<'_>, time: Option<Instant>) -> PyResult<Option<f64>>
 }
 
 pub(crate) fn instant(py: Python<'_>, name: &str, value: f64) -> PyResult<Instant> {
-    let now = Instant::now();
-    let anchor = monotonic(py, now)?;
+    let (now, nanos) = crate::monotonic_anchor(py)?;
+    let anchor = nanos as f64 / 1e9;
     let delta = seconds(name, (value - anchor).abs())?;
     let result = if value >= anchor {
         now.checked_add(delta)
@@ -44,39 +45,41 @@ fn source_obj<'py>(
     ))
 }
 
-fn source_of(value: &Bound<'_, PyAny>) -> PyResult<zmux::CarrierHalfSource> {
-    let mut source = zmux::CarrierHalfSource::default();
-    source.kind = value
+struct HalfAttribution {
+    kind: Option<zmux::CarrierKind>,
+    route: Option<Arc<str>>,
+}
+
+fn attribution_of(value: &Bound<'_, PyAny>) -> PyResult<HalfAttribution> {
+    let kind = value
         .getattr("kind")?
         .extract::<Option<String>>()?
         .as_deref()
         .map(crate::choice::kind)
         .transpose()?;
-    source.route = value
+    let route = value
         .getattr("route")?
         .extract::<Option<String>>()?
         .map(Into::into);
-    let connection = value.getattr("connection")?;
-    if !connection.is_none() {
-        return Err(PyValueError::new_err(
-            "only the carrier adapter can provide a connection identity",
-        ));
-    }
-    Ok(source)
+    Ok(HalfAttribution { kind, route })
 }
 
-pub(crate) fn sources_of(
+pub(crate) fn accounting_sources(
     send: Option<&Bound<'_, PyAny>>,
     receive: Option<&Bound<'_, PyAny>>,
-) -> PyResult<zmux::CarrierHalfSources> {
-    let mut sources = zmux::CarrierHalfSources::default();
-    if let Some(send) = send {
-        sources.send = source_of(send)?;
-    }
-    if let Some(receive) = receive {
-        sources.receive = source_of(receive)?;
-    }
-    Ok(sources)
+) -> PyResult<impl FnOnce(zmux::PipeIo) -> zmux::PipeIo> {
+    let send = send.map(attribution_of).transpose()?;
+    let receive = receive.map(attribution_of).transpose()?;
+    Ok(move |io: zmux::PipeIo| {
+        let mut sources = io.record_sources();
+        for (source, attribution) in [(&mut sources.send, send), (&mut sources.receive, receive)] {
+            if let Some(attribution) = attribution {
+                source.kind = attribution.kind;
+                source.route = attribution.route;
+            }
+        }
+        io.with_accounting_sources(sources)
+    })
 }
 
 pub(crate) fn join_authorization(
@@ -197,6 +200,74 @@ pub(crate) fn carrier_loss<'py>(
     ))
 }
 
+fn observation<'py, T>(
+    py: Python<'py>,
+    sample: &zmux::QualityObservation<T>,
+    value: impl FnOnce(&T) -> PyResult<Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyAny>> {
+    types(py)?.getattr("QualityObservation")?.call1((
+        crate::typed(py, "QualitySource", kind_of(&sample.source)),
+        monotonic(py, sample.at)?,
+        at(py, sample.valid_until)?,
+        value(&sample.value)?,
+    ))
+}
+
+fn observation_of<'py, T>(
+    py: Python<'py>,
+    sample: Option<&zmux::QualityObservation<T>>,
+    value: impl FnOnce(&T) -> PyResult<Bound<'py, PyAny>>,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    sample
+        .map(|sample| observation(py, sample, value))
+        .transpose()
+}
+
+pub(crate) fn receive_quality<'py>(
+    py: Python<'py>,
+    q: &zmux::ReceiveQuality,
+) -> PyResult<Bound<'py, PyAny>> {
+    let t = types(py)?;
+    let rtt = observation_of(py, q.rtt.as_ref(), |v| {
+        Ok(v.as_secs_f64().into_pyobject(py)?.into_any())
+    })?;
+    let queue_delay = PyTuple::new(
+        py,
+        q.queue_delay
+            .iter()
+            .map(|sample| {
+                observation(py, sample, |v| {
+                    t.getattr("ReceiveQueueDelay")?.call1((
+                        v.lane,
+                        v.delay.as_secs_f64(),
+                        dur(v.downlink),
+                    ))
+                })
+            })
+            .collect::<PyResult<Vec<_>>>()?,
+    )?;
+    let delivery = observation_of(py, q.delivery.as_ref(), |v| {
+        t.getattr("PeerDelivery")?
+            .call1((monotonic(py, v.start)?, v.bytes, v.bytes_per_second))
+    })?;
+    let load = observation_of(py, q.load.as_ref(), |v| {
+        Ok(kind_of(v).into_pyobject(py)?.into_any())
+    })?;
+    let physical_loss = observation_of(py, q.physical_loss.as_ref(), |v| {
+        t.getattr("PeerPhysicalLoss")?
+            .call1((v.connection.get(), v.batch_sequence, v.sent, v.lost))
+    })?;
+    t.getattr("ReceiveQuality")?.call1((
+        rtt,
+        queue_delay,
+        delivery,
+        load,
+        physical_loss,
+        q.accepted_delivered,
+        q.last_accepted_batch_sequence,
+    ))
+}
+
 fn half_totals<'py>(py: Python<'py>, totals: &[zmux::HalfTotals]) -> PyResult<Bound<'py, PyTuple>> {
     PyTuple::new(
         py,
@@ -211,7 +282,6 @@ fn half_totals<'py>(py: Python<'py>, totals: &[zmux::HalfTotals]) -> PyResult<Bo
                     t.retired_complete_record_bytes,
                     t.partial_bytes,
                     t.imprecise,
-                    t.source_overflow,
                 ))
             })
             .collect::<PyResult<Vec<_>>>()?,
@@ -294,7 +364,93 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<TestRevision>()?;
     #[cfg(feature = "test-hooks")]
     m.add_function(wrap_pyfunction!(with_backoff_jitter, m)?)?;
+    #[cfg(feature = "test-hooks")]
+    m.add_function(wrap_pyfunction!(path_samples, m)?)?;
     Ok(())
+}
+
+#[cfg(feature = "test-hooks")]
+fn observed<T>(
+    source: zmux::QualitySource,
+    at: Instant,
+    valid_until: Instant,
+    value: T,
+) -> zmux::QualityObservation<T> {
+    zmux::QualityObservation {
+        source,
+        at,
+        valid_until: Some(valid_until),
+        value,
+    }
+}
+
+/// Converts a path with scripted observations through the production binding.
+#[cfg(feature = "test-hooks")]
+#[pyfunction(name = "_path_samples")]
+fn path_samples<'py>(py: Python<'py>, session: &crate::Session) -> PyResult<Bound<'py, PyAny>> {
+    use std::time::Duration;
+
+    let mut stats = session
+        .0
+        .pipe_stats()
+        .into_iter()
+        .next()
+        .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("session has no path"))?;
+    let start = session.0.clock_domain().now();
+    let end = start + Duration::from_millis(250);
+    stats.ack_delivery = Some(zmux::AckDelivery {
+        start,
+        end,
+        delivered: 1024,
+        bytes_per_second: 4096,
+        load: zmux::DeliveryLoad::ApplicationLimited,
+        valid_for: Duration::from_secs(3),
+    });
+    let valid_until = end + Duration::from_secs(60);
+    let connection = zmux::CarrierConnId::new(&Arc::new(()));
+    let mut receive = zmux::ReceiveQuality::default();
+    receive.rtt = Some(observed(
+        zmux::QualitySource::Local,
+        end,
+        valid_until,
+        Duration::from_millis(20),
+    ));
+    receive.delivery = Some(observed(
+        zmux::QualitySource::Peer,
+        end,
+        valid_until,
+        zmux::PeerDelivery {
+            start,
+            bytes: 3000,
+            bytes_per_second: 12_000,
+        },
+    ));
+    receive.load = Some(observed(
+        zmux::QualitySource::Peer,
+        end,
+        valid_until,
+        zmux::DeliveryLoad::CreditLimited,
+    ));
+    receive.physical_loss = Some(observed(
+        zmux::QualitySource::Peer,
+        end,
+        valid_until,
+        zmux::PeerPhysicalLoss {
+            connection,
+            batch_sequence: 7,
+            sent: 100,
+            lost: 3,
+        },
+    ));
+    receive.accepted_delivered = (1 << 70) + 5;
+    receive.last_accepted_batch_sequence = 7;
+    stats.receive_quality = Some(receive);
+    stats.protocol_rtt = Some((end, Duration::from_millis(20), Duration::from_secs(4)));
+    stats.protocol_min_rtt = Some((start, Duration::from_millis(10), Duration::from_secs(5)));
+    let out = crate::stats_dict(py, &stats)?;
+    (out, monotonic(py, start)?, monotonic(py, end)?)
+        .into_pyobject(py)
+        .map(Bound::into_any)
 }
 
 /// Runs a synchronous test observation with a fixed jitter sample.

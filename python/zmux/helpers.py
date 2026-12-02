@@ -27,6 +27,7 @@ from ._types import (
     SpliceKind,
     SpliceLimits,
     SpliceMeta,
+    SpliceProgress,
     SpliceResult,
     SpliceRoute,
     SpliceSample,
@@ -84,6 +85,7 @@ __all__ = [
     "SpliceMeta",
     "SpliceMirror",
     "SplicePause",
+    "SpliceProgress",
     "SpliceReceipt",
     "SpliceResult",
     "SpliceRoute",
@@ -110,6 +112,7 @@ class _Options(TypedDict, total=False):
     b_to_a_datagrams: DatagramSendOptions | None
     max_packet_payload: int | None
     max_opaque_value: int | None
+    on_progress: Callable[[SpliceProgress], None] | None
 
 
 class _ControlledOptions(_Options, total=False):
@@ -132,6 +135,17 @@ def splice(
     the relay and ends both streams. A prefix may already have been forwarded.
     Set `a_to_b` and `b_to_a` to limit outgoing bytes. `chunk` is the
     maximum byte block (65536 by default). `abort` can end several relays.
+
+    `on_progress(progress)` observes each direction's completion: a
+    `SpliceProgress` with cumulative totals after every completion with a
+    nonzero increment, and one last (`final`) per direction whose totals are
+    the result's, delivered before this coroutine returns. Calls of a
+    direction come in order and are never coalesced. It runs synchronously
+    on the event loop, so a slow callback stalls the whole splice; keep it
+    to updating counters. An exception is reported as unraisable and detaches
+    the callback of that direction (that call and every later one, the
+    final included); the splice is unaffected. Setting it selects no other
+    path and changes no copy count.
     """
     _, run = _splice_start(a, b, packets=False, controlled=False, **options)
     return run
@@ -154,9 +168,7 @@ def splice_packets(
 def _controlled(
     a: _Stream, b: _Stream, *, packets: bool, **options: Unpack[_ControlledOptions]
 ) -> tuple[SpliceController, Coroutine[Any, Any, SpliceResult]]:
-    control, run = _splice_start(a, b, packets=packets, controlled=True, **options)
-    assert control is not None
-    return control, run
+    return _splice_start(a, b, packets=packets, controlled=True, **options)
 
 
 def controlled_splice(

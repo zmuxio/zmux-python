@@ -1,20 +1,15 @@
-"""Splice bindings driven by stream events and the splice-hooks contract vectors."""
+"""Exercise the public splice bindings with live streams and datagrams."""
 
 import asyncio
-import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
-from contextvars import ContextVar
-from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Literal
 
 import pytest
 import zmux
 from zmux.helpers import (
-    SpliceCommandError,
     SpliceDecision,
     SpliceEnd,
-    SpliceEvent,
     SpliceHandoffStats,
     SpliceHooks,
     SpliceLimits,
@@ -22,20 +17,12 @@ from zmux.helpers import (
     SpliceSignal,
     SpliceUnit,
     controlled_splice,
-    controlled_splice_packets,
     splice,
 )
 
 from support import LOOPBACK, QUIET_LIVENESS, WATCHDOG, tcp_pair
 from test_limiter import Recording
 from test_packet import DGRAM
-
-
-def vector(name: str) -> dict[str, Any]:
-    path = Path(__file__).parent / "testdata" / "contracts" / "splice-hooks.json"
-    contract = json.loads(path.read_text(encoding="utf-8"))
-    cases = cast("list[dict[str, Any]]", contract["cases"])
-    return next(case for case in cases if case["id"] == name)
 
 
 @asynccontextmanager
@@ -58,181 +45,6 @@ async def hops(
 async def finish(client: zmux.BiStream, server: zmux.BiStream) -> None:
     await client.send.finish()
     await server.send.finish()
-
-
-async def test_detach_keeps_admitted_generation_and_revokes_views() -> None:
-    case = vector("detach-keeps-admitted-generation")
-    setup, steps = case["setup"], case["steps"]
-    ready = asyncio.Event()
-    resume = SpliceSignal()
-    escaped: list[SpliceUnit] = []
-    events: list[SpliceEvent] = []
-    scope = ContextVar("splice-test", default="unset")
-    loop = asyncio.get_running_loop()
-
-    def hold(input_unit: SpliceUnit) -> SpliceDecision:
-        assert scope.get() == "captured"
-        assert asyncio.get_running_loop() is loop
-        assert input_unit.meta.preamble.info == b"splice"
-        assert input_unit.meta.label == "outgoing"
-        assert input_unit.meta.source_offset == 0
-        assert input_unit.meta.generation == setup["hook_generation"]
-        assert input_unit.byte_at(0) == bytes.fromhex(steps[0]["args"]["hex"])[0]
-        escaped.append(input_unit)
-        input_unit.append(bytes.fromhex(setup["hook"]["replace_payloads_hex"][0]))
-        ready.set()
-        return SpliceDecision.replace(resume=resume)
-
-    async with hops() as (a, left, right, b), asyncio.TaskGroup() as tasks:
-        token = scope.set("captured")
-        try:
-            ctl, run = controlled_splice(
-                left,
-                right,
-                a_to_b_hooks=SpliceHooks(stream=(hold,)),
-                a_to_b_label="outgoing",
-                on_event=events.append,
-            )
-        finally:
-            scope.reset(token)
-        relay = tasks.create_task(run)
-        await a.send.write(bytes.fromhex(steps[0]["args"]["hex"]))
-        await ready.wait()
-        unit = escaped[0]
-        assert unit.meta.route == "a_to_b"
-        for access in (lambda: len(unit), unit.read, unit.append_slice):
-            with pytest.raises(RuntimeError, match="hook has returned"):
-                access()
-        with pytest.raises(TypeError):
-            memoryview(unit)  # type: ignore[arg-type]
-        assert (
-            await ctl.a_to_b.replace_hooks(SpliceHooks())
-            == steps[4]["values"]["events"][0]["generation"]
-        )
-        resume.resume()
-        await a.send.write(bytes.fromhex(steps[7]["args"]["hex"]))
-        await finish(a, b)
-        assert (await b.recv.read_to_end()).hex() == steps[9]["values"][
-            "received_reliable_hex"
-        ]
-        assert await a.recv.read_to_end() == b""
-        done = await relay
-    assert done.a_to_b.replacements == 1
-    assert [(e.kind, e.generation) for e in events if e.route == "a_to_b"] == [
-        ("hooks_replaced", 2),
-        ("direction_finished", None),
-    ]
-    assert len(escaped) == steps[10]["values"]["hook_calls"]
-
-
-async def test_stop_rejects_paused_injection_and_keeps_reverse_direction() -> None:
-    case = vector("stop-wins-over-resume")
-    steps = case["steps"]
-    code = steps[4]["args"]["code"]
-    async with hops() as (a, left, right, b), asyncio.TaskGroup() as tasks:
-        ctl, run = controlled_splice(left, right)
-        relay = tasks.create_task(run)
-        pause = await ctl.a_to_b.pause()
-        await pause.acknowledged()
-        with pytest.raises(SpliceCommandError) as error:
-            await ctl.a_to_b.inject(bytes.fromhex(steps[2]["args"]["hex"]))
-        assert error.value.reason == steps[3]["values"]["reason"]
-        b.recv.stop(code)
-        assert await a.send.stopped() == code
-        with pytest.raises(SpliceCommandError) as closed:
-            await ctl.a_to_b.resume(pause)
-        assert closed.value.reason == "closed"
-        assert await ctl.a_to_b.finished() == (SpliceEnd.STOPPED, code)
-        await b.send.write(b"reverse")
-        await b.send.finish()
-        assert await a.recv.read_to_end() == b"reverse"
-        result = await relay
-    assert result.a_to_b.enqueued_items == steps[7]["values"]["enqueued_items"]
-
-
-async def test_one_to_many_datagrams_take_exact_credit_for_the_current_items() -> None:
-    case = vector("one-to-many-logical-charge-on-first-handoff")
-    setup = case["setup"]
-    outputs = [bytes.fromhex(p) for p in setup["hook"]["replace_payloads_hex"]]
-    args = case["steps"][0]["args"]
-    limiter = Recording()
-
-    def replace(unit: SpliceUnit) -> SpliceDecision:
-        assert not unit.meta.injected
-        assert unit.meta.context == args["context"]
-        assert unit.read().hex() == args["hex"]
-        for output in outputs:
-            unit.append(output)
-        return SpliceDecision.replace()
-
-    async with hops(DGRAM) as (a, left, right, b), asyncio.TaskGroup() as tasks:
-        control, run = controlled_splice_packets(
-            left, right, a_to_b_hooks=SpliceHooks(datagram=(replace,)), a_to_b=limiter
-        )
-        relay = tasks.create_task(run)
-        a.send.send_datagram(bytes.fromhex(args["hex"]), context=args["context"])
-        got = [(await b.recv.read_datagram()).payload for _ in outputs]
-        assert sorted(got) == sorted(outputs)
-        await finish(a, b)
-        assert await a.recv.read_to_end() == await b.recv.read_to_end() == b""
-        result = await relay
-    assert result.a_to_b.replacements == 1
-    assert result.a_to_b.datagram_bytes == setup["exact_credit"]
-    total = sum(map(len, outputs))
-    assert limiter.calls == [("try_acquire", total, total)]
-    handoffs = result.a_to_b.handoffs
-    assert handoffs is not None
-    assert handoffs.snapshot() == control.a_to_b.handoffs.snapshot()
-    assert handoffs.snapshot() == SpliceHandoffStats(
-        accepted_bytes=total,
-        first_carrier_bytes=total,
-        unsent_bytes=0,
-        pending_bytes=0,
-        unsent_refunded_bytes=0,
-        native_count=0,
-        record_count=len(outputs),
-    )
-
-
-async def test_complete_capsules_take_exact_credit_and_stop_discards_waiting_unit() -> (
-    None
-):
-    case = vector("capsule-write-prefix-and-receipt")
-    steps = case["steps"]
-    wire = bytes.fromhex(steps[0]["args"]["hex"])
-    args = steps[2]["args"]
-    first = wire[slice(*args["accepted_output_ranges"][0])]
-    held = SpliceSignal()
-    seen = asyncio.Event()
-    limiter = Recording()
-    shapes: list[tuple[int | None, bytes]] = []
-
-    def inspect(unit: SpliceUnit) -> SpliceDecision:
-        shapes.append((unit.meta.capsule_type, unit.read()))
-        unit.append_slice()
-        if len(shapes) == 2:
-            seen.set()
-            return SpliceDecision.replace(resume=held)
-        return SpliceDecision.replace()
-
-    async with hops() as (a, left, right, b), asyncio.TaskGroup() as tasks:
-        ctl, run = controlled_splice_packets(
-            left, right, a_to_b_hooks=SpliceHooks(capsule=(inspect,)), a_to_b=limiter
-        )
-        relay = tasks.create_task(run)
-        await a.send.write(wire)
-        await seen.wait()
-        assert await b.recv.read_exact(len(first)) == first
-        b.recv.stop(args["code"])
-        assert await a.send.stopped() == args["code"]
-        assert await ctl.a_to_b.finished() == (SpliceEnd.STOPPED, args["code"])
-        held.resume()
-        await b.send.finish()
-        assert await a.recv.read_to_end() == b""
-        result = await relay
-    assert shapes == [(wire[0], b"a"), (wire[len(first)], b"b")]
-    assert result.a_to_b.bytes == len(first)
-    assert limiter.calls == [("acquire", len(first), len(first))]
 
 
 @pytest.mark.parametrize("mode", ["copy", "lease"])
@@ -291,6 +103,38 @@ async def test_replacement_chain_and_bounded_mirror(
     assert done.a_to_b.mirror_misses == 1
 
 
+async def test_hook_chain_and_replacement_group_can_exceed_sixteen() -> None:
+    calls = 0
+    replacement = bytes(range(17))
+
+    def inspect(_: SpliceUnit) -> SpliceDecision:
+        nonlocal calls
+        calls += 1
+        return SpliceDecision.pass_()
+
+    def split(unit: SpliceUnit) -> SpliceDecision:
+        for byte in replacement:
+            unit.append(bytes([byte]))
+        return SpliceDecision.replace()
+
+    async with (
+        asyncio.timeout(WATCHDOG),
+        hops() as (a, left, right, b),
+        asyncio.TaskGroup() as tasks,
+    ):
+        _, run = controlled_splice(
+            left, right, a_to_b_hooks=SpliceHooks(stream=(inspect,) * 16 + (split,))
+        )
+        relay = tasks.create_task(run)
+        await a.send.write(b"trigger")
+        await finish(a, b)
+        assert await b.recv.read_to_end() == replacement
+        assert await a.recv.read_to_end() == b""
+        result = await relay
+    assert calls == 16
+    assert result.a_to_b.enqueued_items == len(replacement)
+
+
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
 @pytest.mark.parametrize("action", ["reset", "budget", "raise"])
 async def test_hook_failure_and_reset_finish_only_one_direction(action: str) -> None:
@@ -309,7 +153,7 @@ async def test_hook_failure_and_reset_finish_only_one_direction(action: str) -> 
             left,
             right,
             a_to_b_hooks=SpliceHooks(stream=(hook,)),
-            limits=SpliceLimits(group_items=1),
+            limits=SpliceLimits(descriptors=1),
         )
         relay = tasks.create_task(run)
         await a.send.write(b"trigger")

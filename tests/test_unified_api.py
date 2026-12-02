@@ -292,8 +292,8 @@ def test_backoff_is_one_top_level_type() -> None:
         with pytest.raises(ValueError):
             zmux.CarrierCache(backoff=bad)
         with pytest.raises(ValueError):
-            zmux.ExchangeOptions(backoff=bad, unauthenticated=True)
-    zmux.ExchangeOptions(backoff=zmux.Backoff(0.01, max=1.0), unauthenticated=True)
+            zmux.ExchangeOptions(backoff=bad, psk=b"k" * 32)
+    zmux.ExchangeOptions(backoff=zmux.Backoff(0.01, max=1.0), psk=b"k" * 32)
 
 
 def test_listener_takes_its_configuration_as_a_dataclass() -> None:

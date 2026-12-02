@@ -1,19 +1,26 @@
 //! Test-only carrier observation and access to the FINAL matrix fixture seams.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::num::NonZeroU64;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker, ready};
 
+use bytes::Bytes;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
-use zmux::proto::frame::{Frame, Gates};
+use zmux::adapter::{ChannelReceiver, ChannelRegistration, DatagramChannel, DatagramChannelPrefix};
+use zmux::proto::frame::{DatagramChannelKind, Frame, Gates, channel};
+use zmux::proto::ident::SESSION_PREFIX;
 use zmux::proto::params::ZMUX_MAX_RECORD_SIZE;
+use zmux::proto::payload::Flow;
 use zmux::proto::record::{Event, Framing, RecordReader};
 use zmux::proto::seal::{self, Suite, join};
 
@@ -23,9 +30,54 @@ use crate::{Listener, PipeIo, Session, future_into_py, host_port, io_err, lock, 
 #[derive(Clone, Copy)]
 enum Phase {
     Hello,
+    ReplyOrParameters,
     Reply,
     Confirm,
     Records,
+}
+
+// Retain wire order independently of the application delivery queue.
+enum Traffic {
+    Stream {
+        id: u64,
+        end: u64,
+    },
+    Datagram {
+        sequence: u64,
+        width: usize,
+        stream: Option<u64>,
+    },
+}
+
+impl Traffic {
+    fn observation(&self) -> (&'static str, Option<u64>, u64, usize) {
+        match *self {
+            Self::Stream { id, end } => ("stream", Some(id), end, 0),
+            Self::Datagram {
+                sequence,
+                width,
+                stream,
+            } => ("datagram", stream, sequence, width),
+        }
+    }
+}
+
+// Discard the acceptor's provisional parameters before a bidirectional Join Reply.
+fn provisional_parameters(bytes: &[u8]) -> Result<usize, seal::Error> {
+    let (size, width) = zmux::proto::varint::decode(bytes).ok_or(seal::Error::Incomplete {
+        need: bytes.len() + 1,
+    })?;
+    let body = &bytes[width..];
+    let size = usize::try_from(size).map_err(|_| seal::Error::TooLarge)?;
+    if !(SESSION_PREFIX.len()..=ZMUX_MAX_RECORD_SIZE as usize).contains(&size)
+        || !SESSION_PREFIX.starts_with(&body[..body.len().min(SESSION_PREFIX.len())])
+    {
+        return Err(seal::Error::Malformed);
+    }
+    if body.len() < size {
+        return Err(seal::Error::Incomplete { need: size + width });
+    }
+    Ok(size + width)
 }
 
 struct Direction {
@@ -39,7 +91,11 @@ struct Direction {
     acks: BTreeMap<u64, u64>,
     streams: BTreeMap<u64, bool>,
     padding: usize,
-    datagrams: usize,
+    datagrams: Vec<u64>,
+    native: Vec<u64>,
+    ack_time: bool,
+    traffic: Vec<Traffic>,
+    datagram_acks: BTreeMap<(u64, DatagramChannelKind), Vec<(u64, u64)>>,
 }
 
 impl Direction {
@@ -55,7 +111,11 @@ impl Direction {
             acks: BTreeMap::new(),
             streams: BTreeMap::new(),
             padding: 0,
-            datagrams: 0,
+            datagrams: Vec::new(),
+            native: Vec::new(),
+            ack_time: false,
+            traffic: Vec::new(),
+            datagram_acks: BTreeMap::new(),
         }
     }
 
@@ -64,12 +124,18 @@ impl Direction {
         let (next, used) = match self.phase {
             Phase::Hello => {
                 let hello = join::JoinHello::parse(framing, bytes)?;
-                if hello.mode() != zmux::RecordMode::Trusted {
-                    return Err(seal::Error::BadFlags);
-                }
-                (Phase::Confirm, hello.consumed())
+                let phase = match hello.mode() {
+                    zmux::RecordMode::Trusted => Phase::Confirm,
+                    zmux::RecordMode::Bound => Phase::Records,
+                    _ => return Err(seal::Error::BadFlags),
+                };
+                (phase, hello.consumed())
             }
-            Phase::Reply => {
+            Phase::ReplyOrParameters if bytes.first() != Some(&join::REPLY_TYPE) => {
+                let used = provisional_parameters(bytes)?;
+                (Phase::Reply, used)
+            }
+            Phase::ReplyOrParameters | Phase::Reply => {
                 let suite = Suite::from_value(1).expect("mandatory AES suite");
                 let (_, _, used) = join::parse_reply(suite, framing, bytes)?;
                 (Phase::Records, used)
@@ -84,9 +150,9 @@ impl Direction {
         Ok(used)
     }
 
-    fn observe(&mut self, bytes: &[u8]) -> Result<(), String> {
+    fn observe(&mut self, bytes: &[u8], peer_ack_time: bool) -> Result<(), String> {
         if matches!(self.phase, Phase::Records) {
-            return self.observe_records(bytes);
+            return self.observe_records(bytes, peer_ack_time);
         }
         // Join units on the trusted byte stream precede its ordinary records.
         let mut pending = std::mem::take(&mut self.handshake);
@@ -102,19 +168,32 @@ impl Direction {
                 Err(err) => return Err(err.to_string()),
             }
         }
-        self.observe_records(bytes)
+        self.observe_records(bytes, peer_ack_time)
     }
 
-    fn observe_records(&mut self, mut bytes: &[u8]) -> Result<(), String> {
-        while let Some(event) = self
-            .records
-            .read(&mut bytes, &Gates::ALL)
-            .map_err(|e| e.to_string())?
-        {
+    fn observe_records(&mut self, mut bytes: &[u8], peer_ack_time: bool) -> Result<(), String> {
+        loop {
+            let gates = Gates {
+                ack_time: self.ack_time && peer_ack_time,
+                ..Gates::ALL
+            };
+            let Some(event) = self
+                .records
+                .read(&mut bytes, &gates)
+                .map_err(|e| e.to_string())?
+            else {
+                break;
+            };
             match event {
                 Event::Frame(frame) => {
                     self.eliciting |= frame.is_ack_eliciting();
                     match frame {
+                        Frame::TransportParameters(params) => {
+                            self.ack_time = params
+                                .parameters()
+                                .map_err(|e| e.to_string())?
+                                .zmux_ack_time;
+                        }
                         Frame::PipePing => self.probe = true,
                         Frame::PipeAck(ack) => {
                             for entry in ack.entries().filter(|entry| entry.lane == 0) {
@@ -124,9 +203,34 @@ impl Direction {
                         }
                         Frame::Stream(stream) => {
                             *self.streams.entry(stream.stream_id).or_default() |= stream.fin;
+                            self.traffic.push(Traffic::Stream {
+                                id: stream.stream_id,
+                                end: stream.offset + stream.data.len() as u64,
+                            });
                         }
                         Frame::Padding(padding) => self.padding += padding.len,
-                        Frame::Datagram(_) => self.datagrams += 1,
+                        Frame::Datagram(datagram) => {
+                            let (sequence, width) =
+                                zmux::proto::varint::decode(datagram.data).unwrap_or((0, 0));
+                            self.datagrams.push(sequence);
+                            // Plain QMux DATAGRAM data is opaque. Only the count
+                            // is used for that family.
+                            if let Ok((_, flow, _)) = datagram.sequenced() {
+                                self.traffic.push(Traffic::Datagram {
+                                    sequence,
+                                    width,
+                                    stream: match flow {
+                                        Flow::Session => None,
+                                        Flow::Stream { stream_id, .. } => Some(stream_id),
+                                    },
+                                });
+                            }
+                        }
+                        Frame::DatagramAck(ack) => self
+                            .datagram_acks
+                            .entry((ack.pipe, ack.channel))
+                            .or_default()
+                            .extend(ack.ranges()),
                         _ => {}
                     }
                 }
@@ -160,6 +264,8 @@ struct State {
 struct Wire {
     state: Arc<Mutex<State>>,
     revision: watch::Sender<u64>,
+    ack_time: Arc<AtomicBool>,
+    join: bool,
 }
 
 type Observation = (
@@ -179,8 +285,8 @@ impl Wire {
     fn new(join: bool, client: bool, signal: Option<&Self>) -> Self {
         let (sent, received) = match (join, client) {
             (false, _) => (Phase::Records, Phase::Records),
-            (true, true) => (Phase::Hello, Phase::Reply),
-            (true, false) => (Phase::Reply, Phase::Hello),
+            (true, true) => (Phase::Hello, Phase::ReplyOrParameters),
+            (true, false) => (Phase::ReplyOrParameters, Phase::Hello),
         };
         Self {
             state: Arc::new(Mutex::new(State {
@@ -192,6 +298,11 @@ impl Wire {
                 write_held: false,
                 writer: None,
             })),
+            ack_time: signal.map_or_else(
+                || Arc::new(AtomicBool::new(false)),
+                |wire| wire.ack_time.clone(),
+            ),
+            join,
             revision: signal.map_or_else(|| watch::Sender::new(0), |wire| wire.revision.clone()),
         }
     }
@@ -225,9 +336,58 @@ impl Wire {
             state.received.acks.clone(),
             state.sent.streams.clone(),
             state.sent.padding,
-            state.sent.datagrams,
-            state.received.datagrams,
+            state.sent.datagrams.len(),
+            state.received.datagrams.len(),
         ))
+    }
+
+    /// Reports the outbound STREAM and DATAGRAM frames in handoff order.
+    fn traffic(&self) -> Vec<(&'static str, Option<u64>, u64, usize)> {
+        lock(&self.state)
+            .sent
+            .traffic
+            .iter()
+            .map(Traffic::observation)
+            .collect()
+    }
+
+    /// Reports real record `DATAGRAM_ACK` ranges by direction and original pipe.
+    #[pyo3(signature = (sent, *, native=false))]
+    fn datagram_acks(&self, sent: bool, native: bool) -> BTreeMap<u64, Vec<(u64, u64)>> {
+        let state = lock(&self.state);
+        let direction = if sent { &state.sent } else { &state.received };
+        let kind = if native {
+            DatagramChannelKind::Native
+        } else {
+            DatagramChannelKind::Record
+        };
+        direction
+            .datagram_acks
+            .iter()
+            .filter(|((_, channel), _)| *channel == kind)
+            .map(|((pipe, _), ranges)| (*pipe, ranges.clone()))
+            .collect()
+    }
+
+    /// Reads the actual datagram sequences on the selected carrier and direction.
+    #[pyo3(signature = (sent, *, native=false))]
+    fn datagram_sequences(&self, sent: bool, native: bool) -> Vec<u64> {
+        let state = lock(&self.state);
+        let direction = if sent { &state.sent } else { &state.received };
+        if native {
+            direction.native.clone()
+        } else {
+            direction.datagrams.clone()
+        }
+    }
+
+    /// Complete record positions before the native-only data exchange.
+    fn record_positions(&self) -> (u64, u64) {
+        let state = lock(&self.state);
+        (
+            state.sent.records.position(),
+            state.received.records.position(),
+        )
     }
 
     /// Holds or releases reads and returns the last complete inbound record position.
@@ -263,22 +423,95 @@ impl Wire {
             return;
         }
         if state.error.is_none() {
-            let direction = if sent {
-                &mut state.sent
+            let (direction, other) = if sent {
+                (&mut state.sent, state.received.ack_time)
             } else {
-                &mut state.received
+                (&mut state.received, state.sent.ack_time)
             };
-            state.error = direction.observe(bytes).err();
+            let joined = self.join && self.ack_time.load(Ordering::Relaxed);
+            direction.ack_time |= joined;
+            state.error = direction.observe(bytes, other || joined).err();
+            if !self.join {
+                self.ack_time.store(
+                    state.sent.ack_time && state.received.ack_time,
+                    Ordering::Relaxed,
+                );
+            }
         }
         self.revision.send_modify(|revision| *revision += 1);
     }
 
-    async fn pipe(self, socket: TcpStream) -> PyResult<PipeIo> {
-        let pipe = zmux::PipeIo::from_tcp(socket)
+    fn observe_native(&self, sent: bool, frame: &[u8]) {
+        let mut state = lock(&self.state);
+        if state.error.is_none() {
+            match channel::decode_frame(frame, &Gates::ALL, true)
+                .and_then(|frame| frame.sequenced())
+            {
+                Ok((sequence, _, _)) => {
+                    if sent {
+                        &mut state.sent
+                    } else {
+                        &mut state.received
+                    }
+                    .native
+                    .push(sequence);
+                }
+                Err(error) => state.error = Some(error.to_string()),
+            }
+        }
+        self.revision.send_modify(|revision| *revision += 1);
+    }
+
+    async fn pipe(self, pipe: zmux::PipeIo) -> PyResult<PipeIo> {
+        let wire = self.clone();
+        let pipe = zmux::test_hooks::tap_datagram_channel(pipe, |inner| {
+            Arc::new(NativeTap { inner, wire })
+        });
+        let pipe = pipe
             .wrap(|inner| async move { Ok(Tap { inner, wire: self }) })
             .await
             .map_err(io_err)?;
         Ok(PipeIo::wrap(pipe))
+    }
+}
+
+struct NativeTap {
+    inner: Arc<dyn DatagramChannel>,
+    wire: Wire,
+}
+
+impl DatagramChannel for NativeTap {
+    fn channel_prefix(&self) -> DatagramChannelPrefix {
+        self.inner.channel_prefix()
+    }
+
+    fn datagram_capacity(&self) -> (usize, usize) {
+        self.inner.datagram_capacity()
+    }
+
+    fn capacity_changed(&self) -> Option<Pin<Box<dyn Future<Output = ()> + Send + '_>>> {
+        self.inner.capacity_changed()
+    }
+
+    fn send(&self, bytes: Bytes) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+        Box::pin(async move {
+            self.inner.send(bytes.clone()).await?;
+            let frame = if self.channel_prefix().id().is_some() {
+                channel::split(&bytes).map_or(&[][..], |(_, frame)| frame)
+            } else {
+                &bytes
+            };
+            self.wire.observe_native(true, frame);
+            Ok(())
+        })
+    }
+
+    fn receive(&self, receiver: ChannelReceiver) -> ChannelRegistration {
+        let wire = self.wire.clone();
+        self.inner.receive(ChannelReceiver::new(move |frame| {
+            wire.observe_native(false, &frame);
+            receiver.deliver(frame);
+        }))
     }
 }
 
@@ -362,7 +595,10 @@ impl Tcp {
         let (tcp, wire) = (self.0.clone(), wire.clone());
         future_into_py(py, async move {
             let (socket, peer) = tcp.accept().await.map_err(io_err)?;
-            Ok((wire.pipe(socket).await?, host_port(peer)))
+            Ok((
+                wire.pipe(zmux::PipeIo::from_tcp(socket)).await?,
+                host_port(peer),
+            ))
         })
     }
 
@@ -430,9 +666,31 @@ fn matrix_dial_tcp<'py>(
     let address: SocketAddr = address.parse().map_err(value_err)?;
     let wire = wire.clone();
     future_into_py(py, async move {
-        wire.pipe(TcpStream::connect(address).await.map_err(io_err)?)
-            .await
+        wire.pipe(zmux::PipeIo::from_tcp(
+            TcpStream::connect(address).await.map_err(io_err)?,
+        ))
+        .await
     })
+}
+
+/// Installs the same observer on a production adapter's carrier.
+#[pyfunction(name = "_matrix_tap_pipe")]
+#[pyo3(signature = (pipe, *, wire))]
+fn matrix_tap_pipe<'py>(
+    py: Python<'py>,
+    pipe: &PipeIo,
+    wire: &Wire,
+) -> PyResult<Bound<'py, PyAny>> {
+    let pipe = pipe.take()?;
+    let wire = wire.clone();
+    future_into_py(py, wire.pipe(pipe))
+}
+
+#[pyfunction(name = "_matrix_setup_end")]
+#[pyo3(signature = (session, *, pipes))]
+fn matrix_setup_end(session: &Session, pipes: Vec<u64>) -> Option<Vec<u64>> {
+    let pipes: Vec<_> = pipes.into_iter().map(zmux::PipeId::new).collect();
+    zmux::test_hooks::reliable_setup_end(&session.0, &pipes)
 }
 
 /// Writes whole messages before returning the carrier for its next operation.
@@ -512,8 +770,45 @@ fn matrix_fire_timers(session: &Session) {
     zmux::test_hooks::fire_session_timers(&session.0);
 }
 
+#[pyfunction(name = "_matrix_seed_sequence")]
+#[pyo3(signature = (session, *, sequence))]
+fn matrix_seed_sequence(session: &Session, sequence: u64) {
+    zmux::test_hooks::seed_datagram_sequence(&session.0, sequence);
+}
+
+#[pyfunction(name = "_matrix_expire_blocked")]
+#[pyo3(signature = (session, *, pipes))]
+fn matrix_expire_blocked(session: &Session, pipes: Vec<u64>) -> PyResult<(u64, bool)> {
+    let pipes: Vec<_> = pipes.into_iter().map(zmux::PipeId::new).collect();
+    zmux::test_hooks::expire_blocked_datagram(&session.0, &pipes).map_err(PyValueError::new_err)
+}
+
+#[pyfunction(name = "_matrix_pipe_writability")]
+#[pyo3(signature = (session, *, pipes, writable))]
+fn matrix_pipe_writability(session: &Session, pipes: Vec<u64>, writable: bool) {
+    let pipes: Vec<_> = pipes.into_iter().map(zmux::PipeId::new).collect();
+    zmux::test_hooks::fixture_pipe_writability(&session.0, &pipes, writable);
+}
+
+#[pyfunction(name = "_matrix_replica_domain")]
+#[pyo3(signature = (session, *, pipe, domain))]
+fn matrix_replica_domain(session: &Session, pipe: u64, domain: NonZeroU64) -> PyResult<()> {
+    session
+        .0
+        .pipe(zmux::PipeId::new(pipe))
+        .ok_or_else(|| PyValueError::new_err("missing replica domain pipe"))?
+        .set_replica_domain(Some(domain))
+        .map_err(value_err)
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Wire>()?;
+    m.add_function(wrap_pyfunction!(matrix_tap_pipe, m)?)?;
+    m.add_function(wrap_pyfunction!(matrix_setup_end, m)?)?;
+    m.add_function(wrap_pyfunction!(matrix_seed_sequence, m)?)?;
+    m.add_function(wrap_pyfunction!(matrix_expire_blocked, m)?)?;
+    m.add_function(wrap_pyfunction!(matrix_pipe_writability, m)?)?;
+    m.add_function(wrap_pyfunction!(matrix_replica_domain, m)?)?;
     m.add_class::<Tcp>()?;
     m.add_class::<Upgrade>()?;
     m.add_function(wrap_pyfunction!(matrix_dial_tcp, m)?)?;

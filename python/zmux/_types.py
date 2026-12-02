@@ -8,6 +8,7 @@ import logging
 import math
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -16,13 +17,14 @@ from typing import (
     Literal,
     NamedTuple,
     NewType,
+    NotRequired,
     Protocol,
     TypedDict,
     runtime_checkable,
 )
 
 from . import _zmux
-from ._errors import CredentialsFailedError
+from ._errors import CredentialsFailedError, RefusalError
 
 if TYPE_CHECKING:
     from ._zmux import (
@@ -483,7 +485,7 @@ SessionCrypto.LOCAL = SessionCrypto(
 
 @dataclass(frozen=True, slots=True)
 class RejectInfo:
-    """An unauthenticated carrier that was refused: `profile` is 2 for a join and `None`
+    """A carrier refused during admission: `profile` is 2 for a join and `None`
     when its first bytes named none. `reason` is the local reason, which the peer never
     sees. A secure carrier server's judgement of the client gives `"credentials_failed"`
     (its verifier rejected the client), `"proof"` (a required proof is missing or wrong)
@@ -491,13 +493,14 @@ class RejectInfo:
     `"auth"` is for a failed AEAD or Confirm only. A verifier that could not decide
     closes the carrier without an `on_reject` call. Other reasons are an error class of
     the handshake or the refusal's name, for example `"unknown_locator"`.
-    `error` carries the credential failure for verifier, proof and PQ refusals."""
+    `error` carries the credential failure for verifier, proof and PQ refusals,
+    or the application refusal for a gate commit."""
 
     profile: int | None
     record_mode: RecordMode | None
     reason: str
     source: tuple[str, int] | None
-    error: CredentialsFailedError | None = None
+    error: CredentialsFailedError | RefusalError | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -676,20 +679,176 @@ class CarrierSample:
     """The measured pair, or None when the provider cannot supply it."""
 
 
+class ProtocolRtt(NamedTuple):
+    """Local protocol RTT sample with monotonic time and durations in seconds."""
+
+    sampled_at: float
+    value: float
+    valid_for: float
+
+
+type DeliveryLoad = Literal[
+    "Backlogged",
+    "ApplicationLimited",
+    "CreditLimited",
+    "LocallyLimited",
+    "Unknown",
+]
+"""How much of an ACK interval's limits the sender could establish:
+`Backlogged` a credited, queued byte was available to the unrestricted pipe
+throughout; `ApplicationLimited` the delivery interval was limited by the
+sender's data; `CreditLimited` the peer's receive credit constrained it;
+`LocallyLimited` shaping or another local limit did; `Unknown` at least one
+of credit, shaping, backlog or scheduling share was unproven."""
+
+
+class AckDelivery(NamedTuple):
+    """Outbound ACK interval, with monotonic times and validity in seconds."""
+
+    start: float
+    end: float
+    delivered: int
+    bytes_per_second: int
+    load: DeliveryLoad
+    valid_for: float
+
+
+class QualitySource(_Enum):
+    """Where a directional quality observation comes from: measured by this
+    endpoint (`LOCAL`) or reported by the peer (`PEER`)."""
+
+    LOCAL = "Local"
+    PEER = "Peer"
+
+
+class QualityObservation[T](NamedTuple):
+    """A directional quality value with its origin and original validity."""
+
+    source: QualitySource
+    at: float
+    """Monotonic time of the observation (the end of the interval, for a
+    delivery)."""
+    valid_until: float | None
+    """Exclusive end of validity in monotonic seconds; `None` when the clock
+    cannot represent it."""
+    value: T
+
+
+class PeerDelivery(NamedTuple):
+    """Delivery on a receive direction as reported by the peer."""
+
+    start: float
+    """Monotonic start of the reconstructed interval."""
+    bytes: int
+    """Delivered zmux bytes."""
+    bytes_per_second: int
+
+
+class PeerPhysicalLoss(NamedTuple):
+    """Physical loss the peer reported for the carrier connection of a
+    receive direction."""
+
+    connection: int
+    """The process-local identity of the carrier connection
+    (`CarrierLoss.connection`)."""
+    batch_sequence: int
+    """The report batch that held it, shared by the attachments of the
+    connection."""
+    sent: int
+    lost: int
+
+    @property
+    def rate(self) -> float | None:
+        """`lost / sent`; `None` when the peer reported zero sent units."""
+        return self.lost / self.sent if self.sent else None
+
+
+class ReceiveQueueDelay(NamedTuple):
+    """Relative delay on one ordered inbound lane."""
+
+    lane: int
+    delay: float
+    """Seconds above the minimum of the window."""
+    downlink: float | None
+    """Absolute downlink estimate in seconds (half the protocol SRTT at the
+    window minimum plus `delay`); `None` when that minimum has no measured
+    RTT."""
+
+
+@dataclass(frozen=True, slots=True)
+class ReceiveQuality:
+    """Quality projected on an attachment's receive direction
+    (`PipeStats.receive_quality`). `rtt` and `queue_delay` are measured here
+    (`QualitySource.LOCAL`); `delivery`, `load` and `physical_loss` are the
+    peer's report (`QualitySource.PEER`). A field without a current
+    observation is `None` (or empty), never zero."""
+
+    rtt: QualityObservation[float] | None
+    """The latest protocol SRTT of the path, in seconds."""
+    queue_delay: tuple[QualityObservation[ReceiveQueueDelay], ...]
+    """The queue delay of each inbound lane (`Config.queue_delay_window`)."""
+    delivery: QualityObservation[PeerDelivery] | None
+    load: QualityObservation[DeliveryLoad] | None
+    """The load of the same interval as `delivery`, as the peer classified it."""
+    physical_loss: QualityObservation[PeerPhysicalLoss] | None
+    accepted_delivered: int
+    """Cumulative bytes of the accepted reports, untimed ones included."""
+    last_accepted_batch_sequence: int
+    """The sequence of the last accepted report for this attachment."""
+
+
 @dataclass(frozen=True, slots=True)
 class PipeStats:
     """A snapshot of one attachment. Durations in seconds, rates in bytes per
     second, points in time on the `time.monotonic()` clock; estimates and
     the fields that need acknowledgements are `None` until known."""
 
+    grants: ShapingGrantStats
+    """Funding for ongoing shaping overhead."""
+    record_splits: int
+    """Optional record boundaries admitted by shaping."""
+    record_split_rejected_overhead_limit: int
+    """Optional boundaries refused by the ongoing overhead allowance."""
+    injection_accepted_requests: int
+    """Cover requests committed."""
+    injection_rejected_requests: int
+    """Cover requests refused for one of the five counted reasons."""
+    injection_target_met_requests: int
+    """Volume targets met by proved output without a cover submission."""
+    injection_rejected_disabled: int
+    """Cover requests refused because cover was disabled."""
+    injection_rejected_rate_limit: int
+    """Cover requests refused because of the rate limit."""
+    injection_rejected_clipped_room: int
+    """Cover requests refused because the available room was insufficient."""
+    injection_rejected_insufficient_cover_credit: int
+    """Cover requests refused because cover credit was insufficient."""
+    injection_rejected_overhead_limit: int
+    """Cover requests refused because of the overhead limit."""
+
     record_mode: RecordMode | None
     pipe: PipeId
+    held: bool
+    """The attachment is held by either end: joined and probed, carrying no
+    traffic."""
+    held_by: frozenset[Literal["local", "peer"]]
+    """Who holds it: this endpoint (`Pipe.set_hold`, `PipeOptions.hold`)
+    and/or the peer."""
     health: PipeHealth
     """Directional service and stability from the same capture."""
     accounting: PipeAccounting | None
     """Attribution and live or retired lane totals when enabled."""
+    protocol_rtt: ProtocolRtt | None
+    """Current local protocol RTT sample."""
+    protocol_min_rtt: ProtocolRtt | None
+    """Same-source minimum local protocol RTT sample."""
+    ack_delivery: AckDelivery | None
+    """Most recent ACK delivery interval from the current service generation."""
     carrier_loss: CarrierLoss | None
     """A qualified loss interval scoped to the physical carrier, if available."""
+    receive_quality: ReceiveQuality | None
+    """Quality projected on the receive direction; `None` for a pipe without
+    one."""
 
     local: bool
     """This endpoint joined the attachment."""
@@ -803,11 +962,9 @@ class StreamStats:
 
 @dataclass(frozen=True, slots=True)
 class AdmissionVariants:
-    """`Listener.variant_stats()`: the admission's verdicts per label, at
-    most 64 labels, the ones past that in `overflow`."""
+    """The admission's verdicts per label from `Listener.variant_stats()`."""
 
     variants: Mapping[str, VariantStats] = field(default_factory=dict, hash=False)
-    overflow: VariantStats = field(default_factory=lambda: VariantStats())
 
 
 @dataclass(frozen=True, slots=True)
@@ -981,12 +1138,15 @@ class TlsState:
 class SessionCarrier:
     """What `ListenerConfig(session_config=...)` knows of a carrier that starts a
     session: `source` and `peer` as `(host, port)`, the handshake this
-    process ran for it, and the admission's value."""
+    process ran for it, the admission's value, and `psk_identity`: the Handle
+    of the secure-carrier Establish the carrier ran (Profiles 1 and 3), known
+    before the server's parameters are written, else `None`."""
 
     source: tuple[str, int] | None
     peer: tuple[str, int] | None
     tls: TlsState | None
     admitted: Any
+    psk_identity: bytes | None = None
 
 
 class CandidateOutcome(_Enum):
@@ -1021,12 +1181,134 @@ def _candidate_result(fields: dict[str, Any]) -> CandidateResult:
     )
 
 
+class PhysicalDirection(_Enum):
+    """The endpoint's direction on a billed leg."""
+
+    SEND = "send"
+    RECEIVE = "receive"
+
+
+class PhysicalPrecision(_Enum):
+    """How completely the known bytes cover the selected legs."""
+
+    UNAVAILABLE = "unavailable"
+    LOWER_BOUND = "lower_bound"
+    EXACT = "exact"
+
+
+class PhysicalGapReason(_Enum):
+    """Why part of the billed traffic has no authoritative count."""
+
+    TAIL = "tail"
+    HEAD = "head"
+    COUNTER_REGRESSION = "counter_regression"
+    OBSERVER_CUT = "observer_cut"
+    OVERFLOW = "overflow"
+    MISSING_TRAFFIC = "missing_traffic"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PhysicalLegId:
+    """Identifies disjoint billed traffic in one direction on a line."""
+
+    line: str = field(kw_only=False)
+    leg: str
+    direction: PhysicalDirection
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PhysicalObserver:
+    """Names the authoritative counter provider, its boundary and its scope."""
+
+    name: str = field(kw_only=False)
+    boundary: str
+    scope: str
+    classes: tuple[str, ...] = ()
+    """Traffic classes covered, empty for all traffic in the scope."""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PhysicalLegConfig:
+    """Defines a billed leg and its optional authoritative observer."""
+
+    id: PhysicalLegId = field(kw_only=False)
+    observer: PhysicalObserver | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PhysicalCounter:
+    """A dated cumulative billed-byte counter from one observer."""
+
+    at: float = field(kw_only=False)
+    """Timestamp in seconds on the `time.monotonic()` clock."""
+    generation: int
+    """Positive generation number, increased when the counter resets."""
+    bytes: int
+    """Cumulative billed bytes in this generation."""
+    from_zero: bool = False
+    """Attests that the generation began at zero."""
+    final_cut: bool = False
+    """Marks the final counter of this generation."""
+    missing_traffic: tuple[str, ...] = ()
+    """Traffic classes or intervals the provider did not observe."""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PhysicalGap:
+    """A gap in a leg's physical coverage."""
+
+    leg: PhysicalLegId
+    generation: int | None
+    observer: str | None
+    reason: PhysicalGapReason
+    traffic: str | None
+    """The missing class or interval when the reason is MISSING_TRAFFIC."""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PhysicalCoverage:
+    """A snapshot of known billed bytes and their coverage."""
+
+    precision: PhysicalPrecision
+    scope: str | None
+    boundary: str | None
+    known_bytes: int
+    legs_counted: int
+    missing_legs: tuple[PhysicalLegId, ...]
+    gaps: tuple[PhysicalGap, ...]
+    final_cut: bool
+    """Whether every selected leg reached a final cut or was finished."""
+
+
 @dataclass(frozen=True, slots=True)
 class SessionStats:
     """A snapshot of the session's statistics. Carrier bytes count every byte
     of the records; the application bytes (`bytes_written`, `bytes_read`,
     `datagram_bytes_*`) are the session's totals. Durations in seconds;
     the RTT fields are `None` before the first sample."""
+
+    grants: ShapingGrantStats
+    """Funding for ongoing shaping overhead."""
+    record_splits: int
+    """Optional record boundaries admitted by shaping."""
+    record_split_rejected_overhead_limit: int
+    """Optional boundaries refused by the ongoing overhead allowance."""
+    injection_accepted_requests: int
+    """Cover requests committed."""
+    injection_rejected_requests: int
+    """Cover requests refused for one of the five counted reasons."""
+    injection_target_met_requests: int
+    """Volume targets met by proved output without a cover submission."""
+    injection_rejected_disabled: int
+    """Cover requests refused because cover was disabled."""
+    injection_rejected_rate_limit: int
+    """Cover requests refused because of the rate limit."""
+    injection_rejected_clipped_room: int
+    """Cover requests refused because the available room was insufficient."""
+    injection_rejected_insufficient_cover_credit: int
+    """Cover requests refused because cover credit was insufficient."""
+    injection_rejected_overhead_limit: int
+    """Cover requests refused because of the overhead limit."""
 
     bytes_sent: int
     bytes_received: int
@@ -1072,11 +1354,16 @@ class SessionStats:
     join_failures: int
     join_replays: int
     join_refusals: int
+    held_arrivals: int
+    """Frames that arrived on a held attachment although a held direction
+    carries only keep-alive frames; diagnostic, never an error."""
     suspensions: int
     suspended_time: float
     scheduler_answers: int
     scheduler_fallbacks: int
     first_flight_timeouts: int
+    peer_quality_discards: int
+    """Misplaced PIPE_QUALITY reports and entries over the delivered-byte bound."""
     carrier: CarrierKind | str | None = None
     """The carrier kind a carrier mode chose (the latest after a switch)."""
     carrier_candidates: tuple[CandidateResult, ...] = ()
@@ -1098,6 +1385,7 @@ class EventKind(_Enum):
     DRAIN_COMMITTED = "DrainCommitted"
     ATTEMPT_STARTED = "AttemptStarted"
     ATTEMPT_FINISHED = "AttemptFinished"
+    QUOTA_CARRIER_CHANGED = "QuotaCarrierChanged"
     PIPE_ADDED = "PipeAdded"
     PIPE_JOINED = "PipeJoined"
     PIPE_SUSPECT = "PipeSuspect"
@@ -1106,6 +1394,7 @@ class EventKind(_Enum):
     PIPE_CLOSED = "PipeClosed"
     JOIN_AUTH_FAILED = "JoinAuthFailed"
     PIPE_PRIORITY_CHANGED = "PipePriorityChanged"
+    PIPE_HOLD = "PipeHold"
     PIPE_QUALITY_CHANGED = "PipeQualityChanged"
     TIER_SATURATION = "TierSaturation"
     CAPACITY_BELOW = "CapacityBelow"
@@ -1209,6 +1498,17 @@ class PipePriorityChanged(Event):
     standby: bool
     weight: int
     source: PrioritySource
+
+
+@dataclass(frozen=True, slots=True)
+class PipeHold(Event):
+    """An attachment became held or was released, or who holds it changed."""
+
+    kind: ClassVar[EventKind] = EventKind.PIPE_HOLD
+    pipe: PipeId
+    held: bool
+    """Held by either end."""
+    held_by: frozenset[Literal["local", "peer"]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -1433,6 +1733,53 @@ class AttemptFinished(Event):
     """The terminal reason."""
 
 
+class AffinityCause(_Enum):
+    """Why a quota's carrier anchor changed (`QuotaCarrierChanged.cause`)."""
+
+    ADOPTED = "adopted"
+    """Derived from adopted members: bind, takeover, enabling or replacement."""
+    INITIAL = "initial"
+    """The first member of a quota without an anchor confirmed."""
+    FAILOVER = "failover"
+    """A member started because the anchor was unavailable confirmed."""
+    RETURN = "return"
+    """A return replacement confirmed."""
+    REMOVED = "removed"
+    """The anchor left the target."""
+
+
+class AffinityBlocker(_Enum):
+    """Why an anchor was unavailable when its quota failed over."""
+
+    ORDINARY_COOLING = "ordinary_cooling"
+    """Ordinary cooldown after a fault."""
+    RETRY_AFTER = "retry_after"
+    """An authenticated peer retry or protocol refusal backoff."""
+    EXCLUDED = "excluded"
+    """Topology or authorization excludes the candidate."""
+    COVERAGE = "coverage"
+    """Its layout no longer covers the quota's directions."""
+
+
+@dataclass(frozen=True, slots=True)
+class QuotaCarrierChanged(Event):
+    """A quota with carrier affinity changed its anchor candidate."""
+
+    kind: ClassVar[EventKind] = EventKind.QUOTA_CARRIER_CHANGED
+    group: str
+    """Group identity."""
+    quota: str
+    """Quota identity."""
+    from_: str | None
+    """Previous anchor."""
+    to: str | None
+    """New anchor; `None` when it left the target."""
+    cause: AffinityCause | str
+    """Commit point of the change."""
+    blocker: AffinityBlocker | str | None
+    """For a failover, why the previous anchor was unavailable."""
+
+
 @dataclass(frozen=True, slots=True)
 class UnknownEvent(Event):
     """An event this binding does not model yet; `detail` is diagnostic text."""
@@ -1452,6 +1799,7 @@ _EVENTS: dict[str, type[Event]] = {
         PipeClosed,
         JoinAuthFailed,
         PipePriorityChanged,
+        PipeHold,
         PipeQualityChanged,
         TierSaturation,
         CapacityBelow,
@@ -1473,6 +1821,7 @@ _EVENTS: dict[str, type[Event]] = {
         DrainCommitted,
         AttemptStarted,
         AttemptFinished,
+        QuotaCarrierChanged,
     )
 }
 
@@ -1481,6 +1830,8 @@ _ENUM_FIELDS: dict[str, type[_Enum]] = {
     "source": PrioritySource,
     "carrier": CarrierKind,
     "outcome": CandidateOutcome,
+    "cause": AffinityCause,
+    "blocker": AffinityBlocker,
 }
 
 
@@ -1493,6 +1844,8 @@ def _event(kind: str, fields: dict[str, Any]) -> Event:
             fields[k] = _enum_of(e, fields[k])
     if "last" in fields:
         fields["last"] = tuple(fields["last"])
+    if "held_by" in fields:
+        fields["held_by"] = frozenset(fields["held_by"])
     return cls(**fields)
 
 
@@ -1539,6 +1892,7 @@ def _pipe_stats(fields: dict[str, Any]) -> PipeStats:
     if fields["peer_request"] is not None:
         fields["peer_request"] = PipeRequest(*fields["peer_request"])
     fields["lanes"] = tuple(LaneStats(*lane) for lane in fields["lanes"])
+    fields["held_by"] = frozenset(fields["held_by"])
     return PipeStats(**fields)
 
 
@@ -1619,6 +1973,65 @@ class ShapingLedgerStats(TypedDict):
     local: ShapingWindowStats | None
 
 
+Placement = (
+    Literal["merge_opportunistic"]
+    | Literal["standalone"]
+    | Literal["merge_next"]
+    | Literal["merge_stream_first_frame"]
+)
+"""Where an active cover intent can be placed."""
+
+_ShapingValue = int | Mapping[str, object]
+
+
+class _InjectionFields(TypedDict):
+    op: Literal["inject"]
+    after: NotRequired[_ShapingValue]
+    place: NotRequired[Placement]
+
+
+class _LengthInjection(_InjectionFields):
+    len: _ShapingValue
+
+
+class _TargetInjection(_InjectionFields):
+    to: _ShapingValue
+
+
+class _CancelInjection(TypedDict):
+    op: Literal["inject"]
+    cancel: Literal[True]
+
+
+Injection = _LengthInjection | _TargetInjection | _CancelInjection
+"""An inject action in declarative shaping JSON. Times are in microseconds and lengths are in bytes."""
+
+
+class ShapingMeters(TypedDict):
+    """Direction credit and proved outbound volume on the initial pipe."""
+
+    wire_left: int
+    stall_left: int
+    wire_spent: int
+    stall_spent: int
+    earned_bytes: int
+    wire_out: int
+    window_out: int
+
+
+class ShapingGrantStats(TypedDict):
+    """Cumulative funding for ongoing shaping overhead, in bytes."""
+
+    granted_bytes: int
+    """Bytes transferred out of the grant account."""
+    granted_used_bytes: int
+    """Proved overhead funded by grants."""
+    granted_expired_bytes: int
+    """Unused grant bytes that expired."""
+    ongoing_used_bytes: int
+    """Proved overhead funded by the rolling window."""
+
+
 class ShapingStats(TypedDict):
     """Profile accounting and handoff statistics for outbound session shaping."""
 
@@ -1635,9 +2048,20 @@ class ShapingStats(TypedDict):
     handshake_unresolved_bytes: int
     injection_accepted_bytes: int
     injection_sent_bytes: int
+    grants: ShapingGrantStats
+    """Funding for ongoing shaping overhead."""
+    record_splits: int
+    """Optional record boundaries admitted by shaping."""
+    record_split_rejected_overhead_limit: int
+    """Optional boundaries refused by the ongoing overhead allowance."""
     injection_accepted_requests: int
-    injection_rejected: int
-    injection_rejected_by_reason: tuple[int, ...]
+    injection_rejected_requests: int
+    injection_target_met_requests: int
+    injection_rejected_disabled: int
+    injection_rejected_rate_limit: int
+    injection_rejected_clipped_room: int
+    injection_rejected_insufficient_cover_credit: int
+    injection_rejected_overhead_limit: int
     runtime_reasons: tuple[int, ...]
 
 
@@ -1687,6 +2111,10 @@ class ShapingBudget:
     """Optional profile limits."""
     no_injection: bool = False
     """The configuration allows no injection."""
+    grant: ShapingAccount | None = None
+    """Account for event-driven overhead grants."""
+    required_gate_wait: float = 0.0
+    """Certified worst rate-gate recovery in seconds."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1743,8 +2171,8 @@ class PipeAuth:
     this process terminates), `PipeAuth.psk(key)` (a
     pre-shared key of at least 16 bytes), and `auth.with_psk(key)`, a new
     value that adds a key. A session whose first pipe comes from `establish`
-    (the secure carrier) takes its source from that handshake and leaves
-    `pipe_auth` unset; a key or the exporter with it raises `ValueError`.
+    takes its Join secret from that handshake and ignores the configured
+    pre-shared key and exporter.
     `auth.with_end_to_end()` states in advance what `Session.declare_end_to_end`
     states; without it, a first pipe not on the secure carrier has no join
     keys. It is no source of its own, and on a secure first pipe it has no
@@ -1943,7 +2371,10 @@ class PipeOptions:
     `Config.record_policy`, else sealed); `key_group` (`INHERIT`: the local
     preference), the key group of the join; `label`, the application's name
     for the pipe (`None`: none); `fate_group` (0: independent), pipes that
-    fail together.
+    fail together; `hold` (`False`), join the attachment held: its Hello
+    carries no first batch and it carries only keep-alive frames until
+    released with `Pipe.set_hold(False)`; `NotNegotiatedError` when the peer
+    did not negotiate hold.
 
     Changeable on a live pipe with `Pipe.update`: each is `INHERIT`, the
     default, which is the unset setting (`Pipe.update(field=CLEAR)` returns a
@@ -1975,6 +2406,7 @@ class PipeOptions:
     quality_band: QualityBand | Inherit | None = _PIPE_DEFAULTS["quality_band"]
     label: str | None = _PIPE_DEFAULTS["label"]
     fate_group: int = _PIPE_DEFAULTS["fate_group"]
+    hold: bool = _PIPE_DEFAULTS["hold"]
 
     def __post_init__(self) -> None:
         _zmux._check_pipe_option_sentinels(self)
@@ -2099,6 +2531,16 @@ class CarrierHalfSource(NamedTuple):
     route: str | None = None
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CarrierHalfAttribution:
+    """Host-provided kind and route for a carrier half."""
+
+    kind: CarrierKind | str | None = None
+    """The kind of this half's carrier."""
+    route: str | None = None
+    """The host's route identifier for this half."""
+
+
 class HalfTotals(NamedTuple):
     """Complete records and known partial bytes in one directional source segment."""
 
@@ -2109,7 +2551,6 @@ class HalfTotals(NamedTuple):
     retired_complete_record_bytes: int
     partial_bytes: int
     imprecise: bool
-    source_overflow: bool
 
 
 class PipeAccounting(NamedTuple):
@@ -2183,7 +2624,7 @@ class CarrierMeasurementSource(_Enum):
 class CarrierMeasurement(NamedTuple):
     """One performance sample with its original age and effective validity in seconds.
 
-    The source is unknown for an imported version 2 sample. A sample with
+    The source is unknown for an imported sample. A sample with
     `age >= valid_for` has expired.
     """
 
@@ -2201,6 +2642,8 @@ class CarrierScore(NamedTuple):
     """
 
     score: float
+    reliability: float
+    """Smoothed handshake success times stability squared, before ranking factors."""
     attempts: int
     weight: float
     success_weight: float
@@ -2212,6 +2655,55 @@ class CarrierScore(NamedTuple):
     post_window_seconds: float
     rtt: CarrierMeasurement | None
     rate: CarrierMeasurement | None
+    cooldown_level: int
+    """Committed cooldown rounds since the last health reset, including
+    after the cooldown expired."""
+
+
+@dataclass(frozen=True, slots=True)
+class ActivePoint:
+    """An accepted pipe that is attached and has no engine I/O released yet,
+    as `Config.before_active` receives it."""
+
+    session: SessionId
+    """The local session."""
+    pipe: PipeId
+    """The pipe."""
+    bootstrap: bool
+    """The first pipe of a new session (responder), not a Join."""
+    admitted: object | None
+    """The carrier's admitted value, the object `Pipe.admitted` returns
+    (split carrier: the upstream half)."""
+    cancel: _zmux.ActiveCancel
+    """Fires when the session ends or `before_active_timeout` passes."""
+
+
+@dataclass(frozen=True, slots=True)
+class InboundJoin:
+    """The terminal result of one inbound Join that passed `authorize_join`,
+    as `Config.inbound_join` receives it."""
+
+    pipe: PipeId
+    """The Hello's pipe."""
+    admitted: object | None
+    """The carrier's admitted value, the object the authorization saw."""
+    error: BaseException | None
+    """`None` once the pipe is attached and released, else why it ended."""
+
+
+class CarrierCacheStats(NamedTuple):
+    """The resident-entry counters of a `CarrierCache`."""
+
+    entries: int
+    """Resident entries."""
+    pinned: int
+    """Entries that cannot be evicted now: an attempt in flight, a recovery
+    demand or a healthy member holds them."""
+    evictions: int
+    """Entries removed by the `max_entries` bound or by `max_age` and
+    `min_weight` pruning."""
+    import_truncated: int
+    """Imported rows skipped because they would be evicted at once."""
 
 
 class DatagramPath(NamedTuple):
@@ -2286,6 +2778,14 @@ class DatagramStats(NamedTuple):
     duplicates_dropped: int
     stale_dropped: int
     drops: DatagramDrops
+    """Originals dropped in datagram form."""
+    capsules_sent: int
+    """Packet-stream capsules committed to their stream's send buffer."""
+    capsule_bytes_sent: int
+    """Payload bytes of `capsules_sent`, without capsule headers."""
+    capsules_dropped_send: DatagramDrops
+    """Packet-stream capsules dropped before their commit, by reason
+    (`queue_overflow`, `deadline`, `closed_flow`); never also in `drops`."""
     replica_degradation: DatagramReplicaDegradation
     record: DatagramDispatchStats
     native: DatagramDispatchStats
@@ -2334,13 +2834,25 @@ class MemberSnapshot(NamedTuple):
     covered: Directions
     stable: Directions
     complete: bool
+    held: tuple[int, ...]
+    """Its held attachments: kept and probed, covering no direction."""
+
+
+class AttemptCause(_Enum):
+    """Why the controller or application opened a carrier."""
+
+    INITIAL = "Initial"
+    MANUAL = "Manual"
+    RECOVERY = "Recovery"
+    TARGET = "Target"
+    REPLACE = "replace"
 
 
 class OpenRequest(NamedTuple):
     """The actual carrier opener invocation and its reserved layout."""
 
     attempt: int
-    cause: str
+    cause: AttemptCause
     need: Directions
     stage: str
     layout: tuple[AttachmentSpec, ...]
@@ -2367,7 +2879,7 @@ class AttemptSnapshot(NamedTuple):
     """Current progress and the retained terminal result, if any."""
 
     id: int
-    cause: str
+    cause: AttemptCause
     need: Directions
     candidate: str | None
     member: int
@@ -2391,11 +2903,59 @@ class QuotaDeficit(NamedTuple):
     missing: int
 
 
+class QuotaAffinityView(NamedTuple):
+    """Affinity state of one quota in a controller snapshot."""
+
+    group: str
+    quota: str
+    anchor: str | None
+    """Current anchor candidate."""
+    return_candidate: str | None
+    """Best-ranked candidate ahead of the anchor that passes the score gate."""
+    return_eligible_at: float | None
+    """Monotonic time at which the return candidate satisfies the hold, when known."""
+    blocked: str | None
+    """Why starts on the anchor are currently held back, if they are."""
+
+
+class AffinitySwitches(NamedTuple):
+    """Anchor changes counted by cause; adoption and initial choices are not counted."""
+
+    failover: int = 0
+    returned: int = 0
+    removed: int = 0
+
+    def get(self, cause: AffinityCause | str) -> int:
+        """The count for one cause; zero for `adopted` and `initial`."""
+        match AffinityCause(cause):
+            case AffinityCause.FAILOVER:
+                return self.failover
+            case AffinityCause.RETURN:
+                return self.returned
+            case AffinityCause.REMOVED:
+                return self.removed
+            case _:
+                return 0
+
+
 class ChangeResult(NamedTuple):
     """Committed retirement identities and the resulting capacity observation."""
 
     draining: tuple[int, ...]
     capacity: CapacitySnapshot
+
+
+class ReplacementState(NamedTuple):
+    """The controller's current disposition of one member in a replacement intent."""
+
+    intent: str
+    """Stable identity of the replacement intent."""
+    member: int
+    """ID of the original member."""
+    outcome: str
+    """Current disposition, typically pending, done or abandoned."""
+    reason: str
+    """Reason, such as present, draining, awaiting_coverage, retired or gone."""
 
 
 class ControllerSnapshot(NamedTuple):
@@ -2425,15 +2985,25 @@ class ControllerSnapshot(NamedTuple):
     """Opener slots charged across the controller domain."""
     domain_cleanup: int
     """Attachment cleanup permits charged across the controller domain."""
+    affinity: tuple[QuotaAffinityView, ...] = ()
+    """Quotas with carrier affinity, in group and quota order."""
+    affinity_switches: AffinitySwitches = AffinitySwitches()
+    """Anchor changes of this binding, by cause."""
+    replacements: tuple[ReplacementState, ...] = ()
+    """Current replacement outcomes, in intent and member order."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class AccountingPolicy:
-    """Opt-in final and live record accounting with an attribution limit."""
+    """Opt-in final and live record accounting."""
 
     enabled: bool = False
+    """Whether to publish live totals and final accounting tickets."""
     source_limit: int = 0
+    """Distinct sources allowed per attachment. Zero allows any number.
+    A positive budget rejects an attachment or source change that exceeds it."""
     strict: bool = False
+    """Reject active carrier halves without a source attribution."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -2478,6 +3048,8 @@ class CapacitySnapshot:
     required: Directions
     covered: Directions
     stable: Directions
+    held_attachments: int
+    """Held attachments, counted apart: they cover no direction."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -2485,13 +3057,18 @@ class SessionPolicy:
     """Versioned local limits and authenticated Join authorization."""
 
     revision: int = 0
-    auth_generation: int = 0
     limits: CapacityLimits = CapacityLimits()
     authorize_join: Callable[[JoinAuthorization], bool | Awaitable[bool]] | None = (
         field(default=None, compare=False, repr=False)
     )
+    """The callback for subsequent inbound Joins."""
+    revoke_join_authorization: bool = False
+    """On policy installation, advance the authorization generation and
+    revoke previously authorized inbound attachments."""
     join_source_routes: tuple[str, ...] | None = None
     candidate_exclusions: tuple[tuple[str, Directions], ...] = ()
+    stability_hold: float = _DEFAULTS["stability_hold"]
+    """Continuous health required after liveness proof, in seconds."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -2513,6 +3090,57 @@ class TargetCandidate:
 
 
 @dataclass(frozen=True, slots=True)
+class ReturnHold:
+    """How long a better-ranked candidate must stay free of faults before a
+    quota with affinity returns to it. Build it with `after` or `never`."""
+
+    seconds: float | None
+    """The hold in seconds, or `None` to never return automatically."""
+
+    def __post_init__(self) -> None:
+        if self.seconds is not None and not self.seconds >= 0:
+            raise ValueError("return hold must be a non-negative number of seconds")
+
+    @staticmethod
+    def after(hold: float | timedelta) -> ReturnHold:
+        """Return once `hold` (seconds or a `timedelta`) has passed since the
+        candidate's last fault or ordinary retry time; zero leaves only the
+        score gate."""
+        if isinstance(hold, timedelta):
+            hold = hold.total_seconds()
+        return ReturnHold(float(hold))
+
+    @staticmethod
+    def never() -> ReturnHold:
+        """Never return automatically: the quota changes carrier only when its
+        anchor becomes unavailable."""
+        return ReturnHold(None)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class QuotaAffinity:
+    """Keeps a quota on one carrier candidate at a time.
+
+    Starts waiting behind the anchor's open attempt count as in-flight
+    suppressions once per attempt; a count raised mid-attempt is counted at
+    the next attempt.
+    """
+
+    DEFAULT_RETURN_HOLD: ClassVar[float] = 600.0
+    """Default return hold in seconds, equal to the cooldown's healthy reset."""
+
+    return_hold: ReturnHold | None = None
+    """Return hysteresis. `None` selects `DEFAULT_RETURN_HOLD`; only
+    `ReturnHold.never()` disables automatic return."""
+
+    def effective_return_hold(self) -> float | None:
+        """The effective hold in seconds, or `None` when return is disabled."""
+        if self.return_hold is None:
+            return self.DEFAULT_RETURN_HOLD
+        return self.return_hold.seconds
+
+
+@dataclass(frozen=True, slots=True)
 class MemberQuota:
     """Desired number of complete members with interchangeable candidates."""
 
@@ -2520,6 +3148,8 @@ class MemberQuota:
     count: int = field(kw_only=True)
     directions: Directions = field(kw_only=True)
     candidates: tuple[TargetCandidate, ...] = field(kw_only=True)
+    affinity: QuotaAffinity | None = field(default=None, kw_only=True)
+    """Carrier affinity; `None` leaves it off."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -2538,6 +3168,18 @@ class GroupTarget:
     id: str
     quotas: tuple[MemberQuota, ...] = field(kw_only=True)
     rotation: RotationPolicy = field(default=RotationPolicy(), kw_only=True)
+    max_replace_batch: int | None = field(default=None, kw_only=True)
+    """Maximum logical members in a replacement batch. None selects one."""
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateAvoidance:
+    """An exclusion of a registered candidate for one replacement intent."""
+
+    candidate: str
+    """ID of the candidate to exclude."""
+    until: float | None = field(default=None, kw_only=True)
+    """Expiry in `time.monotonic()` seconds. None lasts while the intent is pending."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -2547,8 +3189,12 @@ class ReplaceIntent:
     id: str
     members: tuple[int, ...] = field(kw_only=True)
     min_epoch: int = field(default=0, kw_only=True)
-    evidence: tuple[_zmux.QualityEvidence, ...] = field(default=(), kw_only=True)
-    """Original path observations relied on for the replacement."""
+    observations: tuple[_zmux.QualityReference, ...] = field(default=(), kw_only=True)
+    """Original path observations relied on for the replacement
+    (`ControllerPath.quality_reference`), on the outbound or the inbound
+    direction."""
+    avoid: tuple[CandidateAvoidance, ...] = field(default=(), kw_only=True)
+    """Candidates excluded from this replacement while their exclusions are active."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -2620,7 +3266,6 @@ class DatagramConfig:
     dedup_window: int = _DATAGRAM["dedup_window"]
     send_bytes: int = _DATAGRAM["send_bytes"]
     send_flow_queue: int = _DATAGRAM["send_flow_queue"]
-    send_flow_bytes: int = _DATAGRAM["send_flow_bytes"]
     stream_receive_bytes: int | None = _DATAGRAM["stream_receive_bytes"]
     hold_packets: int | None = _DATAGRAM["hold_packets"]
     hold_time: float | None = _DATAGRAM["hold_time"]
@@ -2724,10 +3369,6 @@ class SpliceLimits:
     """Per-direction budgets for a controlled splice. None selects a size-derived
     default for byte budgets. Waits are measured from first admission."""
 
-    hook_steps: int | None = None
-    """Maximum steps in each chain."""
-    group_items: int | None = None
-    """Maximum outputs in a replacement group."""
     group_bytes: int | None = None
     """Maximum logical bytes per group including capsule headers."""
     group_backing_bytes: int | None = None
@@ -2945,6 +3586,23 @@ class SpliceEvent(NamedTuple):
 
 
 @dataclass(frozen=True, slots=True)
+class SpliceProgress:
+    """A cumulative completion snapshot of one splice direction, as
+    `on_progress` receives it. A byte or datagram is complete once the
+    target accepted it (a stream's send buffer, a datagram's send queue, the
+    last byte of a capsule); remote delivery is not meant. Both totals use
+    the units of the result's `bytes` and `datagram_bytes`."""
+
+    direction: SpliceRoute
+    bytes: int
+    """Reliable payload completed so far."""
+    datagram_bytes: int
+    """Datagram payload completed so far."""
+    final: bool
+    """The direction's one last notification: its totals are the result's."""
+
+
+@dataclass(frozen=True, slots=True)
 class SpliceResult:
     """The two directions of a finished splice."""
 
@@ -2970,6 +3628,9 @@ class Sent(_Enum):
 
     DATAGRAM = "datagram"
     CAPSULE = "capsule"
+    CAPSULE_QUEUED = "capsule_queued"
+    """Only `try_send`: queued behind earlier capsules. A later drop is
+    counted in `PacketStats`, never reported."""
 
 
 class Packet(NamedTuple):
@@ -2986,13 +3647,26 @@ class PacketStats:
     sent_datagrams: int
     sent_capsules: int
     dropped_too_large: int
-    """Not sent: too large for a datagram (`SendPolicy.DATAGRAM_ONLY`)."""
+    """Not sent: too large, under any policy: above the largest datagram
+    for `SendPolicy.DATAGRAM_ONLY`, or above the carriers' record limit
+    while within the peer's structural limit for `PREFER_DATAGRAM`."""
     dropped_limited: int
     """Not sent: a datagram limiter refused them."""
     received_datagrams: int
     received_capsules: int
     skipped_capsules: int
     """Capsules of unknown types skipped."""
+    queued_capsules: int
+    """Packets `try_send` queued as capsules."""
+    dropped_overflow: int
+    """Queued packets of either form evicted, oldest first, to fit
+    `DatagramConfig.stream_receive_bytes`."""
+    dropped_deadline: int
+    """Queued capsules dropped at their deadline."""
+    dropped_closed: int
+    """Queued capsules dropped because the stream's sending ended."""
+    pending_capsule_bytes: int
+    """Gauge: payload bytes of queued capsules and of committed capsules not yet written."""
 
 
 class DuplicateRule(_Enum):
@@ -3109,12 +3783,28 @@ class Config:
     (`STAGED`: 16 at first and 256 once the application accepts one; or a
     count, 0 for none, at most `MAX_STREAM_CREDIT`).
 
+    `before_active(point)` is called once for each accepted pipe (a Join
+    acceptor's, and the first pipe of a session the responder accepts),
+    after its attachment and before the first active record, with an
+    `ActivePoint`. It may be `async`, runs on the configuration's event
+    loop, and writes the host's own bytes below the carrier the engine sees.
+    While it runs the engine reads and writes nothing on that carrier, the
+    pipe is not sendable and the session's close does not wait for it;
+    returning releases the pipe. An exception retires a Join pipe (the
+    Join ends as `JoinRefusedError`) or ends the session being accepted, and
+    is reported as unraisable. `point.cancel` fires when the session ends
+    or `before_active_timeout` (10 s; `None`: unbounded) passes; neither stops
+    the wait for the return. `inbound_join(join)` is called once for every
+    inbound Join that passed `authorize_join`, with an `InboundJoin`: its
+    `error` is `None` once the pipe is released, else why the Join ended.
+    It runs on the event loop, after the release.
+
     Enable datagrams with `enable_datagrams`. `datagram` configures the
     local send defaults, per-flow limits and receive deduplication.
     CoDel uses `datagram_queue_delay` for standing queue delay.
 
     `session_policy` sets local attachment limits, direction exclusions
-    and authenticated Join authorization. `stability_hold` is the
+    and authenticated Join authorization. Its `stability_hold` is the
     continuous healthy interval required to replace a member.
     `accounting` opts into live record totals and final accounting tickets
     on attachments. `accounting_tickets` collects tickets from attachment
@@ -3128,7 +3818,9 @@ class Config:
     the supported application protocols.
 
     The `shaping_limits` and `shaping_budget` bound the effect of the
-    configured shaping programs. A `Tracer` and logger observe activity
+    configured shaping programs; without a `shaping_budget`, a session of a
+    `shaping_bundle` takes the bundle's budget for the direction its role
+    sends: a client up, a server down. A `Tracer` and logger observe activity
     on the configuration's event loop.
     """
 
@@ -3136,6 +3828,23 @@ class Config:
     join_timeout: float = _DEFAULTS["join_timeout"]
     max_idle_timeout: float | None = _DEFAULTS["max_idle_timeout"]
     liveness: Liveness = Liveness()
+    rtt_evidence_validity: float | None = None
+    """Lifetime of current protocol RTT evidence in seconds (default 30)."""
+    min_rtt_evidence_validity: float | None = None
+    """Lifetime of minimum protocol RTT evidence in seconds (default 300)."""
+    peer_quality: bool = _DEFAULTS["peer_quality"]
+    """Advertise peer-reported receive quality (`zmux_peer_quality`; off by
+    default). It is in use when both endpoints advertise it and the session
+    has pipe acknowledgements. Each endpoint then reports its own outbound
+    deliveries and measures the ACK-timing queue delay of the receive
+    direction (`PipeStats.receive_quality`)."""
+    queue_delay_window: float = _DEFAULTS["queue_delay_window"]
+    """Sliding window of the receive queue delay, in seconds: 0 selects the
+    30-second default, a positive value sets it, and a negative one raises
+    `ValueError`."""
+    peer_quality_max_age: float | None = None
+    """Maximum age of a peer-reported delivery observation in seconds,
+    counted from the end of its interval (default 60)."""
     initial_stream_receive_window: int = _DEFAULTS["initial_stream_receive_window"]
     max_stream_receive_window: int | Auto = _DEFAULTS["max_stream_receive_window"]
     latency_budget: float = _DEFAULTS["latency_budget"]
@@ -3155,6 +3864,13 @@ class Config:
     datagram: DatagramConfig | None = None
     datagram_receive_bytes: int = _DEFAULTS["datagram_receive_bytes"]
     datagram_queue_delay: float | None = _DEFAULTS["datagram_queue_delay"]
+    before_active: Callable[[ActivePoint], Awaitable[None] | None] | None = field(
+        default=None, compare=False
+    )
+    before_active_timeout: float | None = _DEFAULTS["before_active_timeout"]
+    inbound_join: Callable[[InboundJoin], None] | None = field(
+        default=None, compare=False
+    )
     send_buffer: int = _DEFAULTS["send_buffer"]
     send_buffer_max: int | Auto = _DEFAULTS["send_buffer_max"]
     max_send_record: int = _DEFAULTS["max_send_record"]
@@ -3162,7 +3878,6 @@ class Config:
     resume_timeout: float | None = _DEFAULTS["resume_timeout"]
     session_policy: SessionPolicy = SessionPolicy()
     clock_domain: _zmux.ClockDomain | None = None
-    stability_hold: float = _DEFAULTS["stability_hold"]
     accounting: AccountingPolicy = AccountingPolicy()
     accounting_tickets: _zmux.AccountingTickets | None = field(
         default=None, repr=False, compare=False
@@ -3271,10 +3986,26 @@ class ListenerConfig:
     join verifications, and a value outside its range raises `ValueError`.
     `handshake_timeout` (10 s) bounds carriers that have not proved
     anything; it has no off setting. `max_record_size` (65535),
-    `accept_sessions` (`True`).
+    `accept_sessions` (`True`). `max_unaccepted` (1024; `None`: unlimited;
+    0 refuses every session) bounds the sessions that completed
+    establishment and wait for `Listener.accept`: sessions still
+    establishing and carriers not yet classified do not count. A session
+    that completes while the queue is full is refused with
+    `CONNECTION_REFUSED` after its transport parameters, and one that
+    `accept` took frees its place at once, so a lane or Join of the
+    accepted session is admitted right after.
     `instance_id` (at most 8 bytes) starts every session locator, for
     load-balancer stickiness. `on_memory_pressure(used, budget, active)` is
-    called when memory pressure starts and ends.
+    called when memory pressure starts and ends. `on_pipe_attached(session,
+    pipe)` is called once for every bootstrap and every Join the listener
+    admitted through `handle_pipe` or a `serve_*` entry (the QUIC and
+    WebTransport adapters included), as soon as its `Pipe` is installed and
+    outside the session's own locking: it may start `await pipe.wait_first_rtt()`
+    in a task without delaying admission. A lane belongs to the existing pipe,
+    and a refused or fallen-back carrier produces no call. It is a plain
+    callable (an `async def` raises `TypeError`) that runs on the event loop,
+    in the listener's context; `session` is a handle of the session that
+    `accept` returns, and an exception is reported as unraisable.
 
     Behind reverse proxies, load balancers or CDNs, `trusted_proxies` lists
     their networks (`"10.0.0.0/8"`, a bare address): a carrier from one of
@@ -3341,8 +4072,12 @@ class ListenerConfig:
     handshake_timeout: float = _LISTENER["handshake_timeout"]
     max_record_size: int = _LISTENER["max_record_size"]
     accept_sessions: bool = _LISTENER["accept_sessions"]
+    max_unaccepted: int | None = _LISTENER["max_unaccepted"]
     instance_id: bytes = b""
     on_memory_pressure: Callable[[int, int, bool], object] | None = field(
+        default=None, compare=False
+    )
+    on_pipe_attached: Callable[[_zmux.Session, _zmux.Pipe], object] | None = field(
         default=None, compare=False
     )
     trusted_proxies: Sequence[str] | None = None

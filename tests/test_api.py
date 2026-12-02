@@ -6,6 +6,7 @@ import contextlib
 import dataclasses
 import datetime
 import math
+import sys
 from typing import Any, cast
 
 import pytest
@@ -407,8 +408,12 @@ async def test_pipe_and_listener_stats() -> None:
         assert st.inbound is zmux.InboundState.OPEN
         pipe = c.pipes()[0]
         assert pipe.state is zmux.OutboundState.ACTIVE
-        # The TCP adapter reports no unsent count: absent, as the delay.
-        assert st.queued_bytes is None and st.queue_delay is None
+        # Linux and Android expose TCP_INFO's unsent byte count.
+        if sys.platform in {"linux", "android"}:
+            assert st.queued_bytes is not None and st.queued_bytes >= 0
+            assert st.queue_delay is not None and st.queue_delay >= 0
+        else:
+            assert st.queued_bytes is None and st.queue_delay is None
 
 
 def test_pipe_state_events_are_six_kinds() -> None:
@@ -807,17 +812,26 @@ async def test_stream_credit_maximum_and_datagram_stream_bytes() -> None:
 
 
 async def test_the_stream_datagram_queue_is_bounded_by_its_bytes() -> None:
+    # This test isolates byte eviction from the send and receive delay policy.
     cfg = zmux.Config(
-        enable_datagrams=True, datagram=zmux.DatagramConfig(stream_receive_bytes=4096)
+        enable_datagrams=True,
+        datagram=zmux.DatagramConfig(stream_receive_bytes=4096),
+        datagram_queue_delay=None,
     )
     async with pair(client=cfg, server=cfg) as (client, server, _):
         send, _ = await client.open_bi()
         await send.write(b"x")
         _, recv = await server.accept_bi()
         await recv.read_exact(1)
-        for i in range(8):
-            send.send_datagram(bytes([i]) * 1500)
-        await until(server, lambda: recv.stats().datagrams_received == 8)
+        for received in range(1, 9):
+            send.send_datagram(bytes([received - 1]) * 1500)
+
+            # The byte budget applies on send too. Confirm delivery before
+            # sending the next packet, without draining the receive queue.
+            def delivered(count: int = received) -> bool:
+                return recv.stats().datagrams_received == count
+
+            await until(server, delivered)
         # The queue can hold only the last two 1500-byte datagrams.
         got = [await recv.read_datagram(), await recv.read_datagram()]
         assert [body for _, body in got] == [bytes([i]) * 1500 for i in (6, 7)]
@@ -928,6 +942,32 @@ async def test_splice_abort_before_start_ends_at_once() -> None:
             abort.abort(-1)
         with pytest.raises(ValueError):
             abort.abort(2**62)
+
+
+async def test_an_opened_stream_stays_invisible_until_its_first_frame() -> None:
+    async with pair() as (c, s, _l):
+        # A ping round trip is the sync point: whatever `c` sent before it
+        # has reached `s`.
+        flushed, _ = await c.open_bi()
+        accept = asyncio.ensure_future(s.accept_bi())
+        await c.ping()
+        assert not accept.done()
+        await flushed.flush()  # the opening frame goes with nothing written
+        await asyncio.wait_for(accept, WATCHDOG)
+
+        written, _ = await c.open_bi()
+        accept = asyncio.ensure_future(s.accept_bi())
+        await c.ping()
+        assert not accept.done()
+        await written.write(b"x")
+        await asyncio.wait_for(accept, WATCHDOG)
+
+        finished, _ = await c.open_bi()
+        accept = asyncio.ensure_future(s.accept_bi())
+        await c.ping()
+        assert not accept.done()
+        await finished.finish()
+        await asyncio.wait_for(accept, WATCHDOG)
 
 
 async def test_flush_succeeds_once_data_left_and_the_stop_comes_after() -> None:

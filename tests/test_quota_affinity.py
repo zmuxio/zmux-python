@@ -1,0 +1,275 @@
+"""Binding mapping checks for quota carrier affinity.
+
+The shared quota-affinity scenarios are read by the three core
+implementations (Go, Rust and Java). This file checks only that the binding
+maps the configuration (unset hold, `ReturnHold.never()`, `ReturnHold.after()`
+and its negative-value error) and that a real controller's events, counters
+and snapshot fields reach Python with the right names and values.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field, replace
+from datetime import timedelta
+
+import pytest
+import zmux
+from support import LOOPBACK, TEST_HOOKS, WATCHDOG, manual_clock, until
+
+# Long enough that a fault's cooldown outlasts each test on a loaded host.
+BACKOFF = zmux.Backoff(60.0, max=600.0, jitter=0.0)
+
+pytestmark = pytest.mark.skipif(not TEST_HOOKS, reason="needs the test-hooks build")
+
+
+def config() -> zmux.Config:
+    return zmux.Config(
+        session_policy=zmux.SessionPolicy(
+            limits=zmux.CapacityLimits(steady_attachments=8)
+        ),
+        pipe_auth=zmux.PipeAuth.psk(bytes(32)).with_end_to_end(),
+        probation=None,
+    )
+
+
+def target(
+    revision: int, count: int, affinity: zmux.QuotaAffinity | None
+) -> zmux.SessionTarget:
+    quota = zmux.MemberQuota(
+        "q",
+        count=count,
+        directions=zmux.Directions.BOTH,
+        candidates=(zmux.TargetCandidate("x"), zmux.TargetCandidate("y")),
+        affinity=affinity,
+    )
+    return zmux.SessionTarget(
+        revision, groups=(zmux.GroupTarget("g", quotas=(quota,)),)
+    )
+
+
+@dataclass
+class Harness:
+    cache: zmux.CarrierCache
+    controller: zmux.SessionController
+    session: zmux.Session
+    control: zmux.SessionControl
+    affinity: zmux.QuotaAffinity | None
+    starts: list[str]
+    events: list[zmux.QuotaCarrierChanged] = field(default_factory=list)
+    revision: int = 1
+    faults: int = 0
+
+    def target(self, count: int) -> zmux.SessionTarget:
+        return target(self.revision, count, self.affinity)
+
+    def complete(self) -> list[zmux.MemberSnapshot]:
+        return [m for m in self.control.snapshot().members if m.complete]
+
+    async def grow(self, count: int) -> None:
+        self.revision += 1
+        self.control.set_target(self.target(count))
+        await until(
+            self.session,
+            lambda: (
+                len(self.complete()) >= count and not self.control.snapshot().attempts
+            ),
+        )
+
+    def fault(self, name: str) -> None:
+        """Commits one ordinary cooldown round for the candidate."""
+        source = self.cache.register_report_source(name, kind="streaming")
+        self.faults += 1
+        assert self.cache.report(
+            source, sequence=self.faults, outcome=zmux.CacheOutcome.FAILED
+        )
+
+    def view(self) -> zmux.QuotaAffinityView:
+        (view,) = self.control.snapshot().affinity
+        return view
+
+
+@asynccontextmanager
+async def harness(
+    affinity: zmux.QuotaAffinity | None, *, cfg: zmux.Config | None = None
+) -> AsyncIterator[Harness]:
+    if cfg is None:
+        cfg = config()
+    async with asyncio.timeout(WATCHDOG), zmux.Listener(config=cfg) as listener:
+        address = await listener.serve_tcp(LOOPBACK, 0)
+        starts: list[str] = []
+        accepted: list[zmux.Session] = []
+
+        def candidate(name: str, tier: int) -> zmux.Candidate:
+            async def dial(_: zmux.OpenRequest) -> tuple[zmux.PipeIo]:
+                starts.append(name)
+                return (await zmux.dial_tcp(*address),)
+
+            return (
+                zmux.Candidate.custom(
+                    "streaming",
+                    layout=(zmux.AttachmentSpec(zmux.Directions.BOTH),),
+                    open=dial,
+                )
+                .with_identity(name, cache_key=name)
+                .with_preference(tier)
+            )
+
+        cache = zmux.CarrierCache(backoff=BACKOFF, clock_domain=cfg.clock_domain)
+        controller = zmux.SessionController(
+            "affinity",
+            candidates=[candidate("x", 0), candidate("y", 1)],
+            cache=cache,
+            clock_domain=cfg.clock_domain,
+        )
+        h: Harness | None = None
+        try:
+            session, control = await controller.open(target(1, 1, affinity), config=cfg)
+            accepted.append(await listener.accept())
+            assert control is not None
+            h = Harness(cache, controller, session, control, affinity, starts)
+
+            async def collect() -> None:
+                async for event in session.events():
+                    if isinstance(event, zmux.QuotaCarrierChanged):
+                        assert h is not None
+                        h.events.append(event)
+
+            collector = asyncio.create_task(collect())
+            try:
+                async with session:
+                    yield h
+            finally:
+                collector.cancel()
+                await asyncio.gather(collector, return_exceptions=True)
+        finally:
+            for s in accepted:
+                s.abort(0)
+            controller.close()
+            await controller.done()
+            await asyncio.gather(*(s.wait_closed() for s in accepted))
+
+
+def test_affinity_config_mapping() -> None:
+    assert (
+        zmux.MemberQuota(
+            "q", count=1, directions=zmux.Directions.BOTH, candidates=()
+        ).affinity
+        is None
+    )
+    default = zmux.QuotaAffinity()
+    assert default.return_hold is None
+    assert default.effective_return_hold() == 600.0
+    assert zmux.QuotaAffinity(return_hold=None).effective_return_hold() == 600.0
+    assert zmux.QuotaAffinity.DEFAULT_RETURN_HOLD == 600.0
+    never = zmux.QuotaAffinity(return_hold=zmux.ReturnHold.never())
+    assert never.effective_return_hold() is None
+    assert zmux.ReturnHold.after(timedelta(minutes=5)) == zmux.ReturnHold.after(300)
+    assert zmux.ReturnHold.after(0).seconds == 0.0
+    with pytest.raises(ValueError):
+        zmux.ReturnHold.after(-1)
+    switches = zmux.AffinitySwitches(failover=2, returned=1, removed=3)
+    assert switches.get(zmux.AffinityCause.FAILOVER) == 2
+    assert switches.get("return") == 1
+    assert switches.get(zmux.AffinityCause.REMOVED) == 3
+    assert switches.get(zmux.AffinityCause.INITIAL) == 0
+    assert switches.get(zmux.AffinityCause.ADOPTED) == 0
+
+
+async def test_initial_anchor_maps_event_and_view() -> None:
+    async with harness(zmux.QuotaAffinity()) as h:
+        await h.grow(4)
+        assert h.starts == ["x", "x", "x", "x"]
+        assert h.view().anchor == "x"
+        await until(h.session, lambda: bool(h.events))
+        assert [(e.from_, e.to, e.cause) for e in h.events] == [
+            (None, "x", zmux.AffinityCause.INITIAL)
+        ]
+        assert h.events[0].group == "g" and h.events[0].quota == "q"
+        assert h.events[0].blocker is None
+        assert h.control.snapshot().affinity_switches == zmux.AffinitySwitches()
+
+
+async def test_failover_maps_blocker_and_counters() -> None:
+    async with harness(zmux.QuotaAffinity()) as h:
+        h.fault("x")
+        await h.grow(2)
+        assert h.starts == ["x", "y"]
+        assert h.view().anchor == "y"
+        await until(h.session, lambda: len(h.events) >= 2)
+        assert [(e.from_, e.to, e.cause, e.blocker) for e in h.events] == [
+            (None, "x", zmux.AffinityCause.INITIAL, None),
+            (
+                "x",
+                "y",
+                zmux.AffinityCause.FAILOVER,
+                zmux.AffinityBlocker.ORDINARY_COOLING,
+            ),
+        ]
+        assert isinstance(h.events[1].cause, zmux.AffinityCause)
+        assert h.control.snapshot().affinity_switches == zmux.AffinitySwitches(
+            failover=1, returned=0, removed=0
+        )
+
+
+@pytest.mark.parametrize(
+    ("affinity", "hold"),
+    [
+        (zmux.QuotaAffinity(), 600.0),
+        (zmux.QuotaAffinity(return_hold=zmux.ReturnHold.never()), None),
+    ],
+)
+async def test_return_hold_maps_to_view(
+    affinity: zmux.QuotaAffinity, hold: float | None
+) -> None:
+    assert affinity.effective_return_hold() == hold
+    async with harness(affinity) as h:
+        h.fault("x")
+        await h.grow(2)
+        view = h.view()
+        assert view.anchor == "y"
+        cooldown = h.cache.score("x", kind="streaming").cooldown
+        assert cooldown is not None
+        retry = cooldown.retry_at
+        if hold is None:
+            assert view.return_candidate is None
+            assert view.return_eligible_at is None
+        else:
+            assert view.return_candidate == "x"
+            assert view.return_eligible_at is not None
+            assert view.return_eligible_at == pytest.approx(retry + hold, abs=1e-3)
+
+
+async def test_replacement_avoidance_and_snapshot_mapping() -> None:
+    clock = manual_clock()
+    cfg = config().replace(clock_domain=clock.domain)
+    async with harness(None, cfg=cfg) as h:
+        (member,) = h.complete()
+        gone = member.id + 1
+        expiry = 2.375
+        until_at = clock.domain.now() + expiry
+        intent = zmux.ReplaceIntent(
+            "replace",
+            members=(member.id, gone),
+            avoid=(
+                zmux.CandidateAvoidance("x"),
+                zmux.CandidateAvoidance("y", until=until_at),
+            ),
+        )
+        desired = replace(h.target(1), revision=2, replace=(intent,))
+        h.control.set_target(desired)
+        h.control.set_target(desired)
+        await clock.wait_for_timer(expiry)
+        snapshot = h.control.snapshot()
+        assert snapshot.blocked == "CandidateAvoided"
+        assert snapshot.next_retry == pytest.approx(until_at, rel=0, abs=1e-8)
+        assert snapshot.replacements == (
+            zmux.ReplacementState("replace", member.id, "pending", "present"),
+            zmux.ReplacementState("replace", gone, "abandoned", "gone"),
+        )
+        assert h.starts == ["x"]
+
+        clock.advance(expiry)
+        await until(h.session, lambda: h.starts == ["x", "y"])

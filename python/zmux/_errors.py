@@ -17,8 +17,8 @@ __all__ = [
     "CapacityChangeError",
     "CarrierCacheError",
     "CarrierCacheFormatError",
+    "CarrierCacheLimitError",
     "CarrierCacheValueError",
-    "CarrierCacheVersionError",
     "ConnectError",
     "ConnectionRefusedError",
     "CredentialsFailedError",
@@ -51,11 +51,13 @@ __all__ = [
     "PacketError",
     "PacketTooLargeError",
     "PipeAbortedError",
+    "PipeDirectionError",
     "PipeError",
     "PipeGoneError",
     "PipeUsedError",
     "PipesLostError",
     "PreambleTooLargeError",
+    "RefusalError",
     "ResumeFailedError",
     "ResumeTimeoutError",
     "SecureCarrierError",
@@ -373,6 +375,11 @@ class PipeGoneError(PipeError):
     """No such pipe: it was retired."""
 
 
+class PipeDirectionError(PipeError):
+    """The pipe has no send direction: `Pipe.wait_first_rtt()` of a
+    receive-only attachment."""
+
+
 class PipeAbortedError(PipeGoneError):
     """This endpoint removed the pipe abruptly (`Pipe.abort()`, a resource
     limit, or room made for a new join): how the pipe's `wait_closed()`
@@ -390,6 +397,23 @@ class NoExporterError(ExportError):
 class VerifyRejectedError(ZmuxError):
     """A verifier or gate does not accept the peer: it counts for the
     reject policy."""
+
+
+class RefusalError(VerifyRejectedError):
+    """An application close requested by a secure server's `Gate.commit`."""
+
+    code: int = 0
+    """Application error code."""
+    reason: str
+    """Reason sent to the peer, truncated by Rust at a UTF-8 boundary."""
+
+    def __init__(self, code: int, *, reason: str = "") -> None:
+        """Creates a refusal with a 62-bit application error code."""
+        if type(code) is not int or not 0 <= code < 2**62:
+            raise ValueError("code must be an integer in [0, 2**62)")
+        super().__init__(reason)
+        self.code = code
+        self.reason = reason
 
 
 class VerifyUnavailableError(ZmuxError):
@@ -412,12 +436,12 @@ class CarrierCacheError(ValueError):
     """A history snapshot or carrier observation could not be applied."""
 
 
-class CarrierCacheVersionError(CarrierCacheError):
-    """The snapshot uses an unsupported schema version."""
-
-
 class CarrierCacheFormatError(CarrierCacheError):
     """The snapshot has malformed JSON or mismatched field types."""
+
+
+class CarrierCacheLimitError(CarrierCacheError):
+    """The snapshot exceeds the cache's `import_byte_limit` or `import_limit`."""
 
 
 class CarrierCacheValueError(CarrierCacheError):

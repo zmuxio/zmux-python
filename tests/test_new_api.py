@@ -258,13 +258,7 @@ async def test_listener_closed_while_serving_stops_the_server() -> None:
         addr = await native_call(
             lambda: listener.serve_tcp(LOOPBACK, 0), on_create=listener.close
         )
-        loop = asyncio.get_running_loop()
-
-        # Aborting the carrier server releases its socket on the runtime.
-        while True:
-            with socket.socket() as probe:
-                probe.setblocking(False)
-                try:
-                    await loop.sock_connect(probe, addr)
-                except ConnectionRefusedError:
-                    return
+        # The listener closed before the native bind began. By the time the
+        # address is returned, the bound socket must already be released.
+        with socket.socket() as probe:
+            probe.bind(addr)

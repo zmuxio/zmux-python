@@ -5,7 +5,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
@@ -545,7 +545,13 @@ fn event_sink(callback: Py<PyAny>) -> PyResult<core::SpliceEventSink> {
     if !Python::attach(|py| callback.bind(py).is_callable()) {
         return Err(PyValueError::new_err("on_event must be callable"));
     }
+    // An exception detaches the observer of that direction, as a panic does.
+    let detached = [AtomicBool::new(false), AtomicBool::new(false)];
     Ok(core::SpliceEventSink::new(move |route, event| {
+        let lane = &detached[usize::from(route == core::SpliceRoute::BtoA)];
+        if lane.load(Ordering::Relaxed) {
+            return;
+        }
         let joined: PyResult<()> = rt::hook_or(Ok(()), |py| {
             let route = match route {
                 core::SpliceRoute::AtoB => "a_to_b",
@@ -575,6 +581,42 @@ fn event_sink(callback: Py<PyAny>) -> PyResult<core::SpliceEventSink> {
             Ok(())
         });
         if let Err(e) = joined {
+            lane.store(true, Ordering::Relaxed);
+            rt::hook_or((), |py| e.write_unraisable(py, Some(callback.bind(py))));
+        }
+    }))
+}
+
+/// `on_progress`: each direction's cumulative completion. An exception is
+/// reported as unraisable and detaches the observer of that direction: the
+/// failing call and every later one, the final notification included, are
+/// skipped; the other direction and the splice go on.
+fn progress_sink(callback: Py<PyAny>) -> PyResult<core::SpliceProgressSink> {
+    if !Python::attach(|py| callback.bind(py).is_callable()) {
+        return Err(PyValueError::new_err("on_progress must be callable"));
+    }
+    let detached = [AtomicBool::new(false), AtomicBool::new(false)];
+    Ok(core::SpliceProgressSink::new(move |p| {
+        let lane = &detached[usize::from(p.route == core::SpliceRoute::BtoA)];
+        if lane.load(Ordering::Relaxed) {
+            return;
+        }
+        let called: PyResult<()> = rt::hook_or(Ok(()), |py| {
+            let direction = match p.route {
+                core::SpliceRoute::AtoB => "a_to_b",
+                core::SpliceRoute::BtoA => "b_to_a",
+            };
+            let obj = types(py)?.getattr("SpliceProgress")?.call1((
+                direction,
+                p.bytes,
+                p.datagram_bytes,
+                p.is_final,
+            ))?;
+            callback.bind(py).call1((obj,))?;
+            Ok(())
+        });
+        if let Err(e) = called {
+            lane.store(true, Ordering::Relaxed);
             rt::hook_or((), |py| e.write_unraisable(py, Some(callback.bind(py))));
         }
     }))
@@ -584,8 +626,6 @@ fn splice_limits(obj: Option<&Bound<'_, PyAny>>) -> PyResult<core::SpliceLimits>
     let mut limits = core::SpliceLimits::default();
     if let Some(obj) = obj {
         let get = |name| obj.getattr(name)?.extract::<Option<usize>>();
-        limits.hook_steps = get("hook_steps")?.unwrap_or(limits.hook_steps);
-        limits.group_items = get("group_items")?.unwrap_or(limits.group_items);
         limits.group_bytes = get("group_bytes")?;
         limits.group_backing_bytes = get("group_backing_bytes")?;
         limits.descriptors = get("descriptors")?.unwrap_or(limits.descriptors);
@@ -916,6 +956,13 @@ struct SpliceControl(core::SpliceControl, LoopRef, Arc<AtomicU64>);
 
 #[pymethods]
 impl SpliceControl {
+    /// Reads settled queue and limiter rejections for test synchronization.
+    #[cfg(feature = "test-hooks")]
+    #[pyo3(name = "_test_datagram_drops")]
+    fn test_datagram_drops(&self) -> (u64, u64) {
+        self.0.fixture_datagram_drops()
+    }
+
     /// Observe local carrier settlement during and after this direction.
     #[getter]
     fn handoffs(&self) -> SpliceHandoffs {
@@ -1049,7 +1096,7 @@ async fn release_acquisition_at_end(
 }
 
 #[pyfunction(name = "_splice_start")]
-#[pyo3(signature = (a, b, *, packets, controlled, chunk=None, a_to_b=None, b_to_a=None, abort=None, a_to_b_datagrams=None, b_to_a_datagrams=None, a_to_b_hooks=None, b_to_a_hooks=None, a_to_b_label="", b_to_a_label="", a_to_b_mirror=None, b_to_a_mirror=None, limits=None, max_packet_payload=None, max_opaque_value=None, on_event=None))]
+#[pyo3(signature = (a, b, *, packets, controlled, chunk=None, a_to_b=None, b_to_a=None, abort=None, a_to_b_datagrams=None, b_to_a_datagrams=None, a_to_b_hooks=None, b_to_a_hooks=None, a_to_b_label="", b_to_a_label="", a_to_b_mirror=None, b_to_a_mirror=None, limits=None, max_packet_payload=None, max_opaque_value=None, on_event=None, on_progress=None))]
 fn splice_start<'p>(
     py: Python<'p>,
     a: Handles<'p>,
@@ -1072,6 +1119,7 @@ fn splice_start<'p>(
     max_packet_payload: Option<usize>,
     max_opaque_value: Option<usize>,
     on_event: Option<Py<PyAny>>,
+    on_progress: Option<Py<PyAny>>,
 ) -> PyResult<(Option<SpliceController>, Bound<'p, PyAny>)> {
     if !controlled
         && (a_to_b_hooks.is_some()
@@ -1094,7 +1142,8 @@ fn splice_start<'p>(
     opts.b_to_a_datagrams = crate::datagram::options(b_to_a_datagrams)?;
     opts.max_packet_payload = max_packet_payload.unwrap_or(opts.max_packet_payload);
     opts.max_opaque_value = max_opaque_value.unwrap_or(opts.max_opaque_value);
-    let on_loop = controlled || a_to_b.is_some() || b_to_a.is_some();
+    opts.progress = on_progress.map(progress_sink).transpose()?;
+    let on_loop = controlled || a_to_b.is_some() || b_to_a.is_some() || opts.progress.is_some();
     let lp = on_loop
         .then(|| LoopRef::running(py, "splice with Python callbacks or controls"))
         .transpose()?;

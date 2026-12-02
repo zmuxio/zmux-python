@@ -251,6 +251,30 @@ async def test_session_config_failure_rejects() -> None:
         await until(li, lambda: li.stats().rejected == 1)
 
 
+async def test_admission_counts_every_variant_separately() -> None:
+    labels = [f"carrier-{i}" for i in range(65)]
+    pending = iter(labels)
+
+    def decide(_: zmux.CarrierInfo, __: bytes) -> zmux.Decision:
+        return zmux.AdmissionVerdict.CLOSE.labelled(next(pending))
+
+    async with (
+        asyncio.timeout(5),
+        zmux.Listener(
+            listener_config=zmux.ListenerConfig(admission=zmux.Admission(decide))
+        ) as listener,
+    ):
+        for _ in labels:
+            pipe, peer = zmux.adapter.pipe_pair()
+            with pytest.raises(zmux.ConnectError) as error:
+                await listener.handle_pipe(pipe)
+            assert error.value.kind == "NotAdmitted"
+            assert await peer.read() == b""
+        assert listener.variant_stats().variants == dict.fromkeys(
+            labels, zmux.VariantStats(closed=1)
+        )
+
+
 def test_verdict_forms() -> None:
     assert (
         zmux.AdmissionVerdict.more(3)
@@ -272,8 +296,9 @@ def test_verdict_forms() -> None:
     a = zmux.Admission(close, peek=1, max_peek=2)
     assert (a.max_peek, a.max_message) == (2, zmux.MAX_ADMISSION_MESSAGE)
     assert zmux.Admission(close, max_message=100).max_message == 100
-    with pytest.raises(ValueError, match="max_message"):
-        zmux.Admission(close, max_message=zmux.MAX_ADMISSION_MESSAGE + 1)
+    oversized = zmux.Admission(close, max_message=zmux.MAX_ADMISSION_MESSAGE + 1)
+    with pytest.raises(zmux.InvalidArgumentError, match="max_message"):
+        zmux.Listener(listener_config=zmux.ListenerConfig(admission=oversized))
     d = zmux.Decision(zmux.AdmissionVerdict.CLOSE, variant="x")
     assert d == zmux.AdmissionVerdict.CLOSE.labelled("x")
     assert (d.verdict, d.variant) == (zmux.AdmissionVerdict.CLOSE, "x")

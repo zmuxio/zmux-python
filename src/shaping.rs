@@ -135,6 +135,11 @@ fn budget_obj<'p>(py: Python<'p>, b: &Budget) -> PyResult<Bound<'p, PyAny>> {
         b.profile.map(|p| profile_obj(py, p)).transpose()?,
     )?;
     d.set_item("no_injection", b.no_injection)?;
+    d.set_item(
+        "grant",
+        b.grant.as_ref().map(|a| account_obj(py, a)).transpose()?,
+    )?;
+    d.set_item("required_gate_wait", b.required_gate_wait.as_secs_f64())?;
     crate::types(py)?
         .getattr("ShapingBudget")?
         .call((), Some(&d))
@@ -144,13 +149,28 @@ fn budget_obj<'p>(py: Python<'p>, b: &Budget) -> PyResult<Bound<'p, PyAny>> {
 /// value, so that no session asks Python on the runtime's threads (a
 /// shaping bundle draws one per session).
 pub(crate) fn budget_of(v: &Bound<'_, PyAny>) -> PyResult<ShapingBudget> {
-    let b = Budget::new(
+    let mut b = Budget::new(
         optional_account(&v.getattr("wire")?)?,
         profile(&v.getattr("profile")?)?,
         attr(v, "no_injection")?,
     );
+    b.grant = optional_account(&v.getattr("grant")?)?;
+    b.required_gate_wait =
+        crate::field_secs("required_gate_wait", &v.getattr("required_gate_wait")?)?;
     b.validate().map_err(crate::value_err)?;
     Ok(ShapingBudget::new(move || b))
+}
+
+pub(crate) fn grant_stats_obj(
+    py: Python<'_>,
+    stats: zmux::shaping::GrantStats,
+) -> PyResult<Bound<'_, pyo3::types::PyDict>> {
+    let d = pyo3::types::PyDict::new(py);
+    d.set_item("granted_bytes", stats.granted_bytes)?;
+    d.set_item("granted_used_bytes", stats.granted_used_bytes)?;
+    d.set_item("granted_expired_bytes", stats.granted_expired_bytes)?;
+    d.set_item("ongoing_used_bytes", stats.ongoing_used_bytes)?;
+    Ok(d)
 }
 
 /// Reads local limits from JSON.
@@ -181,6 +201,10 @@ fn size_limits(o: &Bound<'_, PyAny>) -> PyResult<SizeLimits> {
 struct SplitMix(u64);
 
 impl Source for SplitMix {
+    fn fork(&self) -> Box<dyn Source> {
+        Box::new(Self(self.0))
+    }
+
     fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
@@ -299,12 +323,13 @@ struct Outbound {
 }
 
 impl Outbound {
-    fn bundle(v: &Bound<'_, PyAny>) -> PyResult<Self> {
+    /// A bundle's shaping, with the budget of the direction `role` sends. A
+    /// `Config` passes `Role::Auto` and leaves the budget to the session,
+    /// which asks the bundle for the direction of its own role.
+    fn bundle(v: &Bound<'_, PyAny>, role: zmux::Role) -> PyResult<Self> {
         let b = v.cast::<ShapingBundle>()?.get().0.clone();
         Ok(Self {
-            budget: b
-                .resolve("default")
-                .and_then(zmux_shaping::Compiled::budget),
+            budget: b.direction_budget(role),
             handshake: Some(b.handshake_shaper()),
             factory: Some(b),
         })
@@ -365,7 +390,7 @@ impl ConfigShaping<'_> {
             "shaping_bundle cannot be combined with another outbound shaping source",
         )?;
         let outbound = match self.bundle.as_ref() {
-            Some(b) => Outbound::bundle(b)?,
+            Some(b) => Outbound::bundle(b, zmux::Role::Auto)?,
             None => Outbound {
                 factory: mappings.factory(&Options::default())?,
                 ..Outbound::default()
@@ -421,7 +446,7 @@ pub(crate) fn set_shaper(session: &zmux::Session, v: Option<&Bound<'_, PyAny>>) 
             .map_err(crate::value_err);
     }
     let outbound = if v.is_instance_of::<ShapingBundle>() {
-        Outbound::bundle(v)?
+        Outbound::bundle(v, session.role())?
     } else {
         let (definition, mappings) = shaper_sources(v)?;
         let limits = v.getattr("limits")?;
@@ -520,11 +545,15 @@ impl ShapingBundle {
             .transpose()
     }
 
-    /// One draw of the budget of `kind`, or `None` without one.
-    fn budget<'p>(&self, py: Python<'p>, kind: &str) -> PyResult<Option<Bound<'p, PyAny>>> {
+    /// One draw of the budget of the direction `role` sends (a client up, a
+    /// server down), or `None` without one or for `Role.AUTO`.
+    fn direction_budget<'p>(
+        &self,
+        py: Python<'p>,
+        role: &Bound<'p, PyAny>,
+    ) -> PyResult<Option<Bound<'p, PyAny>>> {
         self.0
-            .resolve(kind)
-            .and_then(zmux_shaping::Compiled::budget)
+            .direction_budget(crate::role_of(role)?)
             .map(|b| budget_obj(py, &b.ask().map_err(crate::value_err)?))
             .transpose()
     }

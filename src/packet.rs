@@ -93,6 +93,11 @@ fn stats_obj(
         received_datagrams,
         received_capsules,
         skipped_capsules,
+        queued_capsules,
+        dropped_overflow,
+        dropped_deadline,
+        dropped_closed,
+        pending_capsule_bytes,
     );
     Ok(types(py)?
         .getattr("PacketStats")?
@@ -172,6 +177,23 @@ fn send<'p>(
         let s = r.map_err(packet_err)?;
         Ok(deferred(move |py| Ok(sent_obj(py, s))))
     })
+}
+
+/// The non-waiting send: `StreamBusyError` while a send or close of the
+/// sender is in progress (the core's try write needs the sender itself).
+fn try_send(
+    py: Python<'_>,
+    tx: &Half<h::PacketSender>,
+    payload: PyBackedBytes,
+    context: u64,
+    options: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Py<PyAny>> {
+    let options = crate::datagram::options(options)?;
+    let mut g = crate::held_now(&tx.part)?;
+    let r = g.try_send_with(context, Bytes::from_owner(payload), options);
+    tx.record(&g);
+    drop(g);
+    r.map(|s| sent_obj(py, s)).map_err(packet_err)
 }
 
 fn close<'p>(py: Python<'p>, tx: &Half<h::PacketSender>) -> PyResult<Bound<'p, PyAny>> {
@@ -304,6 +326,19 @@ impl PacketStream {
         )
     }
 
+    /// Sends a packet without waiting: as a datagram, as a capsule committed
+    /// to the stream's send buffer, or queued behind earlier capsules.
+    #[pyo3(signature = (payload, *, context=0, options=None))]
+    fn try_send(
+        &self,
+        py: Python<'_>,
+        payload: PyBackedBytes,
+        #[pyo3(from_py_with = ranged)] context: u64,
+        options: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        try_send(py, &self.tx, payload, context, options)
+    }
+
     fn recv<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
         self.rx.recv(py, false)
     }
@@ -373,6 +408,19 @@ impl PacketSender {
             context,
             crate::datagram::options(Some(options))?,
         )
+    }
+
+    /// Sends a packet without waiting: as a datagram, as a capsule committed
+    /// to the stream's send buffer, or queued behind earlier capsules.
+    #[pyo3(signature = (payload, *, context=0, options=None))]
+    fn try_send(
+        &self,
+        py: Python<'_>,
+        payload: PyBackedBytes,
+        #[pyo3(from_py_with = ranged)] context: u64,
+        options: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        try_send(py, &self.0, payload, context, options)
     }
 
     fn close<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {

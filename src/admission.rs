@@ -483,12 +483,6 @@ impl Admission {
         stall: Option<Bound<'_, PyAny>>,
         fallback_on_peek_timeout: bool,
     ) -> PyResult<Self> {
-        if max_message > zmux::MAX_ADMISSION_MESSAGE {
-            return Err(PyValueError::new_err(format!(
-                "max_message is at most {}",
-                zmux::MAX_ADMISSION_MESSAGE
-            )));
-        }
         let d = PyDecide {
             decide: Arc::new(decide),
             lp: LoopRef::lazy(py),

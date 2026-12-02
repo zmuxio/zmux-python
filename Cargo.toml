@@ -1,6 +1,6 @@
 [package]
 name = "zmux-python"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
@@ -13,19 +13,19 @@ crate-type = ["cdylib"]
 pyo3 = { version = "0.30.1", features = ["abi3-py312"] }
 tokio = { version = "1.54.1", features = ["net", "rt-multi-thread", "sync", "io-util", "time"] }
 bytes = "1.12.2"
-zmux = "1.4.0"
-zmux-shaping = { version = "1.4.0", features = ["tokio"] }
-zmux-rustls = "1.4.0"
-zmux-quinn = { version = "1.4.0", features = ["rustls-ring"] }
-zmux-websocket = "1.4.0"
-zmux-seal = "1.4.0"
-zmux-http = { version = "1.4.0", features = ["websocket"] }
+zmux = "1.4.1"
+zmux-shaping = { version = "1.4.1", features = ["tokio"] }
+zmux-rustls = "1.4.1"
+zmux-quinn = { version = "1.4.1", features = ["rustls-ring"] }
+zmux-websocket = "1.4.1"
+zmux-seal = "1.4.1"
+zmux-http = { version = "1.4.1", features = ["websocket"] }
 zmux-h3 = "1.4.0"
-zmux-webtransport = "1.4.0"
-http = "1.5.0"
+zmux-webtransport = "1.4.1"
+http = "1.6.0"
 tokio-tungstenite = { version = "0.30.0", default-features = false }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23.47", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26.6", default-features = false }
 webpki-roots = "1.0.12"
 

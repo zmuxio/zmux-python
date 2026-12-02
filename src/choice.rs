@@ -320,8 +320,8 @@ pub(crate) struct CarrierCache(pub(crate) zmux::CarrierCache);
 fn cache_error(error: zmux::CarrierCacheError) -> PyErr {
     use zmux::CarrierCacheError as E;
     let name = match error {
-        E::Version => "CarrierCacheVersionError",
         E::Format => "CarrierCacheFormatError",
+        E::Limit => "CarrierCacheLimitError",
         _ => "CarrierCacheValueError",
     };
     crate::new_err(name, error.to_string())
@@ -333,7 +333,10 @@ impl CarrierCache {
     #[new]
     #[pyo3(signature = (*, half_life=None, drop_window=None, performance_window=None,
         health_reset=None, backoff=None, retry_profile=None, kind_priors=None,
-        import_limit=None, max_age=None, min_weight=0.0, clock_domain=None, wall_clock=None))]
+        import_limit=Some(zmux::DEFAULT_CARRIER_CACHE_IMPORT_ENTRIES),
+        import_byte_limit=Some(zmux::DEFAULT_CARRIER_CACHE_IMPORT_BYTES),
+        max_entries=Some(zmux::DEFAULT_CARRIER_CACHE_ENTRIES.get()),
+        max_age=None, min_weight=0.0, clock_domain=None, wall_clock=None))]
     fn new(
         half_life: Option<f64>,
         drop_window: Option<f64>,
@@ -343,6 +346,8 @@ impl CarrierCache {
         retry_profile: Option<&str>,
         kind_priors: Option<Bound<'_, PyDict>>,
         #[pyo3(from_py_with = crate::ranged_opt)] import_limit: Option<usize>,
+        #[pyo3(from_py_with = crate::ranged_opt)] import_byte_limit: Option<usize>,
+        #[pyo3(from_py_with = crate::ranged_opt)] max_entries: Option<usize>,
         max_age: Option<f64>,
         min_weight: f64,
         clock_domain: Option<&crate::host::ClockDomain>,
@@ -393,10 +398,28 @@ impl CarrierCache {
             }
         }
         config.import_limit = import_limit;
+        config.import_byte_limit = import_byte_limit;
+        config.max_entries = max_entries
+            .map(|n| {
+                std::num::NonZeroUsize::new(n)
+                    .ok_or_else(|| PyValueError::new_err("max_entries is at least 1, or None"))
+            })
+            .transpose()?;
         config.max_age = max_age.map(|v| seconds("max_age", v)).transpose()?;
         config.min_weight = min_weight;
         Ok(Self(
             zmux::CarrierCache::new(config).map_err(crate::config_err)?,
+        ))
+    }
+
+    /// Reads the resident-entry and import-truncation counters.
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let s = self.0.stats();
+        crate::types(py)?.getattr("CarrierCacheStats")?.call1((
+            s.entries,
+            s.pinned,
+            s.evictions,
+            s.import_truncated,
         ))
     }
 
@@ -410,7 +433,7 @@ impl CarrierCache {
         variant: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
         let m = self.0.retry_metrics(key, self::kind(kind)?, variant);
-        let suppressions = pyo3::types::PyDict::new(py);
+        let suppressions = PyDict::new(py);
         for (reason, count) in m.suppressions {
             suppressions.set_item(crate::helpers::snake(&crate::kind_of(&reason)), count)?;
         }
@@ -450,20 +473,22 @@ impl CarrierCache {
                 ))
             })
             .transpose()?;
-        types.getattr("CarrierScore")?.call1((
-            score.score,
-            score.attempts,
-            score.weight,
-            score.success_weight,
-            score.window_survived,
-            score.short_drops,
-            score.post_window_faults,
-            crate::dur(score.age),
-            cooldown,
-            score.post_window_seconds,
-            measurement(py, score.rtt)?,
-            measurement(py, score.rate)?,
-        ))
+        let d = PyDict::new(py);
+        d.set_item("score", score.score)?;
+        d.set_item("reliability", score.reliability)?;
+        d.set_item("attempts", score.attempts)?;
+        d.set_item("weight", score.weight)?;
+        d.set_item("success_weight", score.success_weight)?;
+        d.set_item("window_survived", score.window_survived)?;
+        d.set_item("short_drops", score.short_drops)?;
+        d.set_item("post_window_faults", score.post_window_faults)?;
+        d.set_item("age", crate::dur(score.age))?;
+        d.set_item("cooldown", cooldown)?;
+        d.set_item("post_window_seconds", score.post_window_seconds)?;
+        d.set_item("rtt", measurement(py, score.rtt)?)?;
+        d.set_item("rate", measurement(py, score.rate)?)?;
+        d.set_item("cooldown_level", score.cooldown_level)?;
+        types.getattr("CarrierScore")?.call((), Some(&d))
     }
 
     /// Registers an independent sequence space for observations of one carrier key.
@@ -524,14 +549,14 @@ impl CarrierCache {
             .map_err(cache_error)
     }
 
-    /// Exports the versioned cache snapshot as UTF-8 JSON bytes.
+    /// Exports the cache snapshot as UTF-8 JSON bytes.
     fn export(&self, py: Python<'_>) -> PyResult<crate::rt::Bin> {
         py.detach(|| self.0.export())
             .map(crate::rt::Bin::from)
             .map_err(cache_error)
     }
 
-    /// Validates and atomically merges a snapshot in the shared v2 format.
+    /// Validates and atomically merges a cache snapshot.
     fn import_snapshot(
         &self,
         py: Python<'_>,

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-from contextlib import suppress
+from contextlib import AsyncExitStack, suppress
 
 import pytest
 import zmux
@@ -172,6 +172,70 @@ async def test_establish_join_and_modes() -> None:
     assert gate.committed
 
 
+async def test_established_carrier_supplies_the_join_secret() -> None:
+    client_cfg = CONFIG.replace(pipe_auth=zmux.PipeAuth.exporter())
+    server_cfg = CONFIG.replace(pipe_auth=zmux.PipeAuth.psk(bytes(32)))
+    async with (
+        asyncio.timeout(WATCHDOG),
+        zmux.Listener(
+            config=server_cfg,
+            listener_config=zmux.ListenerConfig(
+                secure_server=zmux.SecureServer(Gate(), NODE)
+            ),
+        ) as listener,
+        AsyncExitStack() as sessions,
+    ):
+        addr = await listener.serve_tcp(LOOPBACK, 0)
+        pipe, _ = await zmux.establish(
+            await zmux.dial_tcp(*addr), verifier=Trusting(), handle=HANDLE, psk=PSK
+        )
+        client = await sessions.enter_async_context(
+            await zmux.Session.connect(pipe, config=client_cfg)
+        )
+        server = await sessions.enter_async_context(await listener.accept())
+        assert (
+            client.weakest_record_mode
+            is server.weakest_record_mode
+            is zmux.RecordMode.SEALED
+        )
+        extra = await client.add_pipe(await zmux.dial_tcp(*addr))
+        await extra.wait_attached()
+        assert listener.stats().joins == 1
+
+
+async def test_an_established_carrier_has_its_bootstrap_pipe_at_id_zero() -> None:
+    attached: asyncio.Queue[tuple[zmux.Session, zmux.Pipe]] = asyncio.Queue()
+    config = zmux.ListenerConfig(
+        secure_server=zmux.SecureServer(Gate(), NODE),
+        on_pipe_attached=lambda session, pipe: attached.put_nowait((session, pipe)),
+    )
+    async with (
+        asyncio.timeout(WATCHDOG),
+        zmux.Listener(config=CONFIG, listener_config=config) as listener,
+        AsyncExitStack() as sessions,
+    ):
+        addr = await listener.serve_tcp(LOOPBACK, 0)
+        pipe, _ = await zmux.establish(
+            await zmux.dial_tcp(*addr), verifier=Trusting(), handle=HANDLE, psk=PSK
+        )
+        client = await sessions.enter_async_context(
+            await zmux.Session.connect(pipe, config=CONFIG)
+        )
+        server = await sessions.enter_async_context(await listener.accept())
+        bootstrap = client.pipe(0)
+        assert bootstrap is not None and bootstrap.id == 0
+        assert bootstrap.session is client
+        stats = bootstrap.stats()
+        assert stats is not None and stats.record_mode is zmux.RecordMode.SEALED
+        # The listener announced the bootstrap pipe of the session it accepted.
+        session, announced = await attached.get()
+        assert (session.id, announced.id) == (server.id, 0)
+        server_stats = announced.stats()
+        assert server_stats is not None
+        assert server_stats.record_mode is zmux.RecordMode.SEALED
+        assert attached.empty()
+
+
 @pytest.mark.parametrize("endpoint", ["serve_websocket", "serve_http"])
 @pytest.mark.parametrize("mode", ["sealed", "trusted"])
 async def test_a_websocket_join_takes_over_from_the_first_pipe(
@@ -316,17 +380,18 @@ async def test_each_profile(profile: int) -> None:
 
 
 def test_a_bundle_chooses_a_candidate_and_plans() -> None:
-    text = """{"tables":{"a":[[1,100,100]]},"kinds":{"default":[
+    text = """{"tables":{"a":[[1,100,100]]},
+      "session_budget":{"up":{"wire":{"ceiling":500,"initial":500}}},
+      "kinds":{"default":[
       {"requires":["later"],"nonsense":1},
-      {"handshakes":{"join":{"hello":{"pad_to":{"t":"a"},"delay":2000}}},
-       "budget":{"wire":{"ceiling":500,"initial":500}}}]}}"""
+      {"handshakes":{"join":{"hello":{"pad_to":{"t":"a"},"delay":2000}}}}]}}"""
     b = zmux.shaping.ShapingBundle.from_json(text)
     assert b.selected("default") == 1
     assert b.plan("websocket", "join", "hello") == zmux.shaping.UnitPlan(
         pad_to=100, delay=0.002
     )
     assert b.plan("default", "join", "reply") is None
-    budget = b.budget("default")
+    budget = b.direction_budget(zmux.Role.CLIENT)
     assert budget is not None and budget.wire is not None
     assert budget.wire.initial == 500
     zmux.Config(shaping_bundle=b)
@@ -1117,3 +1182,81 @@ async def test_no_reply_preserves_io_type(reply_error: type[Exception]) -> None:
                 reply_timeout=None if reply_error is EOFError else 0,
             )
         assert isinstance(refused.value.__cause__, reply_error)
+
+
+@pytest.mark.parametrize("profile", [1, 4])
+async def test_the_session_hook_sees_the_psk_identity_before_the_client_writes(
+    profile: int,
+) -> None:
+    """The listener configures the session from the Establish's PSK identity once
+    message 1 authenticated: the hook has run and the server's parameters are on
+    their way before the client's first write, and they carry its choice."""
+    with_psk = profile == 1
+    handle, psk = (HANDLE, PSK) if with_psk else (b"", b"")
+    seen: asyncio.Queue[bytes | None] = asyncio.Queue()
+
+    def configure(carrier: zmux.SessionCarrier) -> zmux.Config:
+        seen.put_nowait(carrier.psk_identity)
+        chosen = "by-handle" if carrier.psk_identity == HANDLE else "anonymous"
+        return CONFIG.replace(protocols=(chosen,))
+
+    server = zmux.SecureServer(Gate(), NODE, accepted_profiles=[profile])
+    async with (
+        asyncio.timeout(WATCHDOG),
+        zmux.Listener(
+            config=CONFIG,
+            listener_config=zmux.ListenerConfig(
+                secure_server=server, session_config=configure
+            ),
+        ) as listener,
+    ):
+        addr = await listener.serve_tcp("127.0.0.1", 0)
+        pipe, _ = await zmux.establish(
+            await zmux.dial_tcp(*addr),
+            verifier=Trusting(),
+            allowed_profiles=[profile],
+            handle=handle,
+            psk=psk,
+        )
+        # Nothing of the client's session is written yet.
+        assert await seen.get() == (HANDLE if with_psk else None)
+        client_config = CONFIG.replace(protocols=("anonymous", "by-handle"))
+        async with (
+            await zmux.Session.connect(pipe, config=client_config) as session,
+            await listener.accept() as accepted,
+        ):
+            want = "by-handle" if with_psk else "anonymous"
+            assert session.protocol == accepted.protocol == want
+        assert seen.empty()
+
+
+async def test_gate_application_refusal_reaches_reject_hook() -> None:
+    class Refusing(Gate):
+        def commit(self, handle: bytes, peer: zmux.Peer, source: object) -> str:
+            raise zmux.RefusalError(42, reason="at capacity")
+
+    rejected: asyncio.Queue[zmux.RejectInfo] = asyncio.Queue()
+
+    def on_reject(info: zmux.RejectInfo) -> zmux.RejectAction:
+        rejected.put_nowait(info)
+        return zmux.RejectAction.CLOSE
+
+    server = zmux.SecureServer(Refusing(), NODE)
+    async with (
+        asyncio.timeout(WATCHDOG),
+        zmux.Listener(
+            config=CONFIG,
+            listener_config=zmux.ListenerConfig(
+                secure_server=server, on_reject=on_reject
+            ),
+        ) as listener,
+    ):
+        addr = await listener.serve_tcp(LOOPBACK, 0)
+        pipe, _ = await zmux.establish(
+            await zmux.dial_tcp(*addr), verifier=Trusting(), handle=HANDLE, psk=PSK
+        )
+        del pipe
+        info = await rejected.get()
+        assert info.reason == "commit"
+        assert isinstance(info.error, zmux.RefusalError)
+        assert (info.error.code, info.error.reason) == (42, "at capacity")

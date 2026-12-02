@@ -52,8 +52,12 @@ async def tcp_pair(
     client: zmux.Config | None = None,
     server: zmux.Config | None = None,
     max_record: int = 0,
+    listener_config: zmux.ListenerConfig | None = None,
 ) -> AsyncIterator[tuple[zmux.Session, zmux.Session, zmux.Listener]]:
-    async with asyncio.timeout(WATCHDOG), zmux.Listener(config=server) as listener:
+    async with (
+        asyncio.timeout(WATCHDOG),
+        zmux.Listener(config=server, listener_config=listener_config) as listener,
+    ):
         addr = await listener.serve_tcp(LOOPBACK, 0)
         pipe = await zmux.dial_tcp(*addr)
         if max_record:
@@ -120,6 +124,17 @@ async def until(
         async with asyncio.timeout(WATCHDOG):
             while not cond():
                 await changed()
+
+
+async def connected_carriers() -> tuple[zmux.PipeIo, zmux.PipeIo]:
+    """The two ends of a connected socket pair, as carriers."""
+    import socket
+
+    left, right = socket.socketpair()
+    return (
+        zmux.pipe_from_streams(*await asyncio.open_connection(sock=left)),
+        zmux.pipe_from_streams(*await asyncio.open_connection(sock=right)),
+    )
 
 
 async def no_dial() -> zmux.PipeIo:

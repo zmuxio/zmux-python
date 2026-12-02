@@ -18,12 +18,13 @@ from support import (
     LOOPBACK,
     TEST_HOOKS,
     WATCHDOG,
+    connected_carriers,
     manual_clock,
     native_call,
     start_pending,
     until,
 )
-from support import echo
+from support import echo, echo_session
 from support import Tls
 
 StreamPair = tuple[asyncio.StreamReader, asyncio.StreamWriter]
@@ -662,6 +663,141 @@ async def test_a_deferred_decision_on_the_carrier(carrier: str, tls: Tls) -> Non
     assert seen[-1][:3] == (zmux.AdmissionStage.CARRIER, framing, True)
     assert seen[-1][3]
     assert (stats.accepted, stats.closed, stats.too_large) == (1, 0, 0)
+
+
+async def test_webtransport_cancel_during_quic_handshake(tls: Tls) -> None:
+    server_tls, client_tls = tls
+    async with (
+        asyncio.timeout(WATCHDOG),
+        zmux.Listener() as listener,
+        asyncio.TaskGroup() as tasks,
+    ):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as stalled:
+            stalled.bind((str(LOOPBACK), 0))
+            stalled.setblocking(False)
+            port = stalled.getsockname()[1]
+            dial = tasks.create_task(
+                zmux.dial_webtransport(
+                    f"https://{LOOPBACK}:{port}/zmux",
+                    tls=client_tls,
+                    timeout=2 * WATCHDOG,
+                )
+            )
+            # A real QUIC packet proves the dial reached the handshake.
+            packet, _ = await asyncio.get_running_loop().sock_recvfrom(stalled, 65536)
+            assert packet
+            dial.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await dial
+
+        addr = await listener.serve_webtransport(LOOPBACK, 0, tls=server_tls)
+        async with (
+            await zmux.connect_webtransport(
+                f"https://{LOOPBACK}:{addr[1]}/zmux", tls=client_tls
+            ) as client,
+            await listener.accept() as peer,
+        ):
+            echoed = tasks.create_task(echo_session(peer))
+            try:
+                await round_trip(client)
+            finally:
+                echoed.cancel()
+            client.close(7, b"done")
+            closed = await peer.wait_closed()
+            assert isinstance(closed, zmux.ApplicationClosedError)
+            assert (closed.remote, closed.code, closed.reason) == (True, 7, b"done")
+
+
+@pytest.mark.parametrize("cancel_dial", [False, True])
+async def test_webtransport_close_during_connect_admission(
+    cancel_dial: bool, tls: Tls
+) -> None:
+    server_tls, client_tls = tls
+    head = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def decide(info: zmux.CarrierInfo, prefix: bytes) -> zmux.AdmissionVerdict:
+        assert info.stage is zmux.AdmissionStage.HEAD and info.upgrade
+        assert prefix == b"" and info.headers is not None
+        assert dict(info.headers)["x-token"] == b"header"
+        head.set()
+        blocked: asyncio.Future[Never] = asyncio.Future()
+        try:
+            return await blocked
+        finally:
+            cancelled.set()
+
+    async def dial(url: str) -> zmux.PipeIo:
+        return await zmux.dial_webtransport(
+            url,
+            tls=client_tls,
+            carrier_credential=_Fixed(b"header"),
+            timeout=2 * WATCHDOG,
+        )
+
+    async def dial_closed(url: str) -> None:
+        with pytest.raises(zmux.ConnectError):
+            await dial(url)
+
+    config = zmux.ListenerConfig(
+        admission=zmux.Admission(decide, peek_timeout=2 * WATCHDOG),
+        handshake_timeout=2 * WATCHDOG,
+    )
+    async with (
+        asyncio.timeout(WATCHDOG),
+        zmux.Listener(listener_config=config) as listener,
+        asyncio.TaskGroup() as tasks,
+    ):
+        addr = await listener.serve_webtransport(LOOPBACK, 0, tls=server_tls)
+        url = f"https://{LOOPBACK}:{addr[1]}/zmux"
+        pending = tasks.create_task(dial(url) if cancel_dial else dial_closed(url))
+        await head.wait()
+        assert not pending.done()
+        if cancel_dial:
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+            await cancelled.wait()
+        listener.close()
+        if not cancel_dial:
+            await cancelled.wait()
+            await pending
+        with pytest.raises(zmux.ListenerClosedError):
+            await listener.accept()
+
+
+async def test_webtransport_cancel_after_connect_response(tls: Tls) -> None:
+    server_tls, client_tls = tls
+    entered, stopped = asyncio.Event(), asyncio.Event()
+
+    async def session_config(*_: object) -> Never:
+        blocked: asyncio.Future[Never] = asyncio.Future()
+        entered.set()
+        try:
+            await blocked
+        finally:
+            stopped.set()
+
+    async with (
+        asyncio.timeout(WATCHDOG),
+        zmux.Listener(
+            listener_config=zmux.ListenerConfig(session_config=session_config)
+        ) as listener,
+        asyncio.TaskGroup() as tasks,
+    ):
+        addr = await listener.serve_webtransport(LOOPBACK, 0, tls=server_tls)
+        # dial_webtransport returns only after a successful CONNECT response.
+        pipe = await zmux.dial_webtransport(
+            f"https://{LOOPBACK}:{addr[1]}/zmux", tls=client_tls
+        )
+        client = tasks.create_task(zmux.Session.connect(pipe))
+        await entered.wait()
+        client.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await client
+        listener.close()
+        await stopped.wait()
+        assert listener.stats().sessions == 0
 
 
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
@@ -1621,11 +1757,19 @@ async def test_shaper() -> None:
                 "injection_accepted_bytes",
                 "injection_sent_bytes",
                 "injection_accepted_requests",
-                "injection_rejected",
-                "injection_rejected_by_reason",
+                "injection_target_met_requests",
+                "injection_rejected_requests",
+                "injection_rejected_disabled",
+                "injection_rejected_rate_limit",
+                "injection_rejected_clipped_room",
+                "injection_rejected_insufficient_cover_credit",
+                "injection_rejected_overhead_limit",
                 "runtime_reasons",
                 "generation",
                 "ledger",
+                "grants",
+                "record_splits",
+                "record_split_rejected_overhead_limit",
                 "handshake_measured_bytes",
                 "handshake_reserved_bytes",
                 "handshake_unresolved_bytes",
@@ -1925,10 +2069,17 @@ async def test_proxy_protocol_sources(tls: Tls) -> None:
 
 @pytest.mark.parametrize("carrier", ["quic", "h3", "webtransport", "tcp"])
 async def test_datagram_channels(carrier: str, tls: Tls) -> None:
-    """QUIC, HTTP/3 and WebTransport carriers send datagrams on their own
-    datagram channel when the session enables datagrams; others in records."""
+    """QUIC and WebTransport use carrier datagrams. HTTP/3 and TCP use records."""
     server_tls, client_tls = tls
-    config = zmux.Config(enable_datagrams=True)
+    native = carrier in {"quic", "webtransport"}
+    config = zmux.Config(
+        enable_datagrams=True,
+        datagram=zmux.DatagramConfig(
+            defaults=zmux.DatagramSendOptions(
+                carrier="require_native" if native else None
+            )
+        ),
+    )
     async with zmux.Listener(config=config) as listener:
         if carrier == "quic":
             addr = await listener.serve_quic("127.0.0.1", 0, tls=server_tls)
@@ -1948,28 +2099,28 @@ async def test_datagram_channels(carrier: str, tls: Tls) -> None:
         else:
             addr = await listener.serve_tcp("127.0.0.1", 0)
             dial = zmux.dial_tcp(*addr)
-        async with await zmux.Session.connect(await dial, config=config) as client:
-            server = await asyncio.wait_for(listener.accept(), 10)
+        async with (
+            asyncio.timeout(WATCHDOG),
+            await zmux.Session.connect(await dial, config=config) as client,
+            await listener.accept() as server,
+        ):
+            for session in (client, server):
+                limit = session.datagram_path().native_payload
+                if native:
+                    assert limit is not None and limit >= 100
+                else:
+                    assert limit is None
             for i in range(10):
                 client.send_datagram(bytes([i]) * 100)
-                assert (
-                    await asyncio.wait_for(server.read_datagram(), 10)
-                    == bytes([i]) * 100
-                )
+                assert await server.read_datagram() == bytes([i]) * 100
                 server.send_datagram(bytes([i]) * 50)
-                assert (
-                    await asyncio.wait_for(client.read_datagram(), 10)
-                    == bytes([i]) * 50
-                )
-            c, s = client.stats(), server.stats()
-            assert c.datagrams_received_channel <= c.datagrams_received == 10
-            if carrier == "tcp":
-                assert (c.datagrams_sent_channel, s.datagrams_sent_channel) == (0, 0)
-            else:
-                # HTTP/3: the client's first ones may precede the server's SETTINGS.
-                assert c.datagrams_sent_channel >= 8 and s.datagrams_sent_channel == 10
-                assert s.datagrams_received_channel == c.datagrams_sent_channel
-            server.close()
+                assert await client.read_datagram() == bytes([i]) * 50
+            expected = 10 if native else 0
+            for session in (client, server):
+                stats = session.stats()
+                assert stats.datagrams_received == 10
+                assert stats.datagrams_sent_channel == expected
+                assert stats.datagrams_received_channel == expected
 
 
 async def test_split_join_as_further_pipes() -> None:
@@ -2176,7 +2327,7 @@ async def test_handle_pipe_is_admitted_with_its_source() -> None:
 # HS-34, HS-35
 async def test_shutdown_refuses_new_sessions() -> None:
     async with asyncio.timeout(8), zmux.Listener() as listener:
-        near, far = await _connected_carriers()
+        near, far = await connected_carriers()
         handling = asyncio.ensure_future(listener.handle_pipe(far))
         async with await zmux.Session.connect(near) as client:
             server = await listener.accept()
@@ -2188,7 +2339,7 @@ async def test_shutdown_refuses_new_sessions() -> None:
             with pytest.raises(zmux.ListenerClosedError):
                 await listener.accept()
             listener.undrain()
-            near, far = await _connected_carriers()
+            near, far = await connected_carriers()
             handling = asyncio.ensure_future(listener.handle_pipe(far))
             refused: zmux.SessionClosedError
             try:
@@ -2294,16 +2445,21 @@ async def test_handle_pipe_withdraw_before_start_and_during_transform() -> None:
     import socket
 
     entered, resume = asyncio.Event(), asyncio.Event()
+    abandoned = asyncio.Event()
 
     async def transform(
         input_pipe: zmux.PipeIo, hint: zmux.adapter.PipeHint
     ) -> zmux.PipeIo:
         entered.set()
-        await resume.wait()
+        try:
+            await resume.wait()
+        except asyncio.CancelledError:
+            abandoned.set()
+            raise
         return input_pipe
 
     async with (
-        asyncio.timeout(5),
+        asyncio.timeout(WATCHDOG),
         zmux.Listener(
             listener_config=zmux.ListenerConfig(inbound_transform=transform)
         ) as listener,
@@ -2323,10 +2479,16 @@ async def test_handle_pipe_withdraw_before_start_and_during_transform() -> None:
         handling = asyncio.ensure_future(listener.handle_pipe(server))
         connecting = asyncio.ensure_future(zmux.Session.connect(client))
         await entered.wait()
-        resume.set()
+        # The transform holds the carrier and nothing waits on a clock: the
+        # withdrawal is decided while it runs, and only then may it return.
+        # Releasing it in the same loop turn as the cancellation would leave
+        # the order between its result and the withdrawal to the threads.
         handling.cancel()
         with pytest.raises(asyncio.CancelledError):
             await handling
+        # The abandoned call is cancelled; the carrier closes without a byte.
+        await abandoned.wait()
+        resume.set()
         with pytest.raises(zmux.ZmuxError):
             await connecting
         assert listener.stats().sessions == 0
@@ -2426,16 +2588,6 @@ async def serve_test_http(listener: zmux.Listener) -> tuple[str, int]:
     return await listener.serve_http(str(IPv4Address(INADDR_LOOPBACK)), 0)
 
 
-async def _connected_carriers() -> tuple[zmux.PipeIo, zmux.PipeIo]:
-    import socket
-
-    left, right = socket.socketpair()
-    return (
-        zmux.pipe_from_streams(*await asyncio.open_connection(sock=left)),
-        zmux.pipe_from_streams(*await asyncio.open_connection(sock=right)),
-    )
-
-
 # HS-30, HS-32
 async def test_listener_drain_can_be_reversed_and_replaced() -> None:
     async with asyncio.timeout(8), zmux.Listener() as listener:
@@ -2445,7 +2597,7 @@ async def test_listener_drain_can_be_reversed_and_replaced() -> None:
             else:
                 listener.drain(b"obsolete")
                 listener.drain(reason)
-            near, far = await _connected_carriers()
+            near, far = await connected_carriers()
             handling = asyncio.ensure_future(listener.handle_pipe(far))
             if reason is None:
                 async with await zmux.Session.connect(near) as client:
@@ -2506,7 +2658,7 @@ async def test_committed_setup_survives_cancellation_during_delivery(
         )
     )
     async with asyncio.timeout(8), zmux.Listener(listener_config=cfg) as listener:
-        near, far = await _connected_carriers()
+        near, far = await connected_carriers()
         arrival = listener.handle_pipe(far)
         frame = cast("CoroutineType[Any, Any, None]", arrival).cr_frame
         assert frame is not None
@@ -2589,7 +2741,7 @@ async def test_cancel_during_exporter_or_handshake(stage: str) -> None:
         if stage == "exporter":
             carrier, peer = zmux.adapter.pipe_pair(exporter=pending)
         else:
-            near, carrier = await _connected_carriers()
+            near, carrier = await connected_carriers()
             dial = asyncio.ensure_future(zmux.Session.connect(near))
         setup = asyncio.ensure_future(listener.handle_pipe(carrier))
         await entered.wait()
@@ -2624,7 +2776,7 @@ async def test_finished_bridge_receipt_is_idempotent() -> None:
 # HS-54
 async def test_cancelled_pipe_waiters_can_be_registered_again() -> None:
     async with asyncio.timeout(6), zmux.Listener() as listener:
-        near, far = await _connected_carriers()
+        near, far = await connected_carriers()
         setup = asyncio.ensure_future(listener.handle_pipe(far))
         async with await zmux.Session.connect(near) as client:
             server = await listener.accept()
@@ -2679,7 +2831,7 @@ async def test_bootstrap_keeps_its_decision_across_drain(refuse: bool) -> None:
     ):
         if refuse:
             listener.drain(b"captured")
-        a, b = await _connected_carriers()
+        a, b = await connected_carriers()
         setup = asyncio.ensure_future(listener.handle_pipe(b))
         dial = asyncio.ensure_future(zmux.Session.connect(a))
         await entered.wait()
@@ -2723,7 +2875,7 @@ async def test_draining_listener_accepts_a_resumption() -> None:
             config=cfg, listener_config=zmux.ListenerConfig(instance_id=b"drain")
         ) as listener,
     ):
-        near, far = await _connected_carriers()
+        near, far = await connected_carriers()
         setup = asyncio.ensure_future(listener.handle_pipe(far))
         async with await zmux.Session.connect(near, config=cfg) as client:
             server = await listener.accept()
@@ -2734,7 +2886,7 @@ async def test_draining_listener_accepts_a_resumption() -> None:
                 async for event in side.events():
                     if event.kind == zmux.EventKind.SESSION_SUSPENDED:
                         break
-            near, far = await _connected_carriers()
+            near, far = await connected_carriers()
             await asyncio.gather(client.add_pipe(near), listener.handle_pipe(far))
             assert await client.ping() >= 0
             server.close()
@@ -2961,7 +3113,7 @@ async def test_expired_split_half_cannot_join_its_replacement(first: str) -> Non
 # HS-02
 async def test_session_close_reaches_peer_after_handler_cancel() -> None:
     async with asyncio.timeout(6), zmux.Listener() as listener:
-        near, far = await _connected_carriers()
+        near, far = await connected_carriers()
         handling = asyncio.ensure_future(listener.handle_pipe(far))
         async with await zmux.Session.connect(near) as client:
             server = await listener.accept()

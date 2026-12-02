@@ -7,7 +7,7 @@ import pytest
 import zmux
 from zmux.helpers import Packet, PacketStream, SendPolicy, Sent
 
-from support import ORDERS, WATCHDOG, cancelled_as_it_completes
+from support import ORDERS, cancelled_as_it_completes
 from support import tcp_pair as pair
 
 DGRAM = zmux.Config(enable_datagrams=True)
@@ -288,10 +288,10 @@ async def upstream_stream(c: zmux.Session) -> tuple[zmux.BiStream, int]:
     return stream, up
 
 
-async def test_relay_sends_what_is_too_large_downstream_as_capsules() -> None:
-    # Datagrams on both hops, the second one's smaller (its carrier takes
-    # records of at most 8192 bytes): only the datagram too large there goes
-    # on as a capsule.
+async def test_relay_drops_what_exceeds_only_the_record_limit() -> None:
+    # The second hop's carrier takes records of at most 8192 bytes, but its
+    # peer announced no such limit: a datagram above the path's limit is
+    # dropped as too large, never turned into a capsule.
     async with (
         pair(DGRAM, DGRAM) as (c, relay_in, _l1),
         pair(DGRAM, DGRAM, max_record=8192) as (relay_out, server, _l2),
@@ -301,111 +301,16 @@ async def test_relay_sends_what_is_too_large_downstream_as_capsules() -> None:
         (send, recv), up = await upstream_stream(c)
         assert down < up
         q = await accept_relayed(server)
-        # The largest datagram downstream goes on as one, a byte more as a
-        # capsule.
         send.send_datagram(b"s" * down, 0)
         send.send_datagram(b"L" * (down + 1), 0)
-        got = {await asyncio.wait_for(q.recv(), 5) for _ in range(2)}
-        assert got == {Packet(0, b"s" * down), Packet(0, b"L" * (down + 1))}
-        st = q.stats()
-        assert (st.received_datagrams, st.received_capsules) == (1, 1)
+        assert await asyncio.wait_for(q.recv(), 5) == Packet(0, b"s" * down)
         await send.finish()
         assert await asyncio.wait_for(q.recv(), 5) is None
+        st = q.stats()
+        assert (st.received_datagrams, st.received_capsules) == (1, 0)
         await q.close()
         assert await asyncio.wait_for(recv.read_to_end(), 5) == b""
         f = (await asyncio.wait_for(task, 10)).a_to_b
-        assert f.datagrams_as_capsules == 1 and f.datagram_bytes == 2 * down + 1
-        assert (f.drops.total, f.drops.dropped_too_large) == (0, 0)
-        assert f.end is zmux.helpers.SpliceEnd.FINISHED
-
-
-RELAY_DGRAM = DGRAM.replace(
-    datagram=zmux.DatagramConfig(stream_receive_bytes=None), datagram_queue_delay=None
-)
-
-
-async def stage_fallback(
-    send: zmux.SendStream, target: zmux.RecvStream, payload: bytes
-) -> None:
-    """Fence a large datagram with a small one on the same stream and TCP hop."""
-    send.send_datagram(payload)
-    send.send_datagram(b"fence")
-    assert (await target.read_datagram()).payload == b"fence"
-
-
-async def test_relay_fin_inside_a_capsule() -> None:
-    # The relay resets at the complete capsule boundary and drops the datagram
-    # that was waiting behind the truncated capsule.
-    async with (
-        asyncio.timeout(WATCHDOG),
-        pair(RELAY_DGRAM, RELAY_DGRAM) as (c, relay_in, _l1),
-        pair(RELAY_DGRAM, RELAY_DGRAM, max_record=8192) as (relay_out, server, _l2),
-        asyncio.TaskGroup() as tasks,
-    ):
-        task, _ = await relayed(relay_in, relay_out, tasks=tasks)
-        (send, recv), up = await upstream_stream(c)
-        reply, incoming = await server.accept_bi()
-        complete = b"complete"
-        await send.write(capsule(complete) + capsule(b"x" * 40)[:10])
-        await incoming.wait_readable()
-        await stage_fallback(send, incoming, b"L" * up)
-        await send.finish()
-        q = PacketStream(reply, incoming)
-        assert await q.recv() == Packet(0, complete)
-        with pytest.raises(zmux.StreamResetError) as r:
-            await q.recv()
-        assert r.value.code == zmux.ApplicationErrorCode.ZMUX_PACKET_ERROR
-        assert r.value.reliable_size == len(capsule(complete))
-        await q.close()
-        assert await recv.read_to_end() == b""
-        done = await task
-        assert done.b_to_a.end is zmux.helpers.SpliceEnd.FINISHED
-        f = done.a_to_b
-        assert f.drops.total == 1 and f.drops.dropped_too_large == 0
-        assert f.datagrams_as_capsules == 0 and f.datagram_bytes == len(b"fence")
-        assert f.end is zmux.helpers.SpliceEnd.PACKET_ERROR
-        assert f.code is None
-
-
-async def test_relay_capsule_queue_full() -> None:
-    # Inside a capsule the datagrams that need a capsule wait for its end,
-    # a bounded number of them: the rest are dropped, counted in
-    # `drops.dropped_queue_full`.
-    async with (
-        asyncio.timeout(WATCHDOG),
-        pair(RELAY_DGRAM, RELAY_DGRAM) as (c, relay_in, _l1),
-        pair(RELAY_DGRAM, RELAY_DGRAM, max_record=8192) as (relay_out, server, _l2),
-        asyncio.TaskGroup() as tasks,
-    ):
-        slots = 2
-        task, _ = await relayed(
-            relay_in,
-            relay_out,
-            tasks=tasks,
-            limits=zmux.helpers.SpliceLimits(queue_items=slots),
-        )
-        (send, recv), up = await upstream_stream(c)
-        reply, incoming = await server.accept_bi()
-        whole = capsule(b"x" * 40)
-        await send.write(whole[:10])
-        await incoming.wait_readable()
-        # Fill the fallback FIFO while leaving backing capacity to admit each
-        # input. Only the oversized datagrams need an entry in the FIFO.
-        sent = slots + 1
-        for i in range(sent):
-            await stage_fallback(send, incoming, bytes([i]) * up)
-        await send.write(whole[10:])
-        await send.finish()
-        q = PacketStream(reply, incoming)
-        got = [p async for p in q]
-        await q.close()
-        assert await recv.read_to_end() == b""
-        f = (await task).a_to_b
-        assert len(got) - 1 == f.datagrams_as_capsules == slots
-        assert f.drops.total == f.drops.dropped_queue_full == 1
-        assert f.datagram_bytes == slots * up + sent * len(b"fence")
-        assert f.datagrams_as_capsules + f.drops.total == sent
-        assert got == [Packet(0, b"x" * 40)] + [
-            Packet(0, bytes([i]) * up) for i in range(f.datagrams_as_capsules)
-        ]
+        assert f.datagrams_as_capsules == 0 and f.datagram_bytes == down
+        assert (f.drops.total, f.drops.dropped_too_large) == (1, 1)
         assert f.end is zmux.helpers.SpliceEnd.FINISHED
