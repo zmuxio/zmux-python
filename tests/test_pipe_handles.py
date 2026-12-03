@@ -205,10 +205,12 @@ async def test_pipe_attached_covers_quic_connections(tls: Tls) -> None:
 
 async def test_the_accept_queue_defaults_to_1024_and_is_validated() -> None:
     assert zmux.ListenerConfig().max_unaccepted == 1024
-    for limit in (None, 0, 1, 2**40):
+    max_native_count = 2 * sys.maxsize + 1
+    for limit in (None, 0, 1, max_native_count):
         zmux.Listener(listener_config=zmux.ListenerConfig(max_unaccepted=limit)).close()
-    with pytest.raises(ValueError, match="max_unaccepted"):
-        zmux.Listener(listener_config=zmux.ListenerConfig(max_unaccepted=-1))
+    for limit in (-1, max_native_count + 1):
+        with pytest.raises(ValueError, match="max_unaccepted"):
+            zmux.Listener(listener_config=zmux.ListenerConfig(max_unaccepted=limit))
     with pytest.raises(ValueError, match="max_unaccepted"):
         zmux.Listener(
             listener_config=zmux.ListenerConfig(max_unaccepted=1.5)  # type: ignore[arg-type]
