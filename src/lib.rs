@@ -7221,6 +7221,7 @@ impl Listener {
         d.set_item("rejected", st.rejected)?;
         d.set_item("refused", st.refused)?;
         d.set_item("timed_out", st.timed_out)?;
+        d.set_item("peak_pending", st.peak_pending)?;
         let a = &st.admission;
         let ad = PyDict::new(py);
         ad.set_item("accepted", a.accepted)?;

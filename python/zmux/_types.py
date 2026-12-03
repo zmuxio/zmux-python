@@ -1019,7 +1019,8 @@ class AdmissionStats:
 class ListenerStats:
     """What happened to a listener's carriers: counts since it was made.
     `rejected` counts the listener's own rejections only (nothing sent for any);
-    the admission's decisions are in `admission`."""
+    the admission's decisions are in `admission`. `peak_pending` is the
+    highest number of pending carrier slots held at once, including stalls."""
 
     sessions: int
     joins: int
@@ -1028,6 +1029,7 @@ class ListenerStats:
     refused: int
     timed_out: int
     admission: AdmissionStats = AdmissionStats()
+    peak_pending: int = 0
 
 
 class CarrierKind(_Enum):

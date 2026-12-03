@@ -403,6 +403,7 @@ async def test_pipe_and_listener_stats() -> None:
         ls = listener.stats()
         assert isinstance(ls, zmux.ListenerStats)
         assert (ls.sessions, ls.joins, ls.rejected) == (1, 0, 0)
+        assert ls.peak_pending == 1
         # Each direction's state is of its own type.
         assert st.outbound is zmux.OutboundState.ACTIVE
         assert st.inbound is zmux.InboundState.OPEN
