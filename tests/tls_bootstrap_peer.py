@@ -25,8 +25,9 @@ async def exchange(session: zmux.Session, *, client: bool) -> None:
         raise ValueError("expected one TLS bootstrap pipe")
     if not client:
         await send.write(actual)
-        await send.finish()
+        # The client can close the session as soon as it reads the FIN.
         await send.flush()
+        await send.finish()
 
 
 async def main(args: list[str]) -> None:
