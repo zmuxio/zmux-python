@@ -541,6 +541,16 @@ class Principal:
 
 
 @dataclass(frozen=True, slots=True)
+class Resolution:
+    """What a `Gate` knows of a Handle before any authentication
+    (`Gate.resolve`): its pre-shared key and, optionally, the server's static
+    key its clients pin (`None`: the `SecureServer`'s default key)."""
+
+    psk: bytes
+    static_key: _zmux.StaticKey | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class AppData:
     """Application handshake data of one message (1, 2 or 3). `forward_secret`: under
     keys with forward secrecy (message 1 is under the pre-shared key alone, and can be
@@ -596,6 +606,9 @@ class Peer:
     app_data: tuple[AppData, ...]
     pq_confidential: bool
     pq_authenticated: bool
+    server_key_id: bytes | None = None
+    """On the server, the KeyId of the static key it handshook with (the one
+    `Gate.resolve` chose or the default); `None` on the client."""
 
 
 class RttSource(_Enum):
@@ -834,6 +847,12 @@ class PipeStats:
     held_by: frozenset[Literal["local", "peer"]]
     """Who holds it: this endpoint (`Pipe.set_hold`, `PipeOptions.hold`)
     and/or the peer."""
+    hold_settled: bool
+    """This end's hold settled: the peer applied it and every record already
+    sent on the pipe was acknowledged or reinjected (`Pipe.wait_held()`);
+    `False` without a local hold."""
+    member_id: int | None
+    """The member owning the pipe; `None` before the attachment is indexed."""
     health: PipeHealth
     """Directional service and stability from the same capture."""
     accounting: PipeAccounting | None
@@ -890,6 +909,12 @@ class PipeStats:
     rtt_source: RttSource | str | None
     smoothed_rtt: float | None
     min_rtt: float | None
+    latest_rtt: float | None
+    """The most recent RTT sample of this pipe, from the source `rtt_source`
+    names; `None` before the first."""
+    since_last_rtt: float | None
+    """The age of `latest_rtt` on the session clock; `None` when
+    `latest_rtt` is."""
     rttvar: float | None
     one_way_delay: float | None
     delivery_rate: int | None
@@ -1397,6 +1422,7 @@ class EventKind(_Enum):
     JOIN_AUTH_FAILED = "JoinAuthFailed"
     PIPE_PRIORITY_CHANGED = "PipePriorityChanged"
     PIPE_HOLD = "PipeHold"
+    PIPE_HOLD_SETTLED = "PipeHoldSettled"
     PIPE_QUALITY_CHANGED = "PipeQualityChanged"
     TIER_SATURATION = "TierSaturation"
     CAPACITY_BELOW = "CapacityBelow"
@@ -1510,6 +1536,16 @@ class PipeHold(Event):
     pipe: PipeId
     held: bool
     """Held by either end."""
+    held_by: frozenset[Literal["local", "peer"]]
+
+
+@dataclass(frozen=True, slots=True)
+class PipeHoldSettled(Event):
+    """This end's hold of an attachment settled (`Pipe.wait_held()`). The
+    release of a hold is a `PipeHold` event."""
+
+    kind: ClassVar[EventKind] = EventKind.PIPE_HOLD_SETTLED
+    pipe: PipeId
     held_by: frozenset[Literal["local", "peer"]]
 
 
@@ -1802,6 +1838,7 @@ _EVENTS: dict[str, type[Event]] = {
         JoinAuthFailed,
         PipePriorityChanged,
         PipeHold,
+        PipeHoldSettled,
         PipeQualityChanged,
         TierSaturation,
         CapacityBelow,

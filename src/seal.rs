@@ -350,6 +350,7 @@ fn peer_obj<'p>(py: Python<'p>, p: &seal::Peer) -> PyResult<Bound<'p, PyAny>> {
         app_data_obj(py, &p.app_data)?,
         p.pq_confidential,
         p.pq_authenticated,
+        p.server_key_id.as_ref().map(|id| PyBytes::new(py, id)),
     ))
 }
 
@@ -768,8 +769,9 @@ fn establish<'p>(
     })
 }
 
-/// A host's gate: `resolve(handle, source)` returning the pre-shared key,
-/// `credential(handle, profile, local_context, source)` returning `(type, bytes)` or
+/// A host's gate: `resolve(handle, source)` returning a `Resolution` (the pre-shared key
+/// and optionally the Handle's static key),
+/// `credential(handle, profile, local_context, source, server_key_id)` returning `(type, bytes)` or
 /// `None`, and `commit(handle, peer, source)` whose result is the session's `admitted`.
 /// Each raises `VerifyRejectedError` or `VerifyUnavailableError` to refuse; any other exception
 /// is a rejection.
@@ -780,14 +782,21 @@ impl seal::Gate for PyGate {
         &'a self,
         handle: &'a [u8],
         source: Option<SocketAddr>,
-    ) -> BoxFuture<'a, Result<Vec<u8>, VerifyError>> {
+    ) -> BoxFuture<'a, Result<seal::Resolution, VerifyError>> {
         let handle = handle.to_vec();
         Box::pin(call_method(
             &self.0,
             "resolve",
             &self.1,
             move |py| (PyBytes::new(py, &handle), source_obj(source)).into_pyobject(py),
-            |v| v.extract::<Vec<u8>>(),
+            |v| {
+                let psk = v.getattr("psk")?.extract::<Vec<u8>>()?;
+                let resolution = seal::Resolution::new(psk);
+                Ok(match v.getattr("static_key")? {
+                    k if k.is_none() => resolution,
+                    k => resolution.with_static_key(k.cast::<StaticKey>()?.get().0.clone()),
+                })
+            },
             None,
         ))
     }
@@ -798,6 +807,7 @@ impl seal::Gate for PyGate {
         profile: seal::Profile,
         local_context: &'a [u8],
         source: Option<SocketAddr>,
+        server_key_id: seal::KeyId,
     ) -> BoxFuture<'a, Result<Option<seal::Credential>, VerifyError>> {
         let (handle, local_context) = (handle.to_vec(), local_context.to_vec());
         Box::pin(call_method(
@@ -810,6 +820,7 @@ impl seal::Gate for PyGate {
                     profile.value(),
                     PyBytes::new(py, &local_context),
                     source_obj(source),
+                    PyBytes::new(py, &server_key_id),
                 )
                     .into_pyobject(py)
             },
@@ -846,7 +857,7 @@ impl seal::Gate for PyGate {
 #[pyclass(frozen, module = "zmux")]
 pub(crate) struct SecureServer {
     gate: Py<PyAny>,
-    static_key: seal::StaticKey,
+    static_key: Option<seal::StaticKey>,
     accepted_profiles: Vec<u64>,
     allow_record_mode: Option<Arc<Py<PyAny>>>,
     shaper: Option<zmux::shaping::HandshakeShaper>,
@@ -867,7 +878,7 @@ impl seal::Gate for NoGate {
         &'a self,
         _: &'a [u8],
         _: Option<SocketAddr>,
-    ) -> BoxFuture<'a, Result<Vec<u8>, VerifyError>> {
+    ) -> BoxFuture<'a, Result<seal::Resolution, VerifyError>> {
         Box::pin(async { Err(VerifyError::unavailable("unused")) })
     }
     fn credential<'a>(
@@ -876,6 +887,7 @@ impl seal::Gate for NoGate {
         _: seal::Profile,
         _: &'a [u8],
         _: Option<SocketAddr>,
+        _: seal::KeyId,
     ) -> BoxFuture<'a, Result<Option<seal::Credential>, VerifyError>> {
         Box::pin(async { Err(VerifyError::unavailable("unused")) })
     }
@@ -892,10 +904,10 @@ impl seal::Gate for NoGate {
 impl SecureServer {
     /// Checked here: an unknown or reserved Profile or an empty list in
     /// `accepted_profiles` (unset: 1 and 3; list 4 or 5 to accept a Profile without a pre-shared key), a key
-    /// of zeros, and `require_pq_auth` without a client verifier or with a pin of a static
+    /// of zeros, no `static_key` with an accepted Profile that has no Handle to resolve a key by, and `require_pq_auth` without a client verifier or with a pin of a static
     /// key alone raise `ValueError`.
     #[new]
-    #[pyo3(signature = (gate, static_key, *, accepted_profiles=None, allow_record_mode=None,
+    #[pyo3(signature = (gate, static_key=None, *, accepted_profiles=None, allow_record_mode=None,
         shaper=None, shaping_limits=None, client_verifier=None, local_context=b"".to_vec(),
         require_pq_auth=false, signer=None, app_data=None,
         max_app_data=Some(seal::DEFAULT_MAX_APP_DATA)))]
@@ -903,7 +915,7 @@ impl SecureServer {
     fn new(
         py: Python<'_>,
         gate: Py<PyAny>,
-        static_key: PyRef<'_, StaticKey>,
+        static_key: Option<PyRef<'_, StaticKey>>,
         accepted_profiles: Option<Vec<u64>>,
         allow_record_mode: Option<Py<PyAny>>,
         shaper: Option<&Bound<'_, PyAny>>,
@@ -923,7 +935,7 @@ impl SecureServer {
         }
         let this = Self {
             gate,
-            static_key: static_key.0.clone(),
+            static_key: static_key.map(|k| k.0.clone()),
             accepted_profiles: accepted_profiles
                 .unwrap_or_else(|| seal::ServerOptions::default().accepted_profiles),
             allow_record_mode: allow_record_mode.map(Arc::new),

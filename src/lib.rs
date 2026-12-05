@@ -286,6 +286,7 @@ fn pipe_err(e: zmux::PipeError) -> PyErr {
         zmux::PipeError::JoinSecretSet => raise("JoinSecretSetError", &e, false, None),
         zmux::PipeError::UnknownPipe => raise("PipeGoneError", &e, false, None),
         zmux::PipeError::WrongDirection => raise("PipeDirectionError", &e, false, None),
+        zmux::PipeError::NotHeld => raise("PipeNotHeldError", &e, false, None),
         // The peer sent an authenticated refusal. Closing without a Reply
         // follows the underlying confirmation failure instead.
         zmux::PipeError::Failed(F::JoinRefused) => {
@@ -1298,6 +1299,10 @@ type Chain = (
 );
 
 impl TlsConfig {
+    #[allow(
+        deprecated,
+        reason = "rustls deprecates its ring provider for lacking post-quantum groups; the wheels use ring to build without a C toolchain"
+    )]
     fn provider() -> Arc<rustls::crypto::CryptoProvider> {
         Arc::new(rustls::crypto::ring::default_provider())
     }
@@ -4651,6 +4656,11 @@ fn event_obj(py: Python<'_>, e: &zmux::SessionEvent) -> PyResult<Py<PyAny>> {
             d.set_item("held_by", hold_sources(*held_by))?;
             "PipeHold"
         }
+        E::PipeHoldSettled { pipe, held_by, .. } => {
+            d.set_item("pipe", pipe.get())?;
+            d.set_item("held_by", hold_sources(*held_by))?;
+            "PipeHoldSettled"
+        }
         E::PipeQualityChanged {
             pipe,
             smoothed_rtt,
@@ -5182,6 +5192,8 @@ fn stats_dict<'p>(py: Python<'p>, s: &zmux::PipeStats) -> PyResult<Bound<'p, PyA
     d.set_item("pipe", s.pipe.get())?;
     d.set_item("held", s.held)?;
     d.set_item("held_by", hold_sources(s.held_by))?;
+    d.set_item("hold_settled", s.hold_settled)?;
+    d.set_item("member_id", s.member.map(|m| m.0))?;
     d.set_item(
         "carrier_sample",
         s.carrier_sample
@@ -5244,6 +5256,8 @@ fn stats_dict<'p>(py: Python<'p>, s: &zmux::PipeStats) -> PyResult<Bound<'p, PyA
     d.set_item("ack_delivery", delivery.transpose()?)?;
     d.set_item("smoothed_rtt", dur(s.smoothed_rtt))?;
     d.set_item("min_rtt", dur(s.min_rtt))?;
+    d.set_item("latest_rtt", dur(s.latest_rtt))?;
+    d.set_item("since_last_rtt", dur(s.since_last_rtt))?;
     d.set_item("rttvar", dur(s.rttvar))?;
     d.set_item("one_way_delay", dur(s.one_way_delay))?;
     d.set_item("queue_delay", dur(s.queue_delay))?;
@@ -5344,6 +5358,11 @@ impl Pipe {
     fn wait_attached<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
         let p = self.0.clone();
         future_into_py(py, async move { p.attached().await.map_err(pipe_err) })
+    }
+    /// Waits until this end's hold of the pipe settled (`set_hold`).
+    fn wait_held<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
+        let p = self.0.clone();
+        future_into_py(py, async move { p.wait_held().await.map_err(pipe_err) })
     }
     /// Waits for the protocol outcome and release of the carrier, lanes and attachment workers.
     fn wait_closed<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {

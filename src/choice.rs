@@ -336,7 +336,8 @@ impl CarrierCache {
         import_limit=Some(zmux::DEFAULT_CARRIER_CACHE_IMPORT_ENTRIES),
         import_byte_limit=Some(zmux::DEFAULT_CARRIER_CACHE_IMPORT_BYTES),
         max_entries=Some(zmux::DEFAULT_CARRIER_CACHE_ENTRIES.get()),
-        max_age=None, min_weight=0.0, clock_domain=None, wall_clock=None))]
+        max_age=None, min_weight=0.0, clock_domain=None, wall_clock=None,
+        rtt_quantizer=None))]
     fn new(
         half_life: Option<f64>,
         drop_window: Option<f64>,
@@ -352,8 +353,28 @@ impl CarrierCache {
         min_weight: f64,
         clock_domain: Option<&crate::host::ClockDomain>,
         wall_clock: Option<&WallClock>,
+        rtt_quantizer: Option<Py<PyAny>>,
     ) -> PyResult<Self> {
         let mut config = zmux::CarrierCacheConfig::default();
+        if let Some(map) = rtt_quantizer {
+            if !Python::attach(|py| map.bind(py).is_callable()) {
+                return Err(pyo3::exceptions::PyTypeError::new_err(
+                    "rtt_quantizer is a callable",
+                ));
+            }
+            // A failing callable leaves the score on the unquantized RTT.
+            config = config.with_rtt_quantizer(move |rtt| {
+                Python::attach(|py| {
+                    map.bind(py)
+                        .call1((rtt.as_secs_f64(),))
+                        .and_then(|v| v.extract::<f64>())
+                        .map_err(|e| e.write_unraisable(py, None))
+                        .ok()
+                        .and_then(|s| Duration::try_from_secs_f64(s).ok())
+                        .unwrap_or(rtt)
+                })
+            });
+        }
         if let Some(clock) = wall_clock {
             let timestamp = clock.0.clone();
             config = config.with_wall_clock(move || wall_time(timestamp.load(Ordering::Relaxed)));

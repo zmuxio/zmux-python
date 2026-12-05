@@ -644,6 +644,18 @@ impl SessionController {
             .map_err(controller_error)
     }
 
+    /// Moves registered candidates to new cache keys, for example after a
+    /// network change: `keys` maps candidate identities to keys.
+    fn rekey_candidates(&self, keys: BTreeMap<String, String>) -> PyResult<()> {
+        self.0
+            .rekey_candidates(
+                keys.into_iter()
+                    .map(|(id, key)| (zmux::CandidateId::from(id.as_str()), key))
+                    .collect(),
+            )
+            .map_err(controller_error)
+    }
+
     /// Requests shutdown of the controller and its bindings.
     fn close(&self) {
         self.0.close();

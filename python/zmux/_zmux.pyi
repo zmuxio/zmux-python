@@ -1145,8 +1145,16 @@ class CarrierCache:
         min_weight: float = 0.0,
         clock_domain: ClockDomain | None = None,
         wall_clock: WallClock | None = None,
+        rtt_quantizer: Callable[[float], float] | None = None,
     ) -> None:
         """Creates an empty cache with optional scoring and retry settings.
+
+        `rtt_quantizer` maps an RTT in seconds to the value the score uses
+        (for example a bucket, so that small differences do not reorder
+        candidates). It runs on every score, is light and without side
+        effects, and does not change the stored evidence; a result of zero
+        or less, or an exception (reported as unraisable), scores the RTT
+        unchanged.
 
         A retry profile supplies its own settings in place of `backoff`.
 
@@ -1304,6 +1312,17 @@ class SessionController:
         bootstrap: str | None = None,
     ) -> SessionControl:
         """Replace the exact current binding while retaining the session."""
+    def rekey_candidates(self, keys: Mapping[str, str]) -> None:
+        """Moves registered candidates to new cache keys, for example after
+        a network change. `keys` maps candidate identities to keys. A key
+        names the experience namespace (score, cooldown, retry cadence,
+        history) used for the future decisions of every session this
+        controller serves; it is not the candidate's identity. Members and
+        attempts keep the key they were started or bound with, and their
+        feedback is charged to it; the recovery demand of each bound session
+        moves to the new keys. The update is atomic: an unknown identity, an
+        empty key or a closed controller raises `SessionControllerError` and
+        nothing changes."""
     def close(self) -> None:
         """Requests shutdown of the controller and its bindings."""
     async def done(self) -> None:
@@ -2006,6 +2025,17 @@ class Pipe:
         `joined()` returned and the peer acknowledged a byte of it (an
         inbound-only pipe: once a record arrived). `PipeError` if the join
         failed or the pipe ended first; bound it with `asyncio.timeout`."""
+    async def wait_held(self) -> None:
+        """Waits until this end's hold of the pipe (`set_hold`) settled: the
+        peer applied the hold (it acknowledged the status carrying it,
+        confirmed a held join, or has no outbound direction left on the
+        attachment) and every stream record already sent on the pipe was
+        acknowledged or reinjected. The peer then sends no new traffic on
+        it; frames it had in flight may still arrive. `PipeNotHeldError` if
+        this end's hold is not set, or is released (even if set again) while
+        waiting; `PipeGoneError` or `PipeError` if the pipe goes away or
+        fails; the session's error if it ends. Cancelling leaves the hold as
+        it is."""
     async def wait_closed(self) -> None:
         """Waits until the pipe ended: returns once every direction closed
         (or the session released it); `PipeError` if it failed or the
@@ -3164,13 +3194,24 @@ class Gate(Protocol):
     `credential` chooses the server's credential by the Handle, the Profile and the
     local context; `commit` admits the client after message 3, and its result is the
     session's `admitted`. Raise `RefusalError` from `commit` to select an application
-    close when the client accepts early parameters."""
+    close when the client accepts early parameters. `resolve` runs before any
+    authentication: it returns the Handle's pre-shared key and, to give the
+    Handle its own server key, that `StaticKey` (`None`: the `SecureServer`'s
+    default). `credential` gets the KeyId of the static key the handshake uses
+    (`server_key_id`), which the credential is to name; `Peer.server_key_id` of
+    `commit` is the same."""
 
     def resolve(
         self, handle: bytes, source: _Source, /
-    ) -> bytes | Awaitable[bytes]: ...
+    ) -> _t.Resolution | Awaitable[_t.Resolution]: ...
     def credential(
-        self, handle: bytes, profile: int, local_context: bytes, source: _Source, /
+        self,
+        handle: bytes,
+        profile: int,
+        local_context: bytes,
+        source: _Source,
+        server_key_id: bytes,
+        /,
     ) -> tuple[int, bytes] | Awaitable[tuple[int, bytes] | None] | None: ...
     def commit(
         self, handle: bytes, peer: _t.Peer, source: _Source, /
@@ -3225,13 +3266,16 @@ class SecureServer:
     `max_app_data` bounds the client's (`DEFAULT_MAX_APP_DATA` bytes; `None`: no bound
     beyond the message). `allow_record_mode(mode, peer)` decides a mode other than
     Sealed; it may be `async` and runs on the event loop of the listener's
-    creation, cancelled (refusing) at the handshake timeout. An unknown or reserved Profile, a key of zeros, or `require_pq_auth`
+    creation, cancelled (refusing) at the handshake timeout. `static_key` is the default
+    server key; a Handle's `Resolution.static_key` overrides it, and without a
+    default a Profile that has no Handle (4, 5) cannot be accepted, and a Handle
+    whose resolution has no key is refused. An unknown or reserved Profile, a key of zeros, or `require_pq_auth`
     without a verifier or with a pin of a static key alone raises `ValueError` here."""
 
     def __new__(
         cls,
         gate: Gate,
-        static_key: StaticKey,
+        static_key: StaticKey | None = None,
         *,
         accepted_profiles: Iterable[int] | None = None,
         allow_record_mode: Callable[[_t.RecordMode, _t.Peer], bool | Awaitable[bool]]

@@ -72,12 +72,17 @@ class Gate:
         self.committed: list[zmux.Peer] = []
         self.notifications = CallbackSignal()
 
-    def resolve(self, handle: bytes, source: object) -> bytes:
+    def resolve(self, handle: bytes, source: object) -> zmux.Resolution:
         assert handle == HANDLE
-        return self.psk
+        return zmux.Resolution(self.psk)
 
     async def credential(
-        self, handle: bytes, profile: int, local_context: bytes, source: object
+        self,
+        handle: bytes,
+        profile: int,
+        local_context: bytes,
+        source: object,
+        server_key_id: bytes,
     ) -> tuple[int, bytes] | None:
         return self.cred
 

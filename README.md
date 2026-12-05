@@ -220,6 +220,12 @@ The shared quota-affinity scenario file is read by the three core
 implementations (Go, Rust and Java). The Python tests check only the binding
 mapping: the configuration, and that events, counters and snapshot fields
 reach Python correctly.
+`SessionController.rekey_candidates({identity: key})` moves registered
+candidates to new cache keys, for example after a network change: later
+decisions use the new key's experience, while members and attempts keep
+reporting to the key they started under. `CarrierCache(rtt_quantizer=f)` maps
+an RTT in seconds to the value the score uses, without changing the evidence.
+
 A `CarrierCache` keeps at most `max_entries` keys (4096; `None`: no bound):
 past it the least recently used key that no attempt, recovery demand or
 healthy member holds is evicted and reads as never seen, and
@@ -584,7 +590,13 @@ probed and carries no traffic in either direction while either end holds it
 (`PipeStats.held`, `held_by`; the `PipeHold` event reports each change).
 Holding the last attachment that serves suspends the session, or closes it
 with `NO_VIABLE_PATH`; `NotNegotiatedError` when the peer did not negotiate
-hold.
+hold. `await pipe.wait_held()` returns once this end's hold settled: the peer
+applied it and every record already sent on the pipe was acknowledged or
+reinjected, so the peer sends no new traffic on it (`PipeStats.hold_settled`;
+the `PipeHoldSettled` event). It raises `PipeNotHeldError` when the hold is
+not set or is released while waiting; cancelling leaves the hold as it is.
+`PipeStats.latest_rtt` and `since_last_rtt` give a pipe's most recent RTT
+sample and its age, and `member_id` the member that owns it.
 
 Give both ends `Config(max_pipes=8, pipe_auth=zmux.PipeAuth.psk(key).with_end_to_end())`
 (or `PipeAuth.exporter()` over TLS or QUIC; a first pipe from `establish`
@@ -857,8 +869,9 @@ pipe, peer = await zmux.establish(
 session = await zmux.Session.connect(pipe, config=config)
 ```
 
-`gate` is any object with `resolve(handle, source)`, `credential(handle,
-profile, local_context, source)` and `commit(handle, peer, source)`. A
+`gate` is any object with `resolve(handle, source)` returning a
+`zmux.Resolution(psk, static_key=None)`, `credential(handle, profile,
+local_context, source, server_key_id)` and `commit(handle, peer, source)`. A
 verifier is any object with `verify(input)` returning a `VerifyVerdict`, or
 raising `VerifyRejectedError` or `VerifyUnavailableError`; each callback may
 be synchronous or `async`. `signer=` takes a `zmux.SigningKey` (of
@@ -870,7 +883,10 @@ A node's static key is a `zmux.StaticKey`: `StaticKey.generate()` (which
 raises `SecureCarrierError` with `kind == "random_failed"` when the operating
 system's random source fails), `StaticKey.from_scalar(32 bytes)`, and the
 properties `public_key` and `scalar`. A server takes one in
-`SecureServer(gate, static_key)`; a client gives `establish(static_key=...)`,
+`SecureServer(gate, static_key)`; a Handle gets its own server key from
+`Resolution.static_key` (the `static_key` of the server is then the optional
+default, and a Profile without a Handle needs it), and `server_key_id`, also
+`Peer.server_key_id`, is the `KeyId` of the key the handshake used; a client gives `establish(static_key=...)`,
 and without one uses a key generated once per process. `zmux.static_key_id(key.public_key)`
 is the `KeyId` a `PinVerifier` pins. A handshake a verifier rejects raises
 `zmux.CredentialsFailedError`, any other failure of the secure carrier

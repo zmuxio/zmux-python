@@ -54,6 +54,7 @@ __all__ = [
     "PipeDirectionError",
     "PipeError",
     "PipeGoneError",
+    "PipeNotHeldError",
     "PipeUsedError",
     "PipesLostError",
     "PreambleTooLargeError",
@@ -378,6 +379,11 @@ class PipeGoneError(PipeError):
 class PipeDirectionError(PipeError):
     """The pipe has no send direction: `Pipe.wait_first_rtt()` of a
     receive-only attachment."""
+
+
+class PipeNotHeldError(PipeError):
+    """This end's hold of the pipe is not set, or was released while
+    `Pipe.wait_held()` waited."""
 
 
 class PipeAbortedError(PipeGoneError):
