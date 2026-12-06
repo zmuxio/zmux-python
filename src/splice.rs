@@ -960,7 +960,10 @@ impl SpliceControl {
     #[cfg(feature = "test-hooks")]
     #[pyo3(name = "_test_datagram_drops")]
     fn test_datagram_drops(&self) -> (u64, u64) {
-        self.0.fixture_datagram_drops()
+        {
+            let v = self.0.fixture_view();
+            (v.dropped_queue_full, v.dropped_limiter)
+        }
     }
 
     /// Observe local carrier settlement during and after this direction.

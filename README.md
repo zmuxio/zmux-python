@@ -198,14 +198,20 @@ original expiration in `ReplaceIntent(observations=...)`; the inbound direction
 (`direction=zmux.PipeHalf.INBOUND`) offers `current_rtt`, `delivery`, `load`,
 `queue_delay` (with its `lane`) and `peer_loss`. A reference tells its `source`,
 `direction`, `measurement`, `sampled_at` and `valid_until`. The controller
-checks that the observation still applies when it uses it. Capacity events identify the originating binding
+checks that the observation still applies when it uses it. `control.update_eligibility(zmux.EligibilityUpdate(...))` marks a
+candidate direction degraded or healthy; each `CandidateQualification`
+rests on such a reference, which must expire (`valid_until` set), so
+`health` is not accepted there. Capacity events identify the originating binding
 and batch. The controller snapshot reports opener and cleanup usage for
 the binding and the domain.
 `controller.open(target)` returns a session and its control handle. An
 empty target can also open a session with `None` as its handle when the
 client and peer did not negotiate multipath.
 `CarrierCache.retry_metrics(...)` gives the candidate's ordinary and
-missing-direction retry timing. `control.release()` releases a binding
+missing-direction retry timing and whether an attempt holds the key's
+in-flight token. `ControllerSnapshot.blocked` names why the controller is held
+back with a stable name such as `in_flight`, `confirmation`, `stale_target`,
+`cooling`, `recovery_wait`, `peer_retry` or `refusal_backoff`. `control.release()` releases a binding
 and preserves confirmed coverage.
 
 `MemberQuota(..., affinity=QuotaAffinity())` keeps a quota on one carrier
@@ -220,6 +226,12 @@ The shared quota-affinity scenario file is read by the three core
 implementations (Go, Rust and Java). The Python tests check only the binding
 mapping: the configuration, and that events, counters and snapshot fields
 reach Python correctly.
+`MemberQuota(..., primary_percent=67)` makes that percent of the quota's
+matched members primary (at least one) and the others standby in both
+directions; the receive side asks the peer. Zero, the default, turns it off,
+and a value outside 0..100 raises `ValueError`. A new percent set with
+`set_target` rewrites the flags in place. `ControllerSnapshot.roles` lists
+each such quota's primary and standby member IDs as `QuotaRoles`.
 `SessionController.rekey_candidates({identity: key})` moves registered
 candidates to new cache keys, for example after a network change: later
 decisions use the new key's experience, while members and attempts keep
@@ -321,10 +333,15 @@ pipe). `zmux.MAX_STREAM_CREDIT` (2**60) is the largest stream
 count: pass it as `max_incoming_streams` or `max_incoming_uni_streams` to
 let the peer open as many streams as the protocol can count.
 
-Datagram queues are bounded per stream by `datagram_stream_queue` (32
-datagrams) and `datagram_stream_bytes` (512 KiB; `None`: the count alone),
+Datagram queues are bounded per stream and direction by
+`datagram_stream_queue` (32 entries; 0 is the default, `None` unlimited) and
+`DatagramConfig.stream_receive_bytes` (512 KiB; 0 is the default, `None`
+unlimited); session datagrams are sent at the fixed urgency 3,
 and the session queue by `datagram_receive_queue` and
 `datagram_receive_bytes` (1 MiB), which does not count the stream queues.
+Outgoing datagram bytes, queued and in flight with every copy, are bounded
+by `datagram_send_bytes` (1 MiB; positive, there is no unbounded setting and 0
+raises ValueError).
 `session.send_datagram(data)` never waits and drops the oldest queued
 queued datagram when the send queue is full. If every slot is waiting for
 a native carrier outcome, the sender raises `DatagramDroppedError`; `await session.send_datagram_wait(data)`
@@ -776,9 +793,11 @@ the listener's own `ListenerConfig`, whose `limits` (a `ListenerLimits`)
 hold the initial bounds that `listener.set_limits(...)` changes while it runs
 (`listener.limits()` reads them): `max_pending` (1024; `None`: unlimited)
 bounds every carrier before it enters a session.
-`max_pending_per_source` counts a source by its prefix, `source_prefix_v4`
-(1 to 32, default 32) for IPv4 and `source_prefix_v6` (1 to 128, default 64)
-for IPv6; a value outside its range raises `ValueError`.
+`max_pending_per_source` counts a source by its prefix, the limits'
+`source_prefix_v4` (0 to 32; `None`: 32) for IPv4 and `source_prefix_v6`
+(0 to 128; `None`: 64) for IPv6, 0 counting a whole family as one source; a
+value outside its range raises `ValueError` and changes nothing.
+`set_limits` changes the prefixes for carriers that arrive afterwards.
 `ListenerConfig(max_unaccepted=...)` (1024; `None`: unlimited) bounds the
 sessions that finished establishing and wait for `accept()`; a session that
 finishes while the queue is full is refused with `CONNECTION_REFUSED`. Sessions
@@ -948,7 +967,12 @@ carrier to the byte-stream target after the accepted response head is flushed.
 the same peek deadline. Mark a verdict with `.labelled("service")` to group
 it in `Listener.variant_stats()`. With `fallback_on_peek_timeout=True`, a
 byte stream with a partial prefix is replayed to the fallback. Without a
-target it stalls. HTTP request bodies, message-framed carriers and late
+target it stalls. `peek_timeout` and `stall` share one convention: `zmux.AUTO`
+(the default) draws the value at random, a number (a `(min, max)` pair for
+`stall`) fixes it, and `peek_timeout=None` sets no peek timeout. A stall is
+always bounded, so `stall=None` raises TypeError. Behavior change:
+`peek_timeout=None` and `stall=None` used to draw at random; pass
+`zmux.AUTO` (or omit them) for that now. HTTP request bodies, message-framed carriers and late
 decision callbacks close on timeout.
 
 ## Early data

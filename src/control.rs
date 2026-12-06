@@ -5,7 +5,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
@@ -87,6 +87,7 @@ fn target_of(value: &Bound<'_, PyAny>) -> PyResult<zmux::SessionTarget> {
                 directions: directions(&q.getattr("directions")?)?,
                 candidates,
                 affinity: affinity_of(&q.getattr("affinity")?)?,
+                primary_percent: field_count("primary_percent", &q.getattr("primary_percent")?)?,
             })
         })?;
         let rotation = g.getattr("rotation")?;
@@ -134,6 +135,52 @@ fn target_of(value: &Bound<'_, PyAny>) -> PyResult<zmux::SessionTarget> {
         revision: count(value, "revision")?,
         groups,
         replace,
+    })
+}
+
+fn eligibility_of(value: &Bound<'_, PyAny>) -> PyResult<zmux::EligibilityUpdate> {
+    let positive = |name: &str| {
+        std::num::NonZeroU64::new(count::<u64>(value, name)?)
+            .ok_or_else(|| PyValueError::new_err(format!("{name} must be positive")))
+    };
+    Ok(zmux::EligibilityUpdate {
+        generation: positive("generation")?,
+        sequence: positive("sequence")?,
+        qualifications: sequence(&value.getattr("qualifications")?, |q| {
+            let until = q
+                .getattr("until")?
+                .extract::<Option<f64>>()?
+                .map(|v| instant(q.py(), "until", v))
+                .transpose()?;
+            let state = q.getattr("state")?;
+            if !state.is_instance(&types(q.py())?.getattr("CandidateEligibility")?)? {
+                return Err(PyTypeError::new_err(
+                    "state must be a zmux.CandidateEligibility",
+                ));
+            }
+            let state = match state.getattr("value")?.extract::<&str>()? {
+                "unknown" | "healthy" if until.is_some() => {
+                    return Err(PyValueError::new_err("only a degraded state takes until"));
+                }
+                "unknown" => zmux::CandidateEligibility::Unknown,
+                "healthy" => zmux::CandidateEligibility::Healthy,
+                "degraded" => zmux::CandidateEligibility::Degraded { until },
+                _ => return Err(PyValueError::new_err("unknown candidate eligibility")),
+            };
+            let reference = q.getattr("reference")?;
+            Ok(zmux::CandidateQualification {
+                candidate: q.getattr("candidate")?.extract::<&str>()?.into(),
+                direction: directions(&q.getattr("direction")?)?,
+                state,
+                reference: (!reference.is_none())
+                    .then(|| {
+                        reference
+                            .cast::<QualityReference>()
+                            .map(|r| r.get().0.clone())
+                    })
+                    .transpose()?,
+            })
+        })?,
     })
 }
 
@@ -833,7 +880,7 @@ fn controller_snapshot(py: Python<'_>, s: zmux::ControllerSnapshot) -> PyResult<
                 v.anchor.as_ref().map(|id| id.0.as_ref()),
                 v.return_candidate.as_ref().map(|id| id.0.as_ref()),
                 at(py, v.return_eligible_at)?,
-                v.blocked.map(|reason| kind_of(&reason)),
+                v.blocked.map(zmux::ControllerBlock::name),
             ))
         })?,
     )?;
@@ -845,6 +892,18 @@ fn controller_snapshot(py: Python<'_>, s: zmux::ControllerSnapshot) -> PyResult<
                 r.member.0,
                 crate::helpers::snake(&kind_of(&r.outcome)),
                 crate::helpers::snake(&kind_of(&r.reason)),
+            ))
+        })?,
+    )?;
+    usage.set_item(
+        "roles",
+        tuple(py, &s.roles, |r| {
+            types(py)?.getattr("QuotaRoles")?.call1((
+                &r.group,
+                &r.quota,
+                r.primary_percent,
+                PyTuple::new(py, r.primary.iter().map(|id| id.0))?,
+                PyTuple::new(py, r.standby.iter().map(|id| id.0))?,
             ))
         })?,
     )?;
@@ -875,7 +934,7 @@ fn controller_snapshot(py: Python<'_>, s: zmux::ControllerSnapshot) -> PyResult<
                 .as_ref()
                 .map(|r| attempt_result(py, r))
                 .transpose()?,
-            s.blocked.map(|reason| kind_of(&reason)),
+            s.blocked.map(zmux::ControllerBlock::name),
             at(py, s.next_retry)?,
         ),
         Some(&usage),
@@ -884,10 +943,24 @@ fn controller_snapshot(py: Python<'_>, s: zmux::ControllerSnapshot) -> PyResult<
 
 #[pymethods]
 impl SessionControl {
+    #[cfg(feature = "test-hooks")]
+    #[pyo3(name = "_test_revision")]
+    fn test_revision(&self) -> crate::host::TestRevision {
+        crate::host::TestRevision::controller(self.0.subscribe())
+    }
+
     /// Installs a strictly newer target, or the unchanged current revision.
     fn set_target(&self, target: &Bound<'_, PyAny>) -> PyResult<()> {
         self.0
             .set_target(target_of(target)?)
+            .map_err(controller_error)
+    }
+
+    /// Replaces this binding's direction qualifications; a rejected update
+    /// changes nothing.
+    fn update_eligibility(&self, update: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.0
+            .update_eligibility(eligibility_of(update)?)
             .map_err(controller_error)
     }
 

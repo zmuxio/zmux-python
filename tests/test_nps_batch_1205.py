@@ -291,3 +291,18 @@ def test_a_default_key_is_required_for_a_profile_without_handle() -> None:
         zmux.SecureServer(gate, accepted_profiles=[4, 5])
     with pytest.raises(ValueError):
         zmux.SecureServer(gate, zmux.StaticKey.from_scalar(bytes(32)))
+
+
+def test_datagram_send_bytes_and_copy_counters() -> None:
+    import zmux
+
+    assert zmux.Config().datagram_send_bytes == 1 << 20
+    assert "send_bytes" not in zmux.DatagramConfig.__dataclass_fields__
+    assert "open_fence" not in zmux.DatagramReplicaDegradation._fields
+    fields = zmux.SessionStats.__annotations__
+    for name in (
+        "datagram_copy_budget_dropped",
+        "datagram_copy_path_dropped",
+        "datagram_copy_independence_dropped",
+    ):
+        assert name in fields

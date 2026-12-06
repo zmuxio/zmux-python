@@ -110,9 +110,15 @@ class CallbackSignal:
 
 
 async def until(
-    source: zmux.Session | zmux.Listener | CallbackSignal, cond: Callable[[], object]
+    source: zmux.Session | zmux.Listener | zmux.SessionControl | CallbackSignal,
+    cond: Callable[[], object],
 ) -> None:
-    """Check a predicate after each observed callback or native owner commit."""
+    """Check a predicate after each observed callback or native publication.
+
+    Wait on the source the predicate reads: a controller snapshot is
+    published after the session commit it observes, so a predicate on
+    `SessionControl.snapshot()` waits on the control, not the session.
+    """
     observation: AbstractContextManager[Callable[[], Awaitable[None]]]
     if isinstance(source, CallbackSignal):
         observation = source.observe()

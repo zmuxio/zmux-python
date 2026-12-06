@@ -24,7 +24,12 @@ from typing import (
 )
 
 from . import _zmux
-from ._errors import CredentialsFailedError, RefusalError
+from ._errors import (
+    CredentialsFailedError,
+    RefusalError,
+    VerifyRejectedError,
+    VerifyUnavailableError,
+)
 
 if TYPE_CHECKING:
     from ._zmux import (
@@ -494,13 +499,24 @@ class RejectInfo:
     closes the carrier without an `on_reject` call. Other reasons are an error class of
     the handshake or the refusal's name, for example `"unknown_locator"`.
     `error` carries the credential failure for verifier, proof and PQ refusals,
-    or the application refusal for a gate commit."""
+    or the application refusal for a gate commit. For `"gate_error"` it carries
+    the resolver's failure (`VerifyRejectedError` or `VerifyUnavailableError`) or,
+    for an unusable resolution (a PSK of the wrong length for the Profile or an
+    all-zero static key), a `ValueError` naming which. `"unknown_handle"` and a
+    commit that fails without a `RefusalError` carry none."""
 
     profile: int | None
     record_mode: RecordMode | None
     reason: str
     source: tuple[str, int] | None
-    error: CredentialsFailedError | RefusalError | None = None
+    error: (
+        CredentialsFailedError
+        | RefusalError
+        | VerifyRejectedError
+        | VerifyUnavailableError
+        | ValueError
+        | None
+    ) = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1357,6 +1373,12 @@ class SessionStats:
     datagrams_dropped_send: int
     datagrams_dropped_recv: int
     datagrams_dropped_limit: int
+    datagram_copy_budget_dropped: int
+    """Requested extra copies not sent for the copy budget or `datagram_send_bytes`."""
+    datagram_copy_path_dropped: int
+    """Requested extra copies not sent for want of a usable path."""
+    datagram_copy_independence_dropped: int
+    """Requested extra copies not sent because independence could not be shown."""
     no_effect_budget: int
     smoothed_rtt: float | None
     min_rtt: float | None
@@ -1786,19 +1808,6 @@ class AffinityCause(_Enum):
     """The anchor left the target."""
 
 
-class AffinityBlocker(_Enum):
-    """Why an anchor was unavailable when its quota failed over."""
-
-    ORDINARY_COOLING = "ordinary_cooling"
-    """Ordinary cooldown after a fault."""
-    RETRY_AFTER = "retry_after"
-    """An authenticated peer retry or protocol refusal backoff."""
-    EXCLUDED = "excluded"
-    """Topology or authorization excludes the candidate."""
-    COVERAGE = "coverage"
-    """Its layout no longer covers the quota's directions."""
-
-
 @dataclass(frozen=True, slots=True)
 class QuotaCarrierChanged(Event):
     """A quota with carrier affinity changed its anchor candidate."""
@@ -1814,8 +1823,11 @@ class QuotaCarrierChanged(Event):
     """New anchor; `None` when it left the target."""
     cause: AffinityCause | str
     """Commit point of the change."""
-    blocker: AffinityBlocker | str | None
-    """For a failover, why the previous anchor was unavailable."""
+    blocker: str | None
+    """For a failover, why the previous anchor was unavailable, as a stable
+    name of `ControllerSnapshot.blocked`: `cooling` (a fault's cooldown or a
+    direction degradation), `peer_retry`, `refusal_backoff`, `unauthorized`
+    or `coverage`."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1870,7 +1882,6 @@ _ENUM_FIELDS: dict[str, type[_Enum]] = {
     "carrier": CarrierKind,
     "outcome": CandidateOutcome,
     "cause": AffinityCause,
-    "blocker": AffinityBlocker,
 }
 
 
@@ -2475,7 +2486,6 @@ class DatagramCarrier(_Enum):
 
 
 _DATAGRAM: Final[dict[str, Any]] = _DEFAULTS["datagram"]
-_DATAGRAM_PRIORITY = Priority(*_DATAGRAM["priority"])
 
 
 class DirectionHealth(NamedTuple):
@@ -2646,8 +2656,13 @@ class RetryMetrics(NamedTuple):
     recovery_retry_at: float | None
     faults: int
     suppressions: Mapping[str, int]
+    """Blocked start opportunities by reason, keyed by the stable names of
+    `ControllerSnapshot.blocked`, such as `cooling`, `in_flight` or
+    `candidate_avoided`."""
     elapsed: float | None
     remaining: float
+    in_flight: bool
+    """Whether an attempt holds the key's in-flight token."""
 
 
 class CarrierMeasurementSource(_Enum):
@@ -2789,7 +2804,6 @@ class DatagramReplicaDegradation(NamedTuple):
     budget: int
     no_eligible_pipe: int
     fate: int
-    open_fence: int
     size: int
     deadline: int
     carrier_rejected: int
@@ -2954,7 +2968,9 @@ class QuotaAffinityView(NamedTuple):
     return_eligible_at: float | None
     """Monotonic time at which the return candidate satisfies the hold, when known."""
     blocked: str | None
-    """Why starts on the anchor are currently held back, if they are."""
+    """Why starts on the anchor are currently held back, if they are: a candidate
+    stable name of `ControllerSnapshot.blocked`, such as `cooling`, `peer_retry`
+    or `in_flight`."""
 
 
 class AffinitySwitches(NamedTuple):
@@ -2997,6 +3013,18 @@ class ReplacementState(NamedTuple):
     """Reason, such as present, draining, awaiting_coverage, retired or gone."""
 
 
+class QuotaRoles(NamedTuple):
+    """Primary and standby members of one quota with a primary percent."""
+
+    group: str
+    quota: str
+    primary_percent: int
+    primary: tuple[int, ...]
+    """Members that carry traffic, in member ID order."""
+    standby: tuple[int, ...]
+    """Members whose every direction is standby, in member ID order."""
+
+
 class ControllerSnapshot(NamedTuple):
     """The controller's latest committed plan and associated core observation.
 
@@ -3015,6 +3043,12 @@ class ControllerSnapshot(NamedTuple):
     attempts: tuple[int, ...]
     last_attempt: AttemptResult | None
     blocked: str | None
+    """Why the controller is held back, as a stable name: `blocked_capacity`,
+    `blocked_execution`, `blocked_cleanup`, `queue_full`, `no_join_capacity`,
+    `unauthorized`, `no_eligible_candidate`, `candidate_avoided`, `cooling`,
+    `recovery_wait`, `peer_retry`, `refusal_backoff`, `dial_after`, `in_flight`,
+    `confirmation`, `stability`, `coverage`, `epoch`, `stale_target`,
+    `stale_decision`, `deadline` or `owner_closed`."""
     next_retry: float | None
     host_calls_in_flight: int
     """Opener slots still charged to this binding."""
@@ -3030,6 +3064,9 @@ class ControllerSnapshot(NamedTuple):
     """Anchor changes of this binding, by cause."""
     replacements: tuple[ReplacementState, ...] = ()
     """Current replacement outcomes, in intent and member order."""
+    roles: tuple[QuotaRoles, ...] = ()
+    """Roles last applied to quotas with a primary percent, in group and
+    quota order."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -3189,6 +3226,13 @@ class MemberQuota:
     candidates: tuple[TargetCandidate, ...] = field(kw_only=True)
     affinity: QuotaAffinity | None = field(default=None, kw_only=True)
     """Carrier affinity; `None` leaves it off."""
+    primary_percent: int = field(default=0, kw_only=True)
+    """Percent of the quota's matched members that are primary, at least
+    one; the others are standby. Zero turns the ratio off."""
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.primary_percent <= 100:
+            raise ValueError("primary_percent must be in 0..100")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -3234,6 +3278,54 @@ class ReplaceIntent:
     direction."""
     avoid: tuple[CandidateAvoidance, ...] = field(default=(), kw_only=True)
     """Candidates excluded from this replacement while their exclusions are active."""
+
+
+class CandidateEligibility(_Enum):
+    """A host's assessment of one candidate in one local direction."""
+
+    UNKNOWN = "unknown"
+    """No assessment: clears evidence-based degradation and keeps an accepted
+    end time."""
+    HEALTHY = "healthy"
+    """Clears the direction's degradation and its end time."""
+    DEGRADED = "degraded"
+    """Degraded until `CandidateQualification.until`, or, without one, for as
+    long as the evidence is valid. An accepted end time outlives the
+    attachment and its evidence."""
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateQualification:
+    """One candidate direction's assessment and the evidence it rests on."""
+
+    candidate: str
+    """ID of a registered candidate."""
+    direction: Directions
+    """`Directions.SEND` or `Directions.RECEIVE`, the direction of `reference`."""
+    state: CandidateEligibility
+    reference: _zmux.QualityReference | None = field(default=None, kw_only=True)
+    """Current evidence from an attachment of `candidate`
+    (`ControllerPath.quality_reference`); required unless `state` is
+    `UNKNOWN`. It must expire (`valid_until` set): evidence without a
+    validity, such as `health`, is not current, and the update raises
+    SessionControllerError."""
+    until: float | None = field(default=None, kw_only=True)
+    """End of a `DEGRADED` state in `time.monotonic()` seconds; only `DEGRADED`
+    takes one."""
+
+
+@dataclass(frozen=True, slots=True)
+class EligibilityUpdate:
+    """Every qualification of a controller binding, replacing the earlier ones
+    (`SessionControl.update_eligibility`). Within one `generation` the
+    `sequence` strictly increases; a new generation clears every earlier
+    fact, end times included, and may restart the sequence. Both are
+    positive."""
+
+    generation: int
+    sequence: int
+    qualifications: tuple[CandidateQualification, ...] = field(default=(), kw_only=True)
+    """The assessments; an omitted candidate direction is unknown."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -3300,18 +3392,19 @@ class DatagramSendOptions:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class DatagramConfig:
-    """Outgoing datagram defaults and queue bounds, plus the receive deduplication window."""
+    """Outgoing datagram defaults and queue bounds, plus the receive deduplication window.
+
+    `stream_receive_bytes` bounds the payload bytes held for one stream in each
+    direction (512 KiB; 0 is the default; `None` is unlimited). Session
+    datagrams are sent at the fixed urgency 3."""
 
     dedup_window: int = _DATAGRAM["dedup_window"]
-    send_bytes: int = _DATAGRAM["send_bytes"]
-    send_flow_queue: int = _DATAGRAM["send_flow_queue"]
     stream_receive_bytes: int | None = _DATAGRAM["stream_receive_bytes"]
     hold_packets: int | None = _DATAGRAM["hold_packets"]
     hold_time: float | None = _DATAGRAM["hold_time"]
     copy_limit: int = _DATAGRAM["copy_limit"]
     replica_percent: int = _DATAGRAM["replica_percent"]
     replica_standby: bool = _DATAGRAM["replica_standby"]
-    priority: Priority = _DATAGRAM_PRIORITY
     defaults: DatagramSendOptions = DatagramSendOptions()
 
 
@@ -3841,6 +3934,8 @@ class Config:
     Enable datagrams with `enable_datagrams`. `datagram` configures the
     local send defaults, per-flow limits and receive deduplication.
     CoDel uses `datagram_queue_delay` for standing queue delay.
+    `datagram_send_bytes` bounds queued and in-flight outgoing datagram bytes;
+    it is positive, with no unbounded setting (0 raises ValueError).
 
     `session_policy` sets local attachment limits, direction exclusions
     and authenticated Join authorization. Its `stability_hold` is the
@@ -3899,9 +3994,12 @@ class Config:
     enable_datagrams: bool = _DEFAULTS["enable_datagrams"]
     datagram_send_queue: int = _DEFAULTS["datagram_send_queue"]
     datagram_receive_queue: int = _DEFAULTS["datagram_receive_queue"]
-    datagram_stream_queue: int = _DEFAULTS["datagram_stream_queue"]
+    datagram_stream_queue: int | None = _DEFAULTS["datagram_stream_queue"]
+    """Datagram entries held per stream and direction (32; 0 is the default; `None` is unlimited)."""
     datagram: DatagramConfig | None = None
     datagram_receive_bytes: int = _DEFAULTS["datagram_receive_bytes"]
+    datagram_send_bytes: int = _DEFAULTS["datagram_send_bytes"]
+    """Bound on queued and in-flight outgoing datagram bytes, copies included (1 MiB)."""
     datagram_queue_delay: float | None = _DEFAULTS["datagram_queue_delay"]
     before_active: Callable[[ActivePoint], Awaitable[None] | None] | None = field(
         default=None, compare=False
@@ -3986,8 +4084,8 @@ class ListenerLimits:
     outer handshake, the admission, the transform, classification and join
     verification; when it is full the oldest stalled carrier makes room,
     else the new one is closed. `max_pending_per_source` (8, at least 2)
-    bounds those of one source (counted as `ListenerConfig.source_prefix_v4`
-    and `source_prefix_v6` say). `max_pending_per_session` (4) bounds the
+    bounds those of one source (counted as `source_prefix_v4` and
+    `source_prefix_v6` say). `max_pending_per_session` (4) bounds the
     pending joins of one session. `max_suspended` (1024) bounds the
     suspended sessions. `first_record_timeout` (2 s; no off setting) bounds
     a carrier's first record. `memory_budget` (1 GiB; `None`: unlimited)
@@ -3996,7 +4094,18 @@ class ListenerLimits:
     the new bound (the `on_memory_pressure` hook is told). The rest of the
     `ListenerConfig` is fixed for the listener's life; the bounds of a
     session are its `Config`, which `session_config` answers for every new
-    session. Change one with `dataclasses.replace(listener.limits(), ...)`."""
+    session. Change one with `dataclasses.replace(listener.limits(), ...)`.
+
+    A source is counted by its first `source_prefix_v4` bits (0 to 32;
+    `None`: 32, the address on its own) when IPv4 and its first
+    `source_prefix_v6` bits (0 to 128; `None`: 64) when IPv6, ports ignored
+    and an IPv4-mapped IPv6 address counted as IPv4; 0 counts a whole
+    family as one source. The same aggregation serves the per-source bound,
+    the source's stalled carriers, the stall duration and the limit on
+    failed join verifications. A change applies to carriers that arrive
+    after it; a held carrier keeps the source it was counted under on
+    arrival. `Listener.limits()` reports an unset prefix as its default.
+    A value outside its range raises `ValueError` and changes nothing."""
 
     max_pending: int | None = _LISTENER["max_pending"]
     max_pending_per_source: int = _LISTENER["max_pending_per_source"]
@@ -4007,6 +4116,8 @@ class ListenerLimits:
     """Additional physical receive bytes per session above its bootstrap grant.
     Zero uses a quarter of the listener budget, or unlimited with no budget.
     A negative value removes the per-session cap. Updates affect new grants."""
+    source_prefix_v4: int | None = _LISTENER["source_prefix_v4"]
+    source_prefix_v6: int | None = _LISTENER["source_prefix_v6"]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -4016,13 +4127,8 @@ class ListenerConfig:
     the library's default; durations are seconds.
 
     Bounds: `limits` (a `ListenerLimits`) holds the initial values of the
-    bounds `Listener.set_limits` changes while it runs. A source is counted
-    by its first `source_prefix_v4` bits (1 to 32, default 32: the address
-    on its own) when IPv4 and its first `source_prefix_v6` bits (1 to 128,
-    default 64) when IPv6, ports ignored and an IPv4-mapped IPv6 address
-    counted as IPv4; the same aggregation serves the per-source bound, the
-    source's stalled carriers, the stall duration and the limit on failed
-    join verifications, and a value outside its range raises `ValueError`.
+    bounds `Listener.set_limits` changes while it runs, the source prefixes
+    among them.
     `handshake_timeout` (10 s) bounds carriers that have not proved
     anything; it has no off setting. `max_record_size` (65535),
     `accept_sessions` (`True`). `max_unaccepted` (1024; `None`: unlimited;
@@ -4106,8 +4212,6 @@ class ListenerConfig:
     item that arrives is dropped (counted in a warning to `logger`)."""
 
     limits: ListenerLimits = ListenerLimits()
-    source_prefix_v4: int = _LISTENER["source_prefix_v4"]
-    source_prefix_v6: int = _LISTENER["source_prefix_v6"]
     handshake_timeout: float = _LISTENER["handshake_timeout"]
     max_record_size: int = _LISTENER["max_record_size"]
     accept_sessions: bool = _LISTENER["accept_sessions"]

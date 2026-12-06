@@ -1075,7 +1075,20 @@ pub(crate) fn on_reject(f: Py<PyAny>, lp: LoopRef) -> zmux::proto::listener::OnR
                     });
                 let error = match source.and_then(|cause| cause.downcast_ref::<VerifyError>()) {
                     Some(VerifyError::Refused(refusal)) => Some(refusal_obj(py, refusal)?),
-                    _ => error.map(|e| e.into_value(py).into_any().into_bound(py)),
+                    // A failed Resolve is the only `gate_error` whose source is a
+                    // `VerifyError`; `unknown_handle` and a failed commit carry
+                    // one too but are no resolver failure.
+                    Some(e) if info.reason == "gate_error" => {
+                        Some(verifier_cause(e).into_value(py).into_any().into_bound(py))
+                    }
+                    _ => error
+                        .or_else(|| {
+                            // An unusable Resolution (wrong PSK length, zero static key).
+                            source
+                                .and_then(|cause| cause.downcast_ref::<seal::InvalidResolution>())
+                                .map(|e| PyValueError::new_err(e.to_string()))
+                        })
+                        .map(|e| e.into_value(py).into_any().into_bound(py)),
                 };
                 let i = types(py)?.getattr("RejectInfo")?.call1((
                     info.profile,

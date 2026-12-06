@@ -928,6 +928,7 @@ fn config_defaults(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     d.set_item("datagram_receive_queue", c.datagram_receive_queue)?;
     d.set_item("datagram_stream_queue", c.datagram_stream_queue)?;
     d.set_item("datagram_receive_bytes", c.datagram_receive_bytes)?;
+    d.set_item("datagram_send_bytes", c.datagram_send_bytes.get())?;
     d.set_item("datagram", datagram::defaults(py)?)?;
     d.set_item("datagram_queue_delay", dur(c.datagram_queue_delay))?;
     d.set_item("before_active_timeout", dur(c.before_active_timeout))?;
@@ -989,6 +990,8 @@ fn limits_dict<'p>(py: Python<'p>, l: &zmux::ListenerLimits) -> PyResult<Bound<'
         "session_receive_growth_limit",
         l.session_receive_growth_limit,
     )?;
+    d.set_item("source_prefix_v4", l.source_prefix_v4)?;
+    d.set_item("source_prefix_v6", l.source_prefix_v6)?;
     Ok(d)
 }
 
@@ -999,8 +1002,6 @@ fn limits_dict<'p>(py: Python<'p>, l: &zmux::ListenerLimits) -> PyResult<Bound<'
 fn listener_defaults(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     let l = zmux::ListenerConfig::default();
     let d = limits_dict(py, &l.limits)?;
-    d.set_item("source_prefix_v4", l.source_prefix_v4)?;
-    d.set_item("source_prefix_v6", l.source_prefix_v6)?;
     d.set_item("handshake_timeout", l.handshake_timeout.as_secs_f64())?;
     d.set_item("max_record_size", l.max_record_size)?;
     d.set_item("accept_sessions", l.accept_sessions)?;
@@ -1061,8 +1062,17 @@ impl Config {
                 "enable_datagrams" => c.enable_datagrams = required(&k, v)?.extract()?,
                 "datagram_send_queue" => c.datagram_send_queue = field_count(&k, v)?,
                 "datagram_receive_queue" => c.datagram_receive_queue = field_count(&k, v)?,
-                "datagram_stream_queue" => c.datagram_stream_queue = field_count(&k, v)?,
+                "datagram_stream_queue" => {
+                    c.datagram_stream_queue =
+                        optional(v).map(|v| field_count(&k, v)).transpose()?;
+                }
                 "datagram_receive_bytes" => c.datagram_receive_bytes = field_count(&k, v)?,
+                "datagram_send_bytes" => {
+                    c.datagram_send_bytes = std::num::NonZeroUsize::new(field_count(&k, v)?)
+                        .ok_or_else(|| {
+                            PyValueError::new_err("datagram_send_bytes must be positive")
+                        })?;
+                }
                 "datagram" => {
                     c.datagram = optional(v).map(datagram::config).transpose()?.map(Arc::new);
                 }
@@ -3361,12 +3371,15 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Prio {
     }
 }
 
-/// A listener's source prefix length: 1 to `max` bits.
-fn prefix_bits(name: &str, v: i64, max: u8) -> PyResult<u8> {
-    u8::try_from(v)
-        .ok()
-        .filter(|n| (1..=max).contains(n))
-        .ok_or_else(|| PyValueError::new_err(format!("{name} is from 1 to {max}")))
+/// A listener's source prefix length: 0 to `max` bits, `None` for the default.
+fn prefix_bits(name: &str, v: Option<i64>, max: u8) -> PyResult<Option<u8>> {
+    v.map(|v| {
+        u8::try_from(v)
+            .ok()
+            .filter(|n| *n <= max)
+            .ok_or_else(|| PyValueError::new_err(format!("{name} is from 0 to {max}")))
+    })
+    .transpose()
 }
 
 fn varint(v: u64) -> PyResult<zmux::VarInt> {
@@ -4122,6 +4135,9 @@ impl Session {
             datagrams_dropped_send,
             datagrams_dropped_recv,
             datagrams_dropped_limit,
+            datagram_copy_budget_dropped,
+            datagram_copy_path_dropped,
+            datagram_copy_independence_dropped,
             no_effect_budget,
             bytes_reinjected,
             bytes_opportunistic,
@@ -4498,17 +4514,6 @@ fn affinity_cause(cause: zmux::AffinityCause) -> String {
     }
 }
 
-fn affinity_blocker(blocker: zmux::AffinityBlocker) -> String {
-    use zmux::AffinityBlocker as B;
-    match blocker {
-        B::OrdinaryCooling => "ordinary_cooling".into(),
-        B::RetryAfter => "retry_after".into(),
-        B::Excluded => "excluded".into(),
-        B::Coverage => "coverage".into(),
-        other => kind_of(&other),
-    }
-}
-
 fn event_obj(py: Python<'_>, e: &zmux::SessionEvent) -> PyResult<Py<PyAny>> {
     use zmux::SessionEvent as E;
     let d = PyDict::new(py);
@@ -4627,7 +4632,7 @@ fn event_obj(py: Python<'_>, e: &zmux::SessionEvent) -> PyResult<Py<PyAny>> {
             d.set_item("from_", from.as_ref().map(|id| id.0.as_ref()))?;
             d.set_item("to", to.as_ref().map(|id| id.0.as_ref()))?;
             d.set_item("cause", affinity_cause(*cause))?;
-            d.set_item("blocker", blocker.map(affinity_blocker))?;
+            d.set_item("blocker", blocker.map(zmux::ControllerBlock::name))?;
             "QuotaCarrierChanged"
         }
         E::PipePriorityChanged {
@@ -6732,6 +6737,16 @@ fn listener_limits(o: &Bound<'_, PyAny>) -> PyResult<zmux::ListenerLimits> {
     )?;
     l.memory_budget = o.getattr("memory_budget")?.extract()?;
     l.session_receive_growth_limit = o.getattr("session_receive_growth_limit")?.extract()?;
+    l.source_prefix_v4 = prefix_bits(
+        "source_prefix_v4",
+        o.getattr("source_prefix_v4")?.extract()?,
+        32,
+    )?;
+    l.source_prefix_v6 = prefix_bits(
+        "source_prefix_v6",
+        o.getattr("source_prefix_v6")?.extract()?,
+        128,
+    )?;
     Ok(l)
 }
 
@@ -6756,8 +6771,6 @@ impl Listener {
         };
         let get = |n: &str| lc.getattr(n);
         let limits = listener_limits(&get("limits")?)?;
-        let source_prefix_v4: i64 = get("source_prefix_v4")?.extract()?;
-        let source_prefix_v6: i64 = get("source_prefix_v6")?.extract()?;
         let handshake_timeout: Option<f64> = get("handshake_timeout")?.extract()?;
         let max_record_size: u64 = get("max_record_size")?.extract()?;
         let accept_sessions: bool = get("accept_sessions")?.extract()?;
@@ -6817,8 +6830,6 @@ impl Listener {
         }
         l.trusted_proxies = trusted;
         l.limits = limits;
-        l.source_prefix_v4 = prefix_bits("source_prefix_v4", source_prefix_v4, 32)?;
-        l.source_prefix_v6 = prefix_bits("source_prefix_v6", source_prefix_v6, 128)?;
         l.handshake_timeout = required_seconds("handshake_timeout", handshake_timeout)?;
         l.max_record_size = max_record_size;
         l.accept_sessions = accept_sessions;

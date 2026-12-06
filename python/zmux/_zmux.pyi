@@ -157,7 +157,7 @@ class _TestRevision:
     """Private observer of native commits, available in test builds."""
 
     async def changed(self) -> None:
-        """Waits for an owner revision after the previous observation."""
+        """Waits for a publication after the previous observation."""
 
 def _path_samples(session: Session) -> tuple[_t.PipeStats, float, float]:
     """Test hook that maps scripted path observations and returns their original times."""
@@ -718,9 +718,11 @@ class Admission:
     longer one closed undecided (`too_large`), and a carrier without one
     (ended, failed, a text or an empty message) closed undecided.
     `peek_timeout` (seconds, from the end of the outer handshake) bounds the
-    reading of the prefix and the decision; `stall` is the `(min, max)`
-    seconds a stalled carrier is held open; `AUTO` or `None` (the default) draws them
-    at random. Within the interval, every carrier
+    reading of the prefix and the decision: `AUTO` (the default) draws it at
+    random, `None` sets none, so reading and deciding may take as long as the
+    carrier stays open. `stall` is the `(min, max)` seconds a stalled carrier
+    is held open; `AUTO` (the default) draws the interval at random. A stall is
+    always bounded: `stall=None` raises TypeError. Within the interval, every carrier
     from one source is held open for the same duration during the listener's
     lifetime, and a held carrier counts against the listener's
     `max_pending_per_source` (beyond it, it is closed at once).
@@ -741,8 +743,8 @@ class Admission:
         peek: int = 0,
         max_peek: int = 0,
         max_message: int = 0,
-        peek_timeout: float | _t.Auto | None = None,
-        stall: tuple[float, float] | _t.Auto | None = None,
+        peek_timeout: float | _t.Auto | None = _t.AUTO,
+        stall: tuple[float, float] | _t.Auto = _t.AUTO,
         fallback_on_peek_timeout: bool = False,
     ) -> None: ...
     @staticmethod
@@ -754,8 +756,8 @@ class Admission:
         header: str | None = None,
         reject: _t.PrefixRejection | Literal["close", "stall", "fallback"] = "close",
         max_skew: int | None = None,
-        peek_timeout: float | _t.Auto | None = None,
-        stall: tuple[float, float] | _t.Auto | None = None,
+        peek_timeout: float | _t.Auto | None = _t.AUTO,
+        stall: tuple[float, float] | _t.Auto = _t.AUTO,
         fallback_on_peek_timeout: bool = False,
     ) -> Admission:
         """Redeem a 64-byte binary or request-header ticket through the authority."""
@@ -775,7 +777,8 @@ class Admission:
     @property
     def fallback_on_peek_timeout(self) -> bool: ...
     @property
-    def peek_timeout(self) -> float: ...
+    def peek_timeout(self) -> float | None:
+        """Seconds, or `None` without a peek timeout."""
     @property
     def stall(self) -> tuple[float, float]: ...
 
@@ -1402,8 +1405,21 @@ class ControllerPath:
 class SessionControl:
     """Control and progress for one managed session."""
 
+    def _test_revision(self) -> _TestRevision:
+        """Subscribes to controller snapshot publications in the test-hooks build."""
     def set_target(self, target: _t.SessionTarget) -> None:
         """Installs a new target, or accepts the identical current revision."""
+    def update_eligibility(self, update: _t.EligibilityUpdate) -> None:
+        """Replaces this binding's direction qualifications. A candidate
+        degraded in a direction a start needs ranks after the others of its
+        stage and tier; growth, affinity and upgrade starts wait for the end
+        of the degradation (blocked `cooling`), hard recovery may still use
+        it. Raises SessionControllerError for an unregistered candidate, a
+        direction the candidate does not serve, a duplicate entry, a late
+        update or evidence that is not current (a missing reference where the
+        state needs one, or one without `valid_until` such as `health`),
+        ValueError for a malformed entry and TypeError for a `state` that
+        is not a `CandidateEligibility`; a rejected update changes nothing."""
     def snapshot(self) -> _t.ControllerSnapshot:
         """Reads the latest committed controller plan and its coverage observation."""
     def release(self) -> None:
@@ -2653,7 +2669,8 @@ class Listener:
     def stats(self) -> ListenerStats:
         """What happened to the carriers handed to the listener: counts since it was made."""
     def limits(self) -> ListenerLimits:
-        """The limits in effect."""
+        """The limits in effect, an unset source prefix as its default
+        (32 for IPv4, 64 for IPv6)."""
     def set_limits(self, limits: ListenerLimits, /) -> None:
         """Replaces the listener's limits; invalid ones raise
         `InvalidArgumentError` and change nothing. New carriers and the next
@@ -2662,8 +2679,11 @@ class Listener:
         lowered `max_pending_per_session` applies to the next join, a
         lowered `max_suspended` closes the longest-suspended sessions beyond
         it, a changed `first_record_timeout` applies to carriers that
-        arrive after the call, and a changed `memory_budget` applies at once,
-        as if the sum crossed it."""
+        arrive after the call, changed source prefixes apply to carriers
+        that arrive after the call (a held carrier keeps the source it was
+        counted under), and a changed `memory_budget` applies at once, as if
+        the sum crossed it. A source prefix outside its range raises
+        `ValueError`."""
     async def __aenter__(self) -> Self: ...
     async def __aexit__(
         self,

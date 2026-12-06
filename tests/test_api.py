@@ -150,7 +150,10 @@ async def test_listener_set_limits() -> None:
     )
     async with zmux.Listener(listener_config=lc) as listener:
         lim = listener.limits()
-        assert lim == zmux.ListenerLimits(max_suspended=3, max_pending=None)
+        # Unset source prefixes read back as their defaults.
+        assert lim == zmux.ListenerLimits(
+            max_suspended=3, max_pending=None, source_prefix_v4=32, source_prefix_v6=64
+        )
         with pytest.raises(zmux.InvalidArgumentError):
             listener.set_limits(dataclasses.replace(lim, max_pending_per_source=1))
         assert listener.limits() == lim
@@ -749,9 +752,37 @@ def test_negative_durations_raise() -> None:
         lambda: zmux.Admission.prefix_auth(
             zmux.MemoryPrefixStore([], window=zmux.PrefixWindow(30)), peek_timeout=-1
         ),
+        lambda: zmux.Admission.prefix_auth(
+            zmux.MemoryPrefixStore([], window=zmux.PrefixWindow(30)), peek_timeout=0
+        ),
     ):
         with pytest.raises(ValueError):
             make()
+
+
+def test_admission_peek_timeout_auto_fixed_or_none() -> None:
+    store = zmux.MemoryPrefixStore([], window=zmux.PrefixWindow(30))
+    drawn = zmux.Admission.prefix_auth(store).peek_timeout
+    assert drawn is not None and drawn > 0
+    assert (
+        zmux.Admission.prefix_auth(store, peek_timeout=zmux.AUTO).peek_timeout
+        is not None
+    )
+    assert zmux.Admission.prefix_auth(store, peek_timeout=2.5).peek_timeout == 2.5
+    assert zmux.Admission.prefix_auth(store, peek_timeout=None).peek_timeout is None
+
+
+def test_admission_stall_auto_or_fixed_never_none() -> None:
+    store = zmux.MemoryPrefixStore([], window=zmux.PrefixWindow(30))
+    low, high = zmux.Admission.prefix_auth(store).stall
+    assert 0 <= low <= high and high > 0
+    _, high = zmux.Admission.prefix_auth(store, stall=zmux.AUTO).stall
+    assert high > 0
+    assert zmux.Admission.prefix_auth(store, stall=(1.0, 2.0)).stall == (1.0, 2.0)
+    with pytest.raises(TypeError, match="bounded"):
+        zmux.Admission.prefix_auth(store, stall=None)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        zmux.Admission.prefix_auth(store, stall=(2.0, 1.0))
 
 
 def test_pipe_options_defaults_and_sentinels() -> None:
@@ -799,8 +830,21 @@ async def test_stream_credit_maximum_and_datagram_stream_bytes() -> None:
         await send.finish()
         _, receive = await client.accept_bi()
         assert await receive.read_to_end() == b"x"
+    # Zero is the default (512 KiB stream bytes, 32 stream entries); None is unlimited.
+    for stream in (
+        {
+            "datagram": zmux.DatagramConfig(stream_receive_bytes=0),
+            "datagram_stream_queue": 0,
+        },
+        {"datagram_stream_queue": None},
+    ):
+        cfg = zmux.Config(enable_datagrams=True, **stream)
+        async with pair(client=cfg, server=cfg) as (client, server, _):
+            send, _ = await client.open_bi()
+            await send.write(b"x")
+            _, recv = await server.accept_bi()
+            assert await recv.read_exact(1) == b"x"
     invalid: list[dict[str, Any]] = [
-        {"datagram": zmux.DatagramConfig(stream_receive_bytes=0)},
         {"max_incoming_streams": zmux.MAX_STREAM_CREDIT + 1},
         {"max_incoming_uni_streams": zmux.MAX_STREAM_CREDIT + 1},
     ]
@@ -845,26 +889,57 @@ async def test_the_stream_datagram_queue_is_bounded_by_its_bytes() -> None:
 async def test_listener_source_prefixes() -> None:
     good: list[dict[str, Any]] = [
         {"source_prefix_v4": 24, "source_prefix_v6": 56},
-        {"source_prefix_v4": 1, "source_prefix_v6": 128},
-        {"source_prefix_v4": 32, "source_prefix_v6": 64},
+        {"source_prefix_v4": 0, "source_prefix_v6": 128},
+        {"source_prefix_v4": 32, "source_prefix_v6": 0},
+        {},
     ]
     for kw in good:
-        async with zmux.Listener(listener_config=zmux.ListenerConfig(**kw)) as listener:
+        lc = zmux.ListenerConfig(limits=zmux.ListenerLimits(**kw))
+        async with zmux.Listener(listener_config=lc) as listener:
             addr = await listener.serve_tcp("127.0.0.1", 0)
             session = await zmux.connect_tcp(*addr)
             await asyncio.wait_for(listener.accept(), 5)
             session.abort(0)
             await session.wait_closed()
     refused: list[dict[str, Any]] = [
-        {"source_prefix_v4": 0},
         {"source_prefix_v4": 33},
         {"source_prefix_v4": -1},
-        {"source_prefix_v6": 0},
         {"source_prefix_v6": 129},
     ]
     for bad in refused:
         with pytest.raises(ValueError):
-            zmux.Listener(listener_config=zmux.ListenerConfig(**bad))
+            zmux.Listener(
+                listener_config=zmux.ListenerConfig(limits=zmux.ListenerLimits(**bad))
+            )
+
+
+async def test_listener_source_prefixes_hot() -> None:
+    async with zmux.Listener() as listener:
+        before = listener.limits()
+        assert (before.source_prefix_v4, before.source_prefix_v6) == (32, 64)
+        listener.set_limits(
+            dataclasses.replace(before, source_prefix_v4=0, source_prefix_v6=48)
+        )
+        now = listener.limits()
+        assert (now.source_prefix_v4, now.source_prefix_v6) == (0, 48)
+        bad_prefixes: list[dict[str, Any]] = [
+            {"source_prefix_v4": 33},
+            {"source_prefix_v6": 129},
+        ]
+        for bad in bad_prefixes:
+            with pytest.raises(ValueError):
+                listener.set_limits(dataclasses.replace(now, max_suspended=1, **bad))
+            assert listener.limits() == now
+        listener.set_limits(
+            dataclasses.replace(now, source_prefix_v4=None, source_prefix_v6=None)
+        )
+        reset = listener.limits()
+        assert (reset.source_prefix_v4, reset.source_prefix_v6) == (32, 64)
+        addr = await listener.serve_tcp("127.0.0.1", 0)
+        session = await zmux.connect_tcp(*addr)
+        await asyncio.wait_for(listener.accept(), 5)
+        session.abort(0)
+        await session.wait_closed()
 
 
 async def test_resolve_duplicate_returns_the_given_objects() -> None:

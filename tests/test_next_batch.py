@@ -400,6 +400,7 @@ async def test_next_batch_h_controller_bootstrap_and_revision() -> None:
                 assert metrics.recovery_retry_at is None
                 assert metrics.recovery_nominal == metrics.recovery_sampled == 0
                 assert metrics.faults == 0
+                assert metrics.in_flight is False
                 assert control.snapshot().revision == target.revision
                 control.set_target(target)
                 control.set_target(dataclasses.replace(target, revision=2))

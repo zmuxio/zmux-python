@@ -456,7 +456,7 @@ impl CarrierCache {
         let m = self.0.retry_metrics(key, self::kind(kind)?, variant);
         let suppressions = PyDict::new(py);
         for (reason, count) in m.suppressions {
-            suppressions.set_item(crate::helpers::snake(&crate::kind_of(&reason)), count)?;
+            suppressions.set_item(reason.name(), count)?;
         }
         crate::types(py)?.getattr("RetryMetrics")?.call1((
             m.attempted_starts,
@@ -467,6 +467,7 @@ impl CarrierCache {
             suppressions,
             crate::dur(m.elapsed),
             m.remaining.as_secs_f64(),
+            m.in_flight,
         ))
     }
 

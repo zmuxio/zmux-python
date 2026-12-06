@@ -464,14 +464,32 @@ fn with_backoff_jitter(sample: f64, observe: Bound<'_, PyAny>) -> PyResult<(Py<P
 
 #[cfg(feature = "test-hooks")]
 #[pyclass(frozen, name = "_TestRevision", module = "zmux")]
-pub(crate) struct TestRevision(
-    std::sync::Arc<tokio::sync::Mutex<tokio::sync::watch::Receiver<()>>>,
-);
+pub(crate) struct TestRevision(std::sync::Arc<tokio::sync::Mutex<RevisionSource>>);
+
+/// A native publication channel a test waits on.
+#[cfg(feature = "test-hooks")]
+enum RevisionSource {
+    /// Owner or counter commits.
+    Commits(tokio::sync::watch::Receiver<()>),
+    /// Controller snapshot publications, which follow the session commits
+    /// they observe.
+    Controller(tokio::sync::watch::Receiver<zmux::ControllerSnapshot>),
+}
 
 #[cfg(feature = "test-hooks")]
 impl TestRevision {
     pub(crate) fn new(receiver: tokio::sync::watch::Receiver<()>) -> Self {
-        Self(std::sync::Arc::new(tokio::sync::Mutex::new(receiver)))
+        Self::of(RevisionSource::Commits(receiver))
+    }
+
+    pub(crate) fn controller(
+        receiver: tokio::sync::watch::Receiver<zmux::ControllerSnapshot>,
+    ) -> Self {
+        Self::of(RevisionSource::Controller(receiver))
+    }
+
+    fn of(source: RevisionSource) -> Self {
+        Self(std::sync::Arc::new(tokio::sync::Mutex::new(source)))
     }
 }
 
@@ -482,12 +500,12 @@ impl TestRevision {
     fn changed<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let receiver = self.0.clone();
         crate::future_into_py(py, async move {
-            receiver
-                .lock()
-                .await
-                .changed()
-                .await
-                .map_err(|error| crate::io_err(std::io::Error::other(error)))
+            let mut source = receiver.lock().await;
+            match &mut *source {
+                RevisionSource::Commits(receiver) => receiver.changed().await,
+                RevisionSource::Controller(receiver) => receiver.changed().await,
+            }
+            .map_err(|error| crate::io_err(std::io::Error::other(error)))
         })
     }
 }

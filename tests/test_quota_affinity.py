@@ -17,7 +17,14 @@ from datetime import timedelta
 
 import pytest
 import zmux
-from support import LOOPBACK, TEST_HOOKS, WATCHDOG, manual_clock, until
+from support import (
+    LOOPBACK,
+    TEST_HOOKS,
+    WATCHDOG,
+    CallbackSignal,
+    manual_clock,
+    until,
+)
 
 # Long enough that a fault's cooldown outlasts each test on a loaded host.
 BACKOFF = zmux.Backoff(60.0, max=600.0, jitter=0.0)
@@ -59,6 +66,9 @@ class Harness:
     affinity: zmux.QuotaAffinity | None
     starts: list[str]
     events: list[zmux.QuotaCarrierChanged] = field(default_factory=list)
+    # The collector task appends after the session commit that raised the
+    # event, so waits on `events` follow the collector, not the session.
+    collected: CallbackSignal = field(default_factory=CallbackSignal)
     revision: int = 1
     faults: int = 0
 
@@ -72,7 +82,7 @@ class Harness:
         self.revision += 1
         self.control.set_target(self.target(count))
         await until(
-            self.session,
+            self.control,
             lambda: (
                 len(self.complete()) >= count and not self.control.snapshot().attempts
             ),
@@ -136,6 +146,7 @@ async def harness(
                     if isinstance(event, zmux.QuotaCarrierChanged):
                         assert h is not None
                         h.events.append(event)
+                        h.collected.notify()
 
             collector = asyncio.create_task(collect())
             try:
@@ -183,7 +194,7 @@ async def test_initial_anchor_maps_event_and_view() -> None:
         await h.grow(4)
         assert h.starts == ["x", "x", "x", "x"]
         assert h.view().anchor == "x"
-        await until(h.session, lambda: bool(h.events))
+        await until(h.collected, lambda: bool(h.events))
         assert [(e.from_, e.to, e.cause) for e in h.events] == [
             (None, "x", zmux.AffinityCause.INITIAL)
         ]
@@ -198,14 +209,14 @@ async def test_failover_maps_blocker_and_counters() -> None:
         await h.grow(2)
         assert h.starts == ["x", "y"]
         assert h.view().anchor == "y"
-        await until(h.session, lambda: len(h.events) >= 2)
+        await until(h.collected, lambda: len(h.events) >= 2)
         assert [(e.from_, e.to, e.cause, e.blocker) for e in h.events] == [
             (None, "x", zmux.AffinityCause.INITIAL, None),
             (
                 "x",
                 "y",
                 zmux.AffinityCause.FAILOVER,
-                zmux.AffinityBlocker.ORDINARY_COOLING,
+                "cooling",
             ),
         ]
         assert isinstance(h.events[1].cause, zmux.AffinityCause)
@@ -263,7 +274,9 @@ async def test_replacement_avoidance_and_snapshot_mapping() -> None:
         h.control.set_target(desired)
         await clock.wait_for_timer(expiry)
         snapshot = h.control.snapshot()
-        assert snapshot.blocked == "CandidateAvoided"
+        assert snapshot.blocked == "candidate_avoided"
+        metrics = h.cache.retry_metrics("x", kind="streaming")
+        assert metrics.suppressions == {"candidate_avoided": 1}
         assert snapshot.next_retry == pytest.approx(until_at, rel=0, abs=1e-8)
         assert snapshot.replacements == (
             zmux.ReplacementState("replace", member.id, "pending", "present"),
@@ -273,3 +286,111 @@ async def test_replacement_avoidance_and_snapshot_mapping() -> None:
 
         clock.advance(expiry)
         await until(h.session, lambda: h.starts == ["x", "y"])
+
+
+def degrade(
+    h: Harness, generation: int, sequence: int, until_at: float | None
+) -> zmux.EligibilityUpdate:
+    path = h.control.snapshot().paths[0]
+    return zmux.EligibilityUpdate(
+        generation,
+        sequence,
+        qualifications=tuple(
+            zmux.CandidateQualification(
+                "x",
+                direction,
+                zmux.CandidateEligibility.DEGRADED,
+                reference=path.quality_reference("current_rtt", direction=half),
+                until=until_at,
+            )
+            for direction, half in (
+                (zmux.Directions.SEND, zmux.PipeHalf.OUTBOUND),
+                (zmux.Directions.RECEIVE, zmux.PipeHalf.INBOUND),
+            )
+        ),
+    )
+
+
+async def test_update_eligibility_maps_degradation() -> None:
+    clock = manual_clock()
+    cfg = config().replace(clock_domain=clock.domain)
+    async with harness(None, cfg=cfg) as h:
+        far = clock.domain.now() + 600.0
+
+        def measured() -> bool:
+            stats = h.control.snapshot().paths[0].stats
+            return stats.protocol_rtt is not None and stats.receive_quality is not None
+
+        await until(h.control, measured)
+        h.control.update_eligibility(degrade(h, 1, 1, far))
+        await h.grow(2)
+        assert h.starts == ["x", "y"]
+        # The sequence strictly increases within a generation.
+        with pytest.raises(zmux.SessionControllerError):
+            h.control.update_eligibility(degrade(h, 1, 1, far))
+        # A new generation clears every earlier fact and restarts the sequence.
+        h.control.update_eligibility(zmux.EligibilityUpdate(2, 1))
+        with pytest.raises(zmux.SessionControllerError):
+            h.control.update_eligibility(
+                zmux.EligibilityUpdate(
+                    2,
+                    2,
+                    qualifications=(
+                        zmux.CandidateQualification(
+                            "missing",
+                            zmux.Directions.SEND,
+                            zmux.CandidateEligibility.UNKNOWN,
+                        ),
+                    ),
+                )
+            )
+        # Rust judges the evidence: a missing reference, or one that never
+        # expires (`health`), is not current.
+        health = h.control.snapshot().paths[0].quality_reference()
+        for reference in (None, health):
+            with pytest.raises(zmux.SessionControllerError):
+                h.control.update_eligibility(
+                    zmux.EligibilityUpdate(
+                        2,
+                        2,
+                        qualifications=(
+                            zmux.CandidateQualification(
+                                "x",
+                                zmux.Directions.SEND,
+                                zmux.CandidateEligibility.DEGRADED,
+                                reference=reference,
+                            ),
+                        ),
+                    )
+                )
+        with pytest.raises(TypeError, match="CandidateEligibility"):
+            h.control.update_eligibility(
+                zmux.EligibilityUpdate(
+                    2,
+                    2,
+                    qualifications=(
+                        zmux.CandidateQualification(
+                            "x",
+                            zmux.Directions.SEND,
+                            "degraded",  # type: ignore[arg-type]
+                        ),
+                    ),
+                )
+            )
+        with pytest.raises(ValueError, match="generation"):
+            h.control.update_eligibility(zmux.EligibilityUpdate(0, 1))
+        with pytest.raises(ValueError, match="degraded"):
+            h.control.update_eligibility(
+                zmux.EligibilityUpdate(
+                    2,
+                    3,
+                    qualifications=(
+                        zmux.CandidateQualification(
+                            "x",
+                            zmux.Directions.SEND,
+                            zmux.CandidateEligibility.HEALTHY,
+                            until=far,
+                        ),
+                    ),
+                )
+            )

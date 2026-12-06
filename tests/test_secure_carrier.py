@@ -436,6 +436,33 @@ async def test_a_refused_establish_goes_to_on_reject() -> None:
     assert asked[0].record_mode is zmux.RecordMode.SEALED
 
 
+async def test_an_unusable_resolution_is_a_gate_error_with_its_cause() -> None:
+    asked: list[zmux.RejectInfo] = []
+
+    def on_reject(info: zmux.RejectInfo) -> str:
+        asked.append(info)
+        return "close"
+
+    server = zmux.SecureServer(Gate(psk=b"w" * 31), NODE)
+    async with zmux.Listener(
+        config=CONFIG,
+        listener_config=zmux.ListenerConfig(secure_server=server, on_reject=on_reject),
+    ) as listener:
+        addr = await listener.serve_tcp("127.0.0.1", 0)
+        async with asyncio.timeout(10):
+            with pytest.raises(zmux.ZmuxError):
+                await zmux.establish(
+                    await zmux.dial_tcp(*addr),
+                    verifier=Trusting(),
+                    handle=HANDLE,
+                    psk=PSK,
+                )
+        await until(listener, lambda: listener.stats().rejected == 1)
+    assert asked[0].reason == "gate_error"
+    assert isinstance(asked[0].error, ValueError)
+    assert "31 bytes" in str(asked[0].error)
+
+
 async def test_record_policy_and_declare_end_to_end() -> None:
     seen: list[zmux.RecordPolicyInput] = []
 
@@ -1265,3 +1292,50 @@ async def test_gate_application_refusal_reaches_reject_hook() -> None:
         assert info.reason == "commit"
         assert isinstance(info.error, zmux.RefusalError)
         assert (info.error.code, info.error.reason) == (42, "at capacity")
+
+
+async def test_only_a_failed_resolve_carries_the_gate_failure() -> None:
+    class Failing(Gate):
+        def __init__(self, where: str) -> None:
+            super().__init__()
+            self.where = where
+
+        def resolve(self, handle: bytes, source: object) -> zmux.Resolution:
+            if self.where == "resolve":
+                raise zmux.VerifyUnavailableError("store offline")
+            return super().resolve(handle, source)
+
+        def commit(self, handle: bytes, peer: zmux.Peer, source: object) -> str:
+            raise zmux.VerifyRejectedError("not this one")
+
+    for where, reason in (("resolve", "gate_error"), ("commit", "commit")):
+        rejected: asyncio.Queue[zmux.RejectInfo] = asyncio.Queue()
+
+        def on_reject(info: zmux.RejectInfo) -> zmux.RejectAction:
+            rejected.put_nowait(info)  # noqa: B023
+            return zmux.RejectAction.CLOSE
+
+        server = zmux.SecureServer(Failing(where), NODE)
+        async with (
+            asyncio.timeout(WATCHDOG),
+            zmux.Listener(
+                config=CONFIG,
+                listener_config=zmux.ListenerConfig(
+                    secure_server=server, on_reject=on_reject
+                ),
+            ) as listener,
+        ):
+            addr = await listener.serve_tcp(LOOPBACK, 0)
+            with suppress(zmux.ZmuxError):
+                await zmux.establish(
+                    await zmux.dial_tcp(*addr),
+                    verifier=Trusting(),
+                    handle=HANDLE,
+                    psk=PSK,
+                )
+            info = await rejected.get()
+        assert info.reason == reason
+        if where == "resolve":
+            assert isinstance(info.error, zmux.VerifyUnavailableError)
+        else:
+            assert info.error is None

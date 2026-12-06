@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyTuple};
 
@@ -361,30 +361,72 @@ pub(crate) struct Admission {
     lp: Option<LoopRef>,
 }
 
+/// An admission's peek timeout argument: `AUTO` (the default) draws it at
+/// random, `None` sets none, a positive number of seconds fixes it.
+pub(crate) enum PeekTimeout {
+    Auto,
+    Off,
+    After(std::time::Duration),
+}
+
+fn peek_timeout_arg(v: &Bound<'_, PyAny>) -> PyResult<PeekTimeout> {
+    if v.is_none() {
+        return Ok(PeekTimeout::Off);
+    }
+    if crate::is_setting(v, "AUTO")? {
+        return Ok(PeekTimeout::Auto);
+    }
+    let t = seconds("peek_timeout", v.extract()?)?;
+    if t.is_zero() {
+        return Err(PyValueError::new_err(
+            "peek_timeout is positive, or None for no peek timeout",
+        ));
+    }
+    Ok(PeekTimeout::After(t))
+}
+
+/// An admission's stall argument: `AUTO` (the default) draws the interval's
+/// upper end at random, a `(min, max)` pair of seconds fixes it. A stall is
+/// always bounded, so there is no `None`.
+pub(crate) enum Stall {
+    Auto,
+    Within(std::time::Duration, std::time::Duration),
+}
+
+fn stall_arg(v: &Bound<'_, PyAny>) -> PyResult<Stall> {
+    if crate::is_setting(v, "AUTO")? {
+        return Ok(Stall::Auto);
+    }
+    if v.is_none() {
+        return Err(PyTypeError::new_err(
+            "stall is (min, max) seconds or zmux.AUTO; a stall is always bounded",
+        ));
+    }
+    let (min, max): (f64, f64) = v.extract()?;
+    let (min, max) = (seconds("stall", min)?, seconds("stall", max)?);
+    if max.is_zero() || min > max {
+        return Err(PyValueError::new_err(
+            "stall is (min, max) with 0 <= min <= max and max positive",
+        ));
+    }
+    Ok(Stall::Within(min, max))
+}
+
 impl Admission {
     fn with_times(
         mut a: zmux::Admission,
         lp: Option<LoopRef>,
-        peek_timeout: Option<Bound<'_, PyAny>>,
-        stall: Option<Bound<'_, PyAny>>,
+        peek_timeout: PeekTimeout,
+        stall: Stall,
         fallback_on_peek_timeout: bool,
     ) -> PyResult<Self> {
         a = a.with_fallback_on_peek_timeout(fallback_on_peek_timeout);
-        if let Some(t) = peek_timeout.filter(|t| !crate::is_setting(t, "AUTO").unwrap_or(false)) {
-            let t = seconds("peek_timeout", t.extract()?)?;
-            if t.is_zero() {
-                return Err(PyValueError::new_err("peek_timeout is positive"));
-            }
-            a = a.with_peek_timeout(t);
-        }
-        if let Some(st) = stall.filter(|t| !crate::is_setting(t, "AUTO").unwrap_or(false)) {
-            let (min, max): (f64, f64) = st.extract()?;
-            let (min, max) = (seconds("stall", min)?, seconds("stall", max)?);
-            if max.is_zero() || min > max {
-                return Err(PyValueError::new_err(
-                    "stall is (min, max) with 0 <= min <= max and max positive",
-                ));
-            }
+        a = match peek_timeout {
+            PeekTimeout::Auto => a,
+            PeekTimeout::Off => a.without_peek_timeout(),
+            PeekTimeout::After(t) => a.with_peek_timeout(t),
+        };
+        if let Stall::Within(min, max) = stall {
             a = a.with_stall_interval(min, max);
         }
         Ok(Admission { inner: a, lp })
@@ -471,16 +513,16 @@ impl Admission {
     /// the event loop running when the admission is made, else on that of
     /// the `Listener`'s creation.
     #[new]
-    #[pyo3(signature = (decide, *, peek=0, max_peek=0, max_message=0, peek_timeout=None,
-        stall=None, fallback_on_peek_timeout=false))]
+    #[pyo3(signature = (decide, *, peek=0, max_peek=0, max_message=0, peek_timeout=PeekTimeout::Auto,
+        stall=Stall::Auto, fallback_on_peek_timeout=false))]
     fn new(
         py: Python<'_>,
         decide: Py<PyAny>,
         #[pyo3(from_py_with = ranged)] peek: usize,
         #[pyo3(from_py_with = ranged)] max_peek: usize,
         #[pyo3(from_py_with = ranged)] max_message: usize,
-        peek_timeout: Option<Bound<'_, PyAny>>,
-        stall: Option<Bound<'_, PyAny>>,
+        #[pyo3(from_py_with = peek_timeout_arg)] peek_timeout: PeekTimeout,
+        #[pyo3(from_py_with = stall_arg)] stall: Stall,
         fallback_on_peek_timeout: bool,
     ) -> PyResult<Self> {
         let d = PyDecide {
@@ -496,15 +538,15 @@ impl Admission {
     /// Redeems a carrier's ticket through the given admission authority.
     #[staticmethod]
     #[pyo3(signature = (store, *, binding="bound", header=None, reject="close", max_skew=None,
-        peek_timeout=None, stall=None, fallback_on_peek_timeout=false))]
+        peek_timeout=PeekTimeout::Auto, stall=Stall::Auto, fallback_on_peek_timeout=false))]
     fn prefix_auth(
         store: Bound<'_, PyAny>,
         binding: &str,
         header: Option<String>,
         reject: &str,
         max_skew: Option<u32>,
-        peek_timeout: Option<Bound<'_, PyAny>>,
-        stall: Option<Bound<'_, PyAny>>,
+        #[pyo3(from_py_with = peek_timeout_arg)] peek_timeout: PeekTimeout,
+        #[pyo3(from_py_with = stall_arg)] stall: Stall,
         fallback_on_peek_timeout: bool,
     ) -> PyResult<Self> {
         let (a, lp) = crate::prefix::admission(store, binding, header, reject, max_skew)?;
@@ -517,7 +559,7 @@ impl Admission {
     #[pyo3(name = "_fixture_first_message_ticket", signature = (store, *, unix_seconds))]
     fn fixture_first_message_ticket(store: &Bound<'_, PyAny>, unix_seconds: u64) -> PyResult<Self> {
         let admission = crate::prefix::fixture_admission(store, unix_seconds)?;
-        Self::with_times(admission, None, None, None, false)
+        Self::with_times(admission, None, PeekTimeout::Auto, Stall::Auto, false)
     }
 
     #[getter]
@@ -543,9 +585,10 @@ impl Admission {
     fn fallback_on_peek_timeout(&self) -> bool {
         self.inner.fallback_on_peek_timeout()
     }
+    /// Seconds, or `None` without a peek timeout.
     #[getter]
-    fn peek_timeout(&self) -> f64 {
-        self.inner.peek_timeout().as_secs_f64()
+    fn peek_timeout(&self) -> Option<f64> {
+        self.inner.peek_timeout().map(|t| t.as_secs_f64())
     }
     #[getter]
     fn stall(&self) -> (f64, f64) {

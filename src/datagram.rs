@@ -62,7 +62,7 @@ pub(crate) fn config(value: &Bound<'_, PyAny>) -> PyResult<zmux::DatagramConfig>
     macro_rules! counts {
         ($($name:ident),* $(,)?) => {$(config.$name = field_count(stringify!($name), &value.getattr(stringify!($name))?)?;)*};
     }
-    counts!(dedup_window, send_bytes, send_flow_queue, replica_percent);
+    counts!(dedup_window, replica_percent);
     let copy_limit = field_count("copy_limit", &value.getattr("copy_limit")?)?;
     config.copy_limit = NonZeroU8::new(copy_limit)
         .ok_or_else(|| PyValueError::new_err("copy_limit must be positive"))?;
@@ -76,7 +76,6 @@ pub(crate) fn config(value: &Bound<'_, PyAny>) -> PyResult<zmux::DatagramConfig>
         .transpose()?;
     config.hold_time = field_opt_secs("hold_time", &value.getattr("hold_time")?)?;
     config.replica_standby = value.getattr("replica_standby")?.extract()?;
-    config.priority = value.getattr("priority")?.extract::<crate::Prio>()?.0;
     config.defaults = options(Some(&value.getattr("defaults")?))?;
     Ok(config)
 }
@@ -89,8 +88,6 @@ pub(crate) fn defaults(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     }
     fields!(
         dedup_window,
-        send_bytes,
-        send_flow_queue,
         replica_percent,
         stream_receive_bytes,
         hold_packets,
@@ -98,10 +95,6 @@ pub(crate) fn defaults(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     );
     d.set_item("copy_limit", config.copy_limit.get())?;
     d.set_item("hold_time", dur(config.hold_time))?;
-    d.set_item(
-        "priority",
-        (config.priority.urgency(), config.priority.incremental()),
-    )?;
     Ok(d)
 }
 
@@ -142,7 +135,6 @@ fn replica_degradation(
         value.budget,
         value.no_eligible_pipe,
         value.fate,
-        value.open_fence,
         value.size,
         value.deadline,
         value.carrier_rejected,
