@@ -17,6 +17,7 @@ from datetime import timedelta
 
 import pytest
 import zmux
+from zmux import _zmux
 from support import (
     LOOPBACK,
     TEST_HOOKS,
@@ -103,8 +104,17 @@ class Harness:
 
 @asynccontextmanager
 async def harness(
-    affinity: zmux.QuotaAffinity | None, *, cfg: zmux.Config | None = None
+    affinity: zmux.QuotaAffinity | None,
+    *,
+    cfg: zmux.Config | None = None,
+    clock: _zmux._TestClock | None = None,
 ) -> AsyncIterator[Harness]:
+    """A controller session to the harness listener.
+
+    With a manual `clock` (the clock domain of `cfg`) the graceful close at
+    exit advances it: the close waits for the peer's `PIPE_ACK`, which the peer
+    may delay by its `zmux_max_ack_delay` on that clock.
+    """
     if cfg is None:
         cfg = config()
     async with asyncio.timeout(WATCHDOG), zmux.Listener(config=cfg) as listener:
@@ -149,18 +159,32 @@ async def harness(
                         h.collected.notify()
 
             collector = asyncio.create_task(collect())
+            ticker: asyncio.Task[None] | None = None
             try:
                 async with session:
-                    yield h
+                    try:
+                        yield h
+                    finally:
+                        if clock is not None:
+                            ticker = asyncio.create_task(tick(clock))
             finally:
-                collector.cancel()
-                await asyncio.gather(collector, return_exceptions=True)
+                for task in (collector, ticker):
+                    if task is not None:
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
         finally:
             for s in accepted:
                 s.abort(0)
             controller.close()
             await controller.done()
             await asyncio.gather(*(s.wait_closed() for s in accepted))
+
+
+async def tick(clock: _zmux._TestClock) -> None:
+    """Lets manual time pass, a default `zmux_max_ack_delay` per step."""
+    while True:
+        await asyncio.sleep(0.01)
+        clock.advance(0.025)
 
 
 def test_affinity_config_mapping() -> None:
@@ -256,7 +280,7 @@ async def test_return_hold_maps_to_view(
 async def test_replacement_avoidance_and_snapshot_mapping() -> None:
     clock = manual_clock()
     cfg = config().replace(clock_domain=clock.domain)
-    async with harness(None, cfg=cfg) as h:
+    async with harness(None, cfg=cfg, clock=clock) as h:
         (member,) = h.complete()
         gone = member.id + 1
         expiry = 2.375
@@ -314,14 +338,19 @@ def degrade(
 async def test_update_eligibility_maps_degradation() -> None:
     clock = manual_clock()
     cfg = config().replace(clock_domain=clock.domain)
-    async with harness(None, cfg=cfg) as h:
+    async with harness(None, cfg=cfg, clock=clock) as h:
         far = clock.domain.now() + 600.0
 
-        def measured() -> bool:
-            stats = h.control.snapshot().paths[0].stats
+        def measured(stats: zmux.PipeStats) -> bool:
             return stats.protocol_rtt is not None and stats.receive_quality is not None
 
-        await until(h.control, measured)
+        # The controller publishes its path view only when it reconciles, and
+        # a quality sample alone does not wake it: wait for the session's own
+        # sample, then commit a target so the next snapshot carries it.
+        await until(h.session, lambda: measured(h.session.pipe_stats()[0]))
+        h.revision += 1
+        h.control.set_target(h.target(1))
+        await until(h.control, lambda: measured(h.control.snapshot().paths[0].stats))
         h.control.update_eligibility(degrade(h, 1, 1, far))
         await h.grow(2)
         assert h.starts == ["x", "y"]
