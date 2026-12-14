@@ -29,7 +29,7 @@ use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::{PyBaseException, PyNotImplementedError, PyRuntimeError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBytes, PyWeakrefReference};
+use pyo3::types::{PyBytes, PyCFunction, PyWeakrefReference};
 use pyo3::{PyErrArguments, intern};
 use tokio::sync::oneshot;
 
@@ -172,10 +172,13 @@ fn wake_from_helper(q: Arc<Queue>) {
 
 fn wake(py: Python<'_>, q: &Arc<Queue>) {
     if let Wake::Thread(lp) = &q.wake {
-        // A closed loop raises: nobody awaits its futures any more.
+        let Some(lp) = lp.bind(py).upgrade() else {
+            q.close();
+            return;
+        };
         let drain = Drain::new(q.clone(), false);
         // A closed loop raises, and the drain dropped unrun closes the queue.
-        let _ = lp.call_method1(py, intern!(py, "call_soon_threadsafe"), (drain,));
+        let _ = lp.call_method1(intern!(py, "call_soon_threadsafe"), (drain,));
     }
 }
 
@@ -213,7 +216,7 @@ enum Wake {
     /// `None` once the queue closed, which lets go of both.
     Socket(StdMutex<Option<(Sock, Sock)>>),
     /// `call_soon_threadsafe` on the loop, from the helper thread.
-    Thread(Py<PyAny>),
+    Thread(Py<PyWeakrefReference>),
 }
 
 /// The completion queue of one event loop. It closes with its loop
@@ -403,13 +406,28 @@ fn new_queue(lp: &Bound<'_, PyAny>) -> PyResult<Arc<Queue>> {
     });
     match lp.call_method1("add_reader", (fd, Drain::new(q.clone(), true))) {
         Ok(_) => Ok(q),
-        Err(e) if e.is_instance_of::<PyNotImplementedError>(py) => Ok(Arc::new(Queue {
-            jobs: StdMutex::new(Some(Vec::new())),
-            closing: StdMutex::default(),
-            closed: tokio::sync::Notify::new(),
-            armed: AtomicBool::new(false),
-            wake: Wake::Thread(lp.clone().unbind()),
-        })),
+        Err(e) if e.is_instance_of::<PyNotImplementedError>(py) => {
+            let q = Arc::new(Queue {
+                jobs: StdMutex::new(Some(Vec::new())),
+                closing: StdMutex::default(),
+                closed: tokio::sync::Notify::new(),
+                armed: AtomicBool::new(false),
+                wake: Wake::Thread(PyWeakrefReference::new(lp)?.unbind()),
+            });
+            // With no persistent reader to drop, closing an idle loop
+            // must explicitly close its queue and release its recipients.
+            let queue = Arc::downgrade(&q);
+            let close_queue = PyCFunction::new_closure(py, None, None, move |_, _| {
+                if let Some(queue) = queue.upgrade() {
+                    queue.close();
+                }
+                Ok::<(), PyErr>(())
+            })?;
+            drive(py)?
+                .getattr("close_with_queue")?
+                .call1((lp, close_queue))?;
+            Ok(q)
+        }
         Err(e) => Err(e),
     }
 }
@@ -778,8 +796,21 @@ async def drive_on_loop(operation, loop, context):
     finally:
         operation.close()
 
+def close_with_queue(loop, close_queue):
+    close = loop.close
+
+    def wrapped():
+        try:
+            close()
+        finally:
+            if loop.is_closed():
+                close_queue()
+
+    loop.close = wrapped
+
 drive.setup_future = SetupFuture
 drive.on_loop = drive_on_loop
+drive.close_with_queue = close_with_queue
 ";
             let m = PyModule::from_code(py, code, c"zmux_drive", c"zmux_drive")?;
             Ok::<_, PyErr>(m.getattr("drive")?.unbind())

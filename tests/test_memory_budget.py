@@ -10,7 +10,14 @@ from typing import Any, cast
 
 import pytest
 import zmux
-from support import QUIET_LIVENESS, manual_clock, start_pending, tcp_pair, until
+from support import (
+    QUIET_LIVENESS,
+    TEST_HOOKS,
+    manual_clock,
+    start_pending,
+    tcp_pair,
+    until,
+)
 
 
 def check_cut(cut: zmux.SessionMemory) -> None:
@@ -146,7 +153,11 @@ def test_closed_loop_releases_hook() -> None:
         budget.on_pressure(observe)
         return weakref.ref(observe)
 
-    ref = asyncio.run(register())
+    with asyncio.Runner() as runner:
+        loop = runner.get_loop()
+        ref = runner.run(register())
+        assert ref() is not None
+    assert loop.is_closed()
     gc.collect()
     assert ref() is None
     budget.on_pressure(None)
@@ -311,11 +322,11 @@ async def test_datagram_grant_precedes_mutable_copy() -> None:
 
 @pytest.mark.parametrize("mutable", [False, True])
 async def test_divisible_write_exceeds_unsent_room(mutable: bool) -> None:
-    clock = manual_clock()
     budget = zmux.MemoryBudget(None)
+    # TCP carriers without a kernel low-water mark can need pacing timers
+    # to drain these writes. Keep the native clock running for the transfer.
     cfg = zmux.Config(
         memory_budget=budget,
-        clock_domain=clock.domain,
         liveness=QUIET_LIVENESS,
         send_buffer=16384,
     )
@@ -438,11 +449,7 @@ async def test_strided_datagrams_and_options_use_the_grant() -> None:
 
 
 async def test_strided_stream_prefix_copy() -> None:
-    cfg = zmux.Config(
-        clock_domain=manual_clock().domain,
-        liveness=QUIET_LIVENESS,
-        send_buffer=16384,
-    )
+    cfg = zmux.Config(liveness=QUIET_LIVENESS, send_buffer=16384)
     async with tcp_pair(cfg, cfg) as (client, peer, _):
         send, _ = await client.open_bi()
         data = bytearray(b"xyz") * 65536
@@ -453,8 +460,9 @@ async def test_strided_stream_prefix_copy() -> None:
         assert await recv.read_to_end() == b"z" * 65536
 
 
+@pytest.mark.skipif(not TEST_HOOKS, reason="requires native write accounting")
 async def test_shared_bytes_and_readonly_mutable_views() -> None:
-    cfg = zmux.Config(clock_domain=manual_clock().domain, liveness=QUIET_LIVENESS)
+    cfg = zmux.Config(liveness=QUIET_LIVENESS)
     async with tcp_pair(cfg, cfg) as (client, peer, _):
         send, _ = await client.open_bi()
         await send.flush()
@@ -619,11 +627,9 @@ async def test_broadcast_charges_one_live_bytes_object_once() -> None:
 
 
 async def test_datagram_grants_reuse_queued_stream_root() -> None:
-    clock = manual_clock()
     budget = zmux.MemoryBudget(None)
     size = 1 << 20
     cfg = zmux.Config(
-        clock_domain=clock.domain,
         liveness=QUIET_LIVENESS,
         memory_budget=budget,
         enable_datagrams=True,
@@ -661,9 +667,6 @@ async def test_datagram_grants_reuse_queued_stream_root() -> None:
             await writer.wait_closed()
         finally:
             budget.set_limit(None)
-            client.abort(0)
-            peer.abort(0)
-            clock.advance(60)
 
 
 async def test_add_pipe_preserves_pending_root_and_releases_last_view() -> None:
