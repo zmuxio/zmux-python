@@ -626,6 +626,7 @@ async def test_broadcast_charges_one_live_bytes_object_once() -> None:
     assert not grants[0].alive()
 
 
+@pytest.mark.skipif(not TEST_HOOKS, reason="requires Session.wait_quiescent")
 async def test_datagram_grants_reuse_queued_stream_root() -> None:
     budget = zmux.MemoryBudget(None)
     size = 1 << 20
