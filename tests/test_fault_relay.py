@@ -170,8 +170,17 @@ async def test_probe_failover_preserves_preamble_and_takeover_coverage() -> None
             send, _ = await session.open_bi(
                 info=b"repair prefix", tlvs=[zmux.Tlv(0x1000, b"route")]
             )
-            await send.write(b"fail over")
+            await send.flush()
             await held.wait()
+            # Measure the payload separately from the opening preamble.
+            stream_before = send.stats().retained
+            session_before = session.stats().retained
+            await send.write(b"fail over")
+            await send.flush()
+            # The carrier took the payload, but the relay prevents an ACK.
+            assert send.stats().send_buffered == session.stats().send_buffered == 0
+            assert send.stats().retained - stream_before == len(b"fail over")
+            assert session.stats().retained - session_before == len(b"fail over")
             clock.advance(5)
             async for event in session.events():
                 if (

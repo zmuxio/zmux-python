@@ -358,7 +358,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<AccountingTicket>()?;
     m.add_class::<AccountingTickets>()?;
     m.add_class::<ClockDomain>()?;
-    #[cfg(feature = "test-hooks")]
+    #[cfg(feature = "footprint")]
     m.add("_TestClock", m.py().get_type::<test_clock::TestClock>())?;
     #[cfg(feature = "test-hooks")]
     m.add_class::<TestRevision>()?;
@@ -528,7 +528,7 @@ impl ClockDomain {
     }
 }
 
-#[cfg(feature = "test-hooks")]
+#[cfg(feature = "footprint")]
 mod test_clock {
     use std::collections::HashMap;
     use std::future::Future;
@@ -537,11 +537,12 @@ mod test_clock {
 
     use pyo3::exceptions::PyValueError;
     use pyo3::prelude::*;
-    use tokio::sync::watch;
+    use tokio::sync::{Notify, watch};
 
     #[derive(Clone)]
     struct Clock {
         time: watch::Sender<Instant>,
+        advanced: std::sync::Arc<Notify>,
         registrations: watch::Sender<HashMap<Instant, usize>>,
     }
 
@@ -551,9 +552,16 @@ mod test_clock {
         }
 
         fn sleep_until(&self, deadline: Instant) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
-            let mut rx = self.time.subscribe();
             Box::pin(async move {
-                let _ = rx.wait_for(|now| *now >= deadline).await;
+                loop {
+                    // Subscribe before checking now, so advancing the clock
+                    // cannot race registration. No per-timer watch receiver.
+                    let changed = self.advanced.notified();
+                    if self.now() >= deadline {
+                        return;
+                    }
+                    changed.await;
+                }
             })
         }
 
@@ -573,6 +581,7 @@ mod test_clock {
         fn new() -> Self {
             let clock = Clock {
                 time: watch::Sender::new(Instant::now()),
+                advanced: std::sync::Arc::default(),
                 registrations: watch::Sender::new(HashMap::new()),
             };
             Self(clock.clone(), zmux::ClockDomain::with_source(clock))
@@ -597,6 +606,7 @@ mod test_clock {
                     false
                 }
             });
+            self.0.advanced.notify_waiters();
             result
         }
 

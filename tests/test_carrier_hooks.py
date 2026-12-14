@@ -92,8 +92,13 @@ async def test_runtime_settings(sessions: tuple[zmux.Session, zmux.Session]) -> 
     assert c.liveness == off
 
     limits = zmux.shaping.ShapingLimits(
-        wire=zmux.shaping.ShapingAccount(ceiling=9, initial=9),
-        profile=zmux.shaping.ShapingProfileLimits(max_added_delay=0.5),
+        max_added_delay=0.5,
+        accounts={
+            "host-cover": zmux.shaping.ShapingAccount(
+                zmux.shaping.ShapingBalance(9, initial=9)
+            )
+        },
+        require=[zmux.shaping.ShapingRequire("host-cover", classes=["cover"])],
     )
     assert c.shaping_limits == zmux.shaping.ShapingLimits()
     c.shaping_limits = limits
@@ -325,7 +330,7 @@ def test_classify_first_bytes() -> None:
     assert zmux.adapter.classify_first_bytes(b"") == (first_bytes.NEED_MORE, 1)
     assert zmux.adapter.classify_first_bytes(b"\x16\x03") == (first_bytes.OTHER, 0)
     assert zmux.adapter.classify_first_bytes(b"\x20") == (first_bytes.NEED_MORE, 2)
-    assert zmux.adapter.MAX_FIRST_BYTES == 5
+    assert zmux.adapter.MAX_FIRST_BYTES == 9
     framing = zmux.adapter.Framing.RECORDS
     assert zmux.adapter.classify_first_bytes(b"\x16", framing=framing) == (
         first_bytes.OTHER,
@@ -384,8 +389,9 @@ async def test_shaper_picks_the_variant() -> None:
                 _, recv = await s.accept_bi()
                 assert await recv.read_to_end() == b"x" * 10
                 stats = c.shaping_stats()
-                assert (stats["ledger"]["measured_bytes"] > 0) == padded
-                assert stats["wire_spent"] == stats["faults"] == 0
+                ongoing = stats["accounts"]["ongoing"]["consumed_bytes"]
+                assert (ongoing > 0) == padded
+                assert stats["faults"] == 0
 
 
 TESTDATA = pathlib.Path(__file__).parent / "testdata"

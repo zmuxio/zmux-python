@@ -1099,7 +1099,7 @@ async fn release_acquisition_at_end(
 }
 
 #[pyfunction(name = "_splice_start")]
-#[pyo3(signature = (a, b, *, packets, controlled, chunk=None, a_to_b=None, b_to_a=None, abort=None, a_to_b_datagrams=None, b_to_a_datagrams=None, a_to_b_hooks=None, b_to_a_hooks=None, a_to_b_label="", b_to_a_label="", a_to_b_mirror=None, b_to_a_mirror=None, limits=None, max_packet_payload=None, max_opaque_value=None, on_event=None, on_progress=None))]
+#[pyo3(signature = (a, b, *, packets, controlled, chunk=None, a_to_b=None, b_to_a=None, abort=None, a_to_b_datagrams=None, b_to_a_datagrams=None, a_to_b_packets="prefer_datagram", b_to_a_packets="prefer_datagram", a_to_b_hooks=None, b_to_a_hooks=None, a_to_b_label="", b_to_a_label="", a_to_b_mirror=None, b_to_a_mirror=None, limits=None, max_packet_payload=None, max_opaque_value=None, on_event=None, on_progress=None))]
 fn splice_start<'p>(
     py: Python<'p>,
     a: Handles<'p>,
@@ -1112,6 +1112,8 @@ fn splice_start<'p>(
     abort: Option<&Bound<'_, SpliceAbort>>,
     a_to_b_datagrams: Option<&Bound<'_, PyAny>>,
     b_to_a_datagrams: Option<&Bound<'_, PyAny>>,
+    a_to_b_packets: &str,
+    b_to_a_packets: &str,
     a_to_b_hooks: Option<&Bound<'_, PyAny>>,
     b_to_a_hooks: Option<&Bound<'_, PyAny>>,
     a_to_b_label: &str,
@@ -1143,6 +1145,8 @@ fn splice_start<'p>(
     opts.abort = abort.map(|a| a.get().0.clone());
     opts.a_to_b_datagrams = crate::datagram::options(a_to_b_datagrams)?;
     opts.b_to_a_datagrams = crate::datagram::options(b_to_a_datagrams)?;
+    opts.a_to_b_packets = crate::packet::policy_of(a_to_b_packets)?;
+    opts.b_to_a_packets = crate::packet::policy_of(b_to_a_packets)?;
     opts.max_packet_payload = max_packet_payload.unwrap_or(opts.max_packet_payload);
     opts.max_opaque_value = max_opaque_value.unwrap_or(opts.max_opaque_value);
     opts.progress = on_progress.map(progress_sink).transpose()?;

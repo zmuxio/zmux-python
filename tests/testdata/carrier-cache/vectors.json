@@ -28,15 +28,27 @@
       ]
     },
     {
+      "name": "zero-rtt-is-a-measurement",
+      "steps": [
+        {"op": "score", "expect": {"score": 0.125}},
+        {"op": "report", "outcome": "performance", "rtt_ns": 0},
+        {"op": "score", "expect": {"score": 0.1767766952966369}},
+        {"op": "save", "as": "measured"},
+        {"op": "restart"},
+        {"op": "import", "from": "measured"},
+        {"op": "score", "expect": {"score": 0.1767766952966369}},
+        {"op": "advance", "ns": 60000000000},
+        {"op": "score", "expect": {"score": 0.125}}
+      ]
+    },
+    {
       "name": "snapshot-import-errors-are-atomic",
       "steps": [
         {"op": "report", "outcome": "usable"},
         {"op": "save", "as": "before"},
-        {"op": "import", "json": "{\"entries\":{}}", "error": "malformed-snapshot"},
+        {"op": "import", "json": "{", "error": "malformed-snapshot"},
         {"op": "assert-export", "same_as": "before"},
-        {"op": "import", "json": "{\"entries\":[]", "error": "malformed-snapshot"},
-        {"op": "assert-export", "same_as": "before"},
-        {"op": "import", "json": "{\"exported_at\":\"0001-01-01T00:00:00Z\",\"entries\":[]}", "error": "invalid-value"},
+        {"op": "import", "json": "{\"exported_at\":\"2027-01-15T08:00:00Z\",\"entries\":{}}", "error": "malformed-snapshot"},
         {"op": "assert-export", "same_as": "before"},
         {
           "op": "import",
@@ -44,6 +56,16 @@
           "error": "invalid-value"
         },
         {"op": "assert-export", "same_as": "before"}
+      ]
+    },
+    {
+      "name": "snapshot-import-ignores-extra-field",
+      "steps": [
+        {
+          "op": "import",
+          "json": "{\"version\":2,\"exported_at\":\"2027-01-15T08:00:00Z\",\"entries\":[{\"key\":\"key\",\"kind\":\"streaming\",\"variant\":\"variant\",\"history\":{\"at\":\"2027-01-15T08:00:00Z\",\"age_ns\":0,\"attempts\":1,\"success\":1}}]}"
+        },
+        {"op": "score", "expect": {"score": 0.16666666666666666, "attempts": 1, "weight": 1.0}}
       ]
     },
     {

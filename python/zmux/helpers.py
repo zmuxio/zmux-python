@@ -110,6 +110,8 @@ class _Options(TypedDict, total=False):
     abort: SpliceAbort | None
     a_to_b_datagrams: DatagramSendOptions | None
     b_to_a_datagrams: DatagramSendOptions | None
+    a_to_b_packets: SendPolicy | str
+    b_to_a_packets: SendPolicy | str
     max_packet_payload: int | None
     max_opaque_value: int | None
     on_progress: Callable[[SpliceProgress], None] | None
@@ -156,9 +158,11 @@ def splice_packets(
 ) -> Coroutine[Any, Any, SpliceResult]:
     """Relay packet streams while preserving reliable capsule boundaries.
 
-    Eligible
-    datagrams can become DATAGRAM capsules when the target cannot accept
-    their native representation. Reliable capsules remain reliable. Options,
+    `a_to_b_packets` and `b_to_a_packets` (`SendPolicy`, default
+    `prefer_datagram`) choose each direction's datagram forwarding: a
+    datagram the next hop cannot carry becomes a DATAGRAM capsule, is
+    dropped (`datagram_only`), or every datagram is a capsule
+    (`stream_only`). Reliable capsules remain reliable. Options,
     stream ownership and cancellation otherwise follow `splice`.
     """
     _, run = _splice_start(a, b, packets=True, controlled=False, **options)

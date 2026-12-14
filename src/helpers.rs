@@ -22,12 +22,12 @@ type Halves = (zmux::SendStream, zmux::RecvStream);
 fn validate_pair(
     send: &zmux::SendStream,
     recv: &zmux::RecvStream,
-    unread: &crate::Unread,
+    recv_handle: &RecvStream,
 ) -> PyResult<()> {
     if !send.same_stream(recv) {
         return Err(PyValueError::new_err("the parts of two different streams"));
     }
-    if !lock(unread).is_empty() {
+    if recv_handle.1.get().is_some_and(|q| !lock(q).is_empty()) {
         return Err(PyValueError::new_err(
             "read the stream's buffered bytes before transferring it",
         ));
@@ -37,9 +37,10 @@ fn validate_pair(
 
 /// The parts of a bidirectional stream, taken out of their handles.
 pub(crate) fn pair(send: &Bound<'_, SendStream>, recv: &Bound<'_, RecvStream>) -> PyResult<Halves> {
-    crate::take_parts(&send.get().0, &recv.get().0, |s, r| {
-        validate_pair(s, r, &recv.get().1)
-    })
+    let tx = send.get().0.now()?;
+    let rx = recv.get().0.now()?;
+    validate_pair(&tx, &rx, recv.get())?;
+    Ok((tx.take(), rx.take()))
 }
 
 /// Take both streams as one transaction. A busy or invalid half leaves
@@ -50,29 +51,13 @@ pub(crate) fn splice_pairs(a: &Handles<'_>, b: &Handles<'_>) -> PyResult<(Halves
             "a stream cannot be spliced into itself",
         ));
     }
-    let (mut sa, mut ra, mut sb, mut rb) = crate::rt::when_free(|| {
-        Ok::<_, tokio::sync::TryLockError>((
-            a.0.get().0.try_lock()?,
-            a.1.get().0.try_lock()?,
-            b.0.get().0.try_lock()?,
-            b.1.get().0.try_lock()?,
-        ))
-    })
-    .map_err(|_| crate::busy())?;
-    validate_pair(
-        sa.as_ref().ok_or_else(crate::taken)?,
-        ra.as_ref().ok_or_else(crate::taken)?,
-        &a.1.get().1,
-    )?;
-    validate_pair(
-        sb.as_ref().ok_or_else(crate::taken)?,
-        rb.as_ref().ok_or_else(crate::taken)?,
-        &b.1.get().1,
-    )?;
-    Ok((
-        (sa.take().expect("validated"), ra.take().expect("validated")),
-        (sb.take().expect("validated"), rb.take().expect("validated")),
-    ))
+    let sa = a.0.get().0.now()?;
+    let ra = a.1.get().0.now()?;
+    let sb = b.0.get().0.now()?;
+    let rb = b.1.get().0.now()?;
+    validate_pair(&sa, &ra, a.1.get())?;
+    validate_pair(&sb, &rb, b.1.get())?;
+    Ok(((sa.take(), ra.take()), (sb.take(), rb.take())))
 }
 
 /// A bidirectional stream as a pipe input: one that carries `PIPE_CARRIER`,

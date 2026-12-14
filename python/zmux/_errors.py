@@ -28,7 +28,6 @@ __all__ = [
     "DatagramTooLargeError",
     "DeadlineExceededError",
     "DuplicateUndecidedError",
-    "EarlyDataRejectedError",
     "ExportError",
     "GoingAwayError",
     "HandshakeTimeoutError",
@@ -83,7 +82,7 @@ __all__ = [
 class ZmuxError(Exception):
     """Base of every zmux error. `kind` names the native error, `retryable`
     tells whether the operation may succeed if repeated (a rejected or going
-    away stream, a session lost to rejected early data), and `code` is the
+    away stream), and `code` is the
     application or transport error code where one applies."""
 
     kind: ErrorKind | str = ""
@@ -130,6 +129,9 @@ class DeadlineExceededError(ZmuxError, TimeoutError):
     `Session.add_pipe`; the object stays usable. It is never the end of a
     session: a caller's own `asyncio.timeout` raises its own `TimeoutError`."""
 
+    reason: str | None = None
+    """Terminal Join attempt reason, when this timeout ended an attempt."""
+
 
 class NoRunningLoopError(ZmuxError, RuntimeError):
     """The call needs a running asyncio event loop."""
@@ -159,11 +161,6 @@ class SessionClosedError(ZmuxError, ConnectionError):
 
     reason: bytes | None = None
     remote: bool | None = None
-
-
-class EarlyDataRejectedError(SessionClosedError):
-    """The peer processed none of the early data; retry on a new session
-    without it."""
 
 
 class ApplicationClosedError(SessionClosedError):
@@ -291,8 +288,8 @@ class CredentialsFailedError(SecureCarrierError):
 
 
 class NotNegotiatedError(ZmuxError):
-    """The peer did not negotiate what the operation needs: multipath, or a
-    preamble or priority extension it does not speak."""
+    """The peer did not negotiate what the operation needs: multipath (a pipe
+    hold needs it), or a preamble or priority extension it does not speak."""
 
 
 class NotEstablishedError(ZmuxError):
@@ -311,7 +308,10 @@ class DatagramDroppedError(DatagramError):
 
 
 class MemoryBudgetError(ZmuxError, MemoryError):
-    """The configured memory budget could not reserve the operation's backing."""
+    """The configured memory budget could not fund the operation."""
+
+    permanent: bool = True
+    """Whether progress alone cannot fund the minimum unit at this limit."""
 
 
 class DatagramTooLargeError(DatagramError, ValueError):
@@ -353,6 +353,9 @@ class ListenerClosedError(ZmuxError):
 
 class PipeError(ZmuxError):
     """A pipe operation failed."""
+
+    reason: str | None = None
+    """Terminal Join attempt reason, when a prepared attachment failed."""
 
 
 class JoinPendingError(PipeError):

@@ -336,7 +336,7 @@ impl CarrierCache {
         import_limit=Some(zmux::DEFAULT_CARRIER_CACHE_IMPORT_ENTRIES),
         import_byte_limit=Some(zmux::DEFAULT_CARRIER_CACHE_IMPORT_BYTES),
         max_entries=Some(zmux::DEFAULT_CARRIER_CACHE_ENTRIES.get()),
-        max_age=None, min_weight=0.0, clock_domain=None, wall_clock=None,
+        clock_domain=None, wall_clock=None,
         rtt_quantizer=None))]
     fn new(
         half_life: Option<f64>,
@@ -349,8 +349,6 @@ impl CarrierCache {
         #[pyo3(from_py_with = crate::ranged_opt)] import_limit: Option<usize>,
         #[pyo3(from_py_with = crate::ranged_opt)] import_byte_limit: Option<usize>,
         #[pyo3(from_py_with = crate::ranged_opt)] max_entries: Option<usize>,
-        max_age: Option<f64>,
-        min_weight: f64,
         clock_domain: Option<&crate::host::ClockDomain>,
         wall_clock: Option<&WallClock>,
         rtt_quantizer: Option<Py<PyAny>>,
@@ -426,8 +424,6 @@ impl CarrierCache {
                     .ok_or_else(|| PyValueError::new_err("max_entries is at least 1, or None"))
             })
             .transpose()?;
-        config.max_age = max_age.map(|v| seconds("max_age", v)).transpose()?;
-        config.min_weight = min_weight;
         Ok(Self(
             zmux::CarrierCache::new(config).map_err(crate::config_err)?,
         ))
@@ -562,7 +558,7 @@ impl CarrierCache {
                 .map(|v| crate::host::instant(value.py(), "at", v))
                 .transpose()?;
             sample.duration = crate::field_secs("duration", &value.getattr("duration")?)?;
-            sample.rtt = crate::field_secs("rtt", &value.getattr("rtt")?)?;
+            sample.rtt = crate::field_opt_secs("rtt", &value.getattr("rtt")?)?;
             sample.rate = crate::field_count("rate", &value.getattr("rate")?)?;
             sample.valid_for = crate::field_secs("valid_for", &value.getattr("valid_for")?)?;
         }

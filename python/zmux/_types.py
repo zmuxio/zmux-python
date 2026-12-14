@@ -7,7 +7,7 @@ import enum
 import logging
 import math
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import KW_ONLY, dataclass, field
 from datetime import timedelta
 from typing import (
     TYPE_CHECKING,
@@ -228,9 +228,8 @@ class EarlyDataState(_Enum):
     ACCEPTED = "Accepted"
     """The peer processed it."""
     REJECTED = "Rejected"
-    """The peer processed none of it: after a carrier rejection the data
-    went again once the handshake completed; after a zmux rejection the
-    session ended with `EarlyDataRejectedError`."""
+    """The carrier rejected it: the data went again once the handshake
+    completed."""
 
 
 class Direction(_Enum):
@@ -307,7 +306,6 @@ class ErrorKind(_Enum):
     TRANSPORT_CLOSED = "TransportClosed"
     IDLE_TIMEOUT = "IdleTimeout"
     HANDSHAKE_TIMEOUT = "HandshakeTimeout"
-    EARLY_DATA_REJECTED = "EarlyDataRejected"
     RESUME_TIMEOUT = "ResumeTimeout"
     RESUME_FAILED = "ResumeFailed"
     PIPES_LOST = "PipesLost"
@@ -832,12 +830,18 @@ class PipeStats:
     second, points in time on the `time.monotonic()` clock; estimates and
     the fields that need acknowledgements are `None` until known."""
 
-    grants: ShapingGrantStats
-    """Funding for ongoing shaping overhead."""
+    accounts: dict[str, ShapingAccountStats]
+    """The readings of the budget's accounts for this pipe, by name: its own pipe
+    instances in full, and what its units paid from direction accounts."""
+    local_accounts: dict[str, ShapingAccountStats]
+    """The same readings of the local accounts."""
+    clipped_bytes: int
+    """Accompanying padding asked less the padding admitted, over this pipe's
+    units whose charge could not pay all of it."""
     record_splits: int
     """Optional record boundaries admitted by shaping."""
     record_split_rejected_overhead_limit: int
-    """Optional boundaries refused by the ongoing overhead allowance."""
+    """Optional boundaries refused by a window account."""
     injection_accepted_requests: int
     """Cover requests committed."""
     injection_rejected_requests: int
@@ -850,8 +854,8 @@ class PipeStats:
     """Cover requests refused because of the rate limit."""
     injection_rejected_clipped_room: int
     """Cover requests refused because the available room was insufficient."""
-    injection_rejected_insufficient_cover_credit: int
-    """Cover requests refused because cover credit was insufficient."""
+    injection_rejected_insufficient_credit: int
+    """Cover requests refused because their charge had too little credit."""
     injection_rejected_overhead_limit: int
     """Cover requests refused because of the overhead limit."""
 
@@ -978,9 +982,9 @@ class PipeStats:
 
 @dataclass(frozen=True, slots=True)
 class StreamStats:
-    """A snapshot of a stream, in payload bytes (the preamble excluded); both
-    parts of a bidirectional stream return the same one, and once the
-    session released the stream it keeps its final values."""
+    """A snapshot of a stream. Payload counters exclude the preamble.
+    Both parts of a bidirectional stream return the same snapshot, which
+    keeps its final values after the session releases the stream."""
 
     bytes_written: int
     bytes_sent: int
@@ -992,9 +996,15 @@ class StreamStats:
     datagrams_sent: int
     datagrams_received: int
     datagrams_dropped_recv: int
+    """Receive drops on this stream, including session-wide overflow."""
+    datagrams_expired_recv: int
+    """Datagrams whose local receive lifetime expired in the queue."""
     datagram_bytes_sent: int
     datagram_bytes_received: int
     send_buffered: int
+    """Written stream bytes not yet handed to any pipe."""
+    retained: int
+    """Distinct sent stream bytes awaiting acknowledgement in multipath."""
     recv_buffered: int
     recv_window: int
     pipe: PipeId | None
@@ -1324,18 +1334,124 @@ class PhysicalCoverage:
 
 
 @dataclass(frozen=True, slots=True)
+class PressureEvent:
+    """One pressure transition. Sequence gaps indicate coalesced events."""
+
+    sequence: int
+    """Transition number, starting at one."""
+    pressure: bool
+    """Pressure state after the transition."""
+    used: int
+    """Committed bytes at the transition."""
+    limit: int | None
+    """Byte limit at the transition, or None for unlimited."""
+
+
+@dataclass(frozen=True, slots=True)
+class SessionMemory:
+    """Detached memory ledger totals attributed to one session."""
+
+    generation: int
+    """Generation of this consistent ledger cut."""
+    committed: int
+    """Total charged bytes, including outstanding promises."""
+    overflow: bool
+    """Whether any reported byte count saturated."""
+    net_releasable: int
+    """Bytes refundable immediately on close."""
+    reserved_uncommitted: int
+    """Reserved write room awaiting commit."""
+    preamble_unsent: int
+    """Preamble bytes awaiting dispatch."""
+    preamble_in_flight: int
+    """Dispatched preamble bytes awaiting acknowledgement."""
+    flight_bytes: int
+    """Total logical bytes in flight."""
+    foreign: int
+    """Capacity of transferred roots."""
+    capsule_backing: int
+    """Capsule storage capacity."""
+    datagram_metadata: int
+    """Live datagram entry metadata bytes."""
+    receive_descriptor_capacity: int
+    """Receive descriptor capacity in bytes."""
+    core_committed: int
+    """Bytes charged to the core."""
+    carrier_committed: int
+    """Bytes charged to carrier adapters."""
+    asyncio_committed: int
+    """Bytes charged to convenience writers, including overhead."""
+    asyncio_queued: int
+    """Convenience payload waiting for handoff."""
+    asyncio_flushing: int
+    """Convenience payload being handed to the core."""
+    live_unique_backing: int
+    """Live allocation capacity counted once per backing."""
+    unfulfilled_credit_reserve: int
+    """Bytes reserved for outstanding credit."""
+    metadata_reserve: int
+    """Bytes reserved for unmaterialized metadata."""
+    unspent_progress_workspace: int
+    """Unused bytes reserved for progress."""
+    loaned: int
+    """Live capacity pinned by outstanding loans."""
+    gap_pinned: int
+    """Live capacity pinned by acknowledgement gaps."""
+    workspace_in_use: int
+    """Live capacity in use for progress."""
+    datagram_backing: int
+    """Live datagram capacity."""
+    carrier_backing: int
+    """Live carrier capacity."""
+    send_buffered: int
+    """Unsent application bytes admitted by the core."""
+    retained: int
+    """Distinct sent application bytes awaiting acknowledgement."""
+    recv_buffered: int
+    """Buffered stream payload bytes."""
+    outstanding_credit: int
+    """Unfulfilled receive positions."""
+    datagram_send_bytes: int
+    """Held outgoing datagram payload bytes."""
+    datagram_receive_bytes: int
+    """Queued incoming datagram payload bytes."""
+    datagram_receive_entries: int
+    """Incoming datagram entry count."""
+
+
+@dataclass(frozen=True)
+class MemorySnapshot(SessionMemory):
+    """One cut across all users of a shared budget."""
+
+    # Only budget-specific fields need slots. The session projection
+    # supplies storage for every shared ledger field.
+    __slots__ = ("idle_cache", "limit", "pressure", "pressure_coalesced", "sequence")
+
+    limit: int | None
+    """Byte limit, or None for unlimited."""
+    pressure: bool
+    """Host pressure at this cut."""
+    sequence: int
+    """Number of pressure transitions."""
+    pressure_coalesced: int
+    """Pending deliveries replaced by newer transitions."""
+    idle_cache: int
+    """Reclaimable cache bytes outside commitments."""
+
+
+@dataclass(frozen=True, slots=True)
 class SessionStats:
     """A snapshot of the session's statistics. Carrier bytes count every byte
     of the records; the application bytes (`bytes_written`, `bytes_read`,
     `datagram_bytes_*`) are the session's totals. Durations in seconds;
     the RTT fields are `None` before the first sample."""
 
-    grants: ShapingGrantStats
-    """Funding for ongoing shaping overhead."""
+    memory: SessionMemory
+    """Ledger attribution at the session statistics cut."""
     record_splits: int
     """Optional record boundaries admitted by shaping."""
     record_split_rejected_overhead_limit: int
-    """Optional boundaries refused by the ongoing overhead allowance."""
+    """Optional boundaries refused by a window account."""
     injection_accepted_requests: int
     """Cover requests committed."""
     injection_rejected_requests: int
@@ -1348,8 +1464,8 @@ class SessionStats:
     """Cover requests refused because of the rate limit."""
     injection_rejected_clipped_room: int
     """Cover requests refused because the available room was insufficient."""
-    injection_rejected_insufficient_cover_credit: int
-    """Cover requests refused because cover credit was insufficient."""
+    injection_rejected_insufficient_credit: int
+    """Cover requests refused because their charge had too little credit."""
     injection_rejected_overhead_limit: int
     """Cover requests refused because of the overhead limit."""
 
@@ -1372,6 +1488,11 @@ class SessionStats:
     datagrams_received_channel: int
     datagrams_dropped_send: int
     datagrams_dropped_recv: int
+    """Receive drops, including queue, byte and memory limits."""
+    packet_resource_refusals: int
+    """Physical funding refusals on send."""
+    datagrams_dropped_resource: int
+    """Receive drops for insufficient funding."""
     datagrams_dropped_limit: int
     datagram_copy_budget_dropped: int
     """Requested extra copies not sent for the copy budget or `datagram_send_bytes`."""
@@ -1391,8 +1512,10 @@ class SessionStats:
     bytes_redundant: int
     bytes_duplicate_received: int
     send_buffered: int
+    """Written stream bytes not yet handed to any pipe."""
     recv_buffered: int
     retained: int
+    """Distinct sent stream bytes awaiting acknowledgement in multipath."""
     pipes_active: int
     pipes_added: int
     pipe_failures: int
@@ -1977,20 +2100,79 @@ class EpochPolicy:
 EpochPolicy.MANUAL = EpochPolicy(*_DEFAULTS["manual_epoch_policy"])
 
 
-@dataclass(frozen=True, kw_only=True)
-class ShapingAccount:
-    """An allowance for injections, in bytes on the carrier; all fields zero: not set.
-    Padding that goes with a record is never refused and does not draw on it. `initial` is
-    at most 2**53, the others 2**43 (`ValueError` otherwise, at construction)."""
+ShapingScope = Literal["direction"] | Literal["pipe"]
+"""Where the instances of a shaping account live: one per session sending
+direction, or one per outbound attachment of a pipe."""
 
-    ceiling: int = 0
-    """Maximum balance, in bytes."""
+ShapingUnitClass = (
+    Literal["record"] | Literal["datagram"] | Literal["cover"] | Literal["handshake"]
+)
+"""The class of a shaped unit, which selects its default charge: the padding
+of a record (and a split group), of a native datagram, active cover, and the
+optional bytes of a handshake message."""
+
+
+@dataclass(frozen=True)
+class ShapingBalance:
+    """A balance account: bytes that leave it for good when spent, refilled up
+    to `ceiling`. `ceiling` and `initial` are at most 2**53 and `initial` at most
+    `ceiling`, the rates at most 2**43 (`ValueError` otherwise, at
+    construction)."""
+
+    ceiling: int
+    """The largest balance, in bytes; 0 holds nothing."""
+    _: KW_ONLY
     initial: int = 0
-    """Available from the start."""
+    """The balance an instance starts with, once."""
     per_mb: int = 0
-    """Added per 10**6 bytes this endpoint sends of its own."""
+    """Added per 10**6 confirmed bytes the account's scope sends of its own."""
     per_sec: int = 0
     """Added per second."""
+    gated: bool = False
+    """The balance pays only from tranches a machine's `release` moves out of it,
+    which expire. A local account is never gated."""
+
+    def __post_init__(self) -> None:
+        _zmux._check_shaping_kind(self)
+
+
+@dataclass(frozen=True, kw_only=True)
+class ShapingWindow:
+    """A sliding-window account: at most `max(floor_bytes, baseline *
+    extra_bytes_ppm / 10**6)` bytes in the last `window_seconds`, the baseline
+    being the proved ordinary bytes of its scope in the window; unused allowance
+    does not accumulate. The defaults are the built-in budget's. A zero
+    `window_seconds`, a ratio above 10**6 or a floor above 2**53 raises
+    `ValueError` at construction."""
+
+    window_seconds: int = _DEFAULTS["shaping_lightweight"][0]
+    """Number of one-second bins in the window."""
+    extra_bytes_ppm: int = _DEFAULTS["shaping_lightweight"][1]
+    """Extra bytes per million proved ordinary bytes."""
+    floor_bytes: int = _DEFAULTS["shaping_lightweight"][2]
+    """Absolute allowance per window, in bytes."""
+
+    def __post_init__(self) -> None:
+        _zmux._check_shaping_kind(self)
+
+
+@dataclass(frozen=True)
+class ShapingOpen:
+    """An open account: no bound, it only meters what it pays. It pays alone
+    in its chain; a local account is never open."""
+
+
+@dataclass(frozen=True)
+class ShapingAccount:
+    """A bounded source of bytes for shaping overhead: its `kind` and its
+    `scope`. Its name is its key in the `accounts` of a `ShapingBudget` or a
+    `ShapingLimits`, `[a-z][a-z0-9_-]{0,31}`."""
+
+    kind: ShapingBalance | ShapingWindow | ShapingOpen
+    """How much it can pay."""
+    _: KW_ONLY
+    scope: ShapingScope = "direction"
+    """Where its instances live."""
 
     def __post_init__(self) -> None:
         _zmux._check_shaping_account(self)
@@ -1999,28 +2181,6 @@ class ShapingAccount:
 def _count(k: str, v: object) -> None:
     if v is not None and (not isinstance(v, int) or isinstance(v, bool) or v < 0):
         raise ValueError(f"{k} is a non-negative integer")
-
-
-class ShapingWindowStats(TypedDict):
-    """Overhead recorded in one effective shaping window."""
-
-    profile: ShapingProfileLimits
-    baseline_bytes: int
-    allowance_bytes: int
-    consumed_bytes: int
-    reserved_bytes: int
-    history_complete: bool
-
-
-class ShapingLedgerStats(TypedDict):
-    """Outbound costs at zmux's adapter handoff."""
-
-    boundary: Literal["zmux_handoff"]
-    precision: Literal["exact", "unavailable"]
-    measured_bytes: int
-    baseline_bytes: int
-    policy: ShapingWindowStats | None
-    local: ShapingWindowStats | None
 
 
 Placement = (
@@ -2057,114 +2217,191 @@ Injection = _LengthInjection | _TargetInjection | _CancelInjection
 """An inject action in declarative shaping JSON. Times are in microseconds and lengths are in bytes."""
 
 
-class ShapingMeters(TypedDict):
-    """Direction credit and proved outbound volume on the initial pipe."""
+class ShapingAccountMeter(TypedDict):
+    """What a shaper reads of one account."""
 
-    wire_left: int
+    left: int
+    """What the account can pay now; 2**64 - 1 for an open account."""
+    consumed: int
+    """The proved bytes the account paid."""
+    earned: int
+    """The confirmed bytes the account's scope sent of its own."""
+
+
+class ShapingMeters(TypedDict):
+    """The session's shaping readings: the accounts of the budget in force on
+    the initial pipe, and the proved outbound volume."""
+
+    accounts: dict[str, ShapingAccountMeter]
+    """The accounts of the budget in force (`Session.shaping_budget`), by name."""
     stall_left: int
-    wire_spent: int
     stall_spent: int
     earned_bytes: int
+    """The bytes this endpoint sent of its own: no padding, cover or copies."""
     wire_out: int
     window_out: int
 
 
-class ShapingGrantStats(TypedDict):
-    """Cumulative funding for ongoing shaping overhead, in bytes."""
+class ShapingAccountStats(TypedDict):
+    """The readings of one shaping account, in bytes. A session reports a
+    direction account's instance in full, and for a pipe account the sum over
+    its attachments without `balance` and `left`; a pipe reports its own pipe
+    instances in full, and for a direction account what its units paid."""
 
-    granted_bytes: int
-    """Bytes transferred out of the grant account."""
-    granted_used_bytes: int
-    """Proved overhead funded by grants."""
-    granted_expired_bytes: int
-    """Unused grant bytes that expired."""
-    ongoing_used_bytes: int
-    """Proved overhead funded by the rolling window."""
+    balance: int | None
+    """The balance, frozen or not; a window's current allowance."""
+    left: int | None
+    """What the account can pay now; zero while frozen."""
+    credited_bytes: int
+    """`initial`, accrual and credits added to the balance."""
+    released_bytes: int
+    """Bytes moved into tranches of a gated balance."""
+    expired_bytes: int
+    """Tranche bytes that expired unused."""
+    void_bytes: int
+    """Balance discarded by a ceiling clamp or at the end of the instance,
+    returned bytes above the ceiling, and unproved bytes settled while frozen."""
+    reserved_bytes: int
+    """Parts in flight not yet proved."""
+    consumed_bytes: int
+    """Proved bytes the account paid."""
+    unresolved_bytes: int
+    """Upper estimates kept after unknown terminal results."""
+    short_bytes: int
+    """Bytes of admitted increments that reached the account in its chain and
+    that it passed down the chain."""
+    baseline_bytes: int | None
+    """A window's proved ordinary bytes in the window."""
+    window_bytes: int | None
+    """A window's consumed and unresolved bytes in the window."""
 
 
 class ShapingStats(TypedDict):
-    """Profile accounting and handoff statistics for outbound session shaping."""
+    """Account readings and handoff statistics for outbound session shaping."""
 
-    wire_spent: int
     stall_spent: float
     max_added_delay: float
     generation: int
-    ledger: ShapingLedgerStats
+    boundary: Literal["zmux_handoff"]
+    """The boundary the byte costs are observed at."""
+    precision: Literal["exact", "unavailable"]
+    """Whether a window account holds an unresolved estimate in its window;
+    a reading, not an admission input."""
+    accounts: dict[str, ShapingAccountStats]
+    """The readings of the budget's accounts by name, accounts the budget no
+    longer defines (frozen) included; a name reads its current account."""
+    local_accounts: dict[str, ShapingAccountStats]
+    """The readings of the local accounts (`ShapingLimits.accounts`)."""
+    clipped_bytes: int
+    """Accompanying padding asked less the padding admitted, over the units
+    whose charge could not pay all of it."""
+    baseline_bytes: int
+    """All proved ordinary bytes of the direction."""
     clamped: int
     faults: int
     handshake_unplanned: int
-    handshake_measured_bytes: int
-    handshake_reserved_bytes: int
-    handshake_unresolved_bytes: int
     injection_accepted_bytes: int
     injection_sent_bytes: int
-    grants: ShapingGrantStats
-    """Funding for ongoing shaping overhead."""
     record_splits: int
     """Optional record boundaries admitted by shaping."""
     record_split_rejected_overhead_limit: int
-    """Optional boundaries refused by the ongoing overhead allowance."""
+    """Optional boundaries refused by a window account."""
     injection_accepted_requests: int
     injection_rejected_requests: int
     injection_target_met_requests: int
     injection_rejected_disabled: int
     injection_rejected_rate_limit: int
     injection_rejected_clipped_room: int
-    injection_rejected_insufficient_cover_credit: int
+    injection_rejected_insufficient_credit: int
+    """Cover requests refused because their charge had too little credit."""
     injection_rejected_overhead_limit: int
     runtime_reasons: tuple[int, ...]
 
 
-@dataclass(frozen=True, kw_only=True)
-class ShapingProfileLimits:
-    """Outbound bounds."""
+@dataclass(frozen=True)
+class ShapingRequire:
+    """A local account the units of `classes` (`None`: every class) must also
+    pay from: each charge those classes use gains a chain of this account
+    alone."""
 
-    window_seconds: int = _DEFAULTS["shaping_lightweight"][0]
-    """Number of one-second buckets in the sliding window."""
-    extra_bytes_ppm: int = _DEFAULTS["shaping_lightweight"][1]
-    """Extra bytes per million proved baseline bytes."""
-    floor_bytes: int = _DEFAULTS["shaping_lightweight"][2]
-    """Minimum overhead allowance per window, in bytes."""
-    max_added_delay: float = _DEFAULTS["shaping_lightweight"][3]
-    """Maximum additional local wait per unit, in seconds."""
+    account: str
+    """The local account, a key of `ShapingLimits.accounts`."""
+    _: KW_ONLY
+    classes: Sequence[ShapingUnitClass] | None = None
+    """The classes it applies to, not empty; `None`: all four. Kept in the
+    order of `ShapingUnitClass` without repeats, and `None` when it lists all
+    four, so that a requirement read back equals the one given."""
 
     def __post_init__(self) -> None:
-        _zmux._check_shaping_profile(self)
+        object.__setattr__(self, "classes", _zmux._check_shaping_require(self))
 
 
 @dataclass(frozen=True, kw_only=True)
 class ShapingLimits:
-    """Local bounds on shaping (`Config(shaping_limits=...)`), set by the application and
-    never sent; a configuration cannot widen them. Durations are seconds."""
+    """Local bounds on shaping (`Config(shaping_limits=...)`), set by the
+    application and never sent. They only tighten: `require` adds chains of
+    local `accounts` (balances and windows, never open or gated, a name
+    space of their own) to the charges of a budget, and a class without a
+    charge stays without optional bytes. Durations are seconds. Invalid
+    limits raise `ValueError` at construction."""
 
-    wire: ShapingAccount | None = None
-    """What cover injections may spend."""
-    profile: ShapingProfileLimits | None = None
-    """Additional local profile cap, if configured."""
     no_padding: bool = False
     """No padding at all, on handshakes and injections too."""
     no_pause: bool = False
     """No pause or delay."""
     no_injection: bool = False
     """No injection."""
+    max_added_delay: float | None = None
+    """A cap on the budget's `max_added_delay`; `None`: none."""
+    accounts: Mapping[str, ShapingAccount] = field(default_factory=dict, hash=False)
+    """The local accounts, by name; at most 64."""
+    require: Sequence[ShapingRequire] = ()
+    """Which classes must also pay from which local account."""
+
+    def __post_init__(self) -> None:
+        _zmux._check_shaping_limits(self)
+        object.__setattr__(self, "accounts", dict(self.accounts))
+        object.__setattr__(self, "require", tuple(self.require))
 
 
 @dataclass(frozen=True, kw_only=True)
 class ShapingBudget:
-    """What a shaping configuration allows for a session (`Config(shaping_budget=...)`,
-    the same for every session; a `ShapingBundle` draws one per session). It cannot
-    widen `ShapingLimits`."""
+    """What a shaping configuration allows for one sending direction of a
+    session (`Config(shaping_budget=...)`, the same for every session; a
+    `ShapingBundle` draws one per session), in the names of the configuration
+    format: the `accounts`, the `charges` (how an increment pays: every chain
+    pays all of it, the accounts of a chain in order) and the default charge
+    of each unit class (a class without one has no optional bytes). At most 64
+    accounts and 64 charges; an invalid budget raises `ValueError` at
+    construction. `ShapingBudget.lightweight()` is the built-in one."""
 
-    wire: ShapingAccount | None = None
-    """What cover injections may spend."""
-    profile: ShapingProfileLimits | None = None
-    """Optional profile limits."""
+    accounts: Mapping[str, ShapingAccount] = field(hash=False)
+    """The accounts, by name."""
+    charges: Mapping[str, Sequence[Sequence[str]]] = field(hash=False)
+    """The charges by name: chains of account names."""
+    defaults: Mapping[ShapingUnitClass, str] = field(hash=False)
+    """The default charge of each unit class."""
+    max_added_delay: float = _DEFAULTS["shaping_lightweight"][3]
+    """Maximum additional local wait of a unit, in seconds (whole microseconds)."""
     no_injection: bool = False
     """The configuration allows no injection."""
-    grant: ShapingAccount | None = None
-    """Account for event-driven overhead grants."""
     required_gate_wait: float = 0.0
     """Certified worst rate-gate recovery in seconds."""
+
+    def __post_init__(self) -> None:
+        _zmux._check_shaping_budget(self)
+        object.__setattr__(self, "accounts", dict(self.accounts))
+        chains = {k: tuple(tuple(c) for c in v) for k, v in self.charges.items()}
+        object.__setattr__(self, "charges", chains)
+        object.__setattr__(self, "defaults", dict(self.defaults))
+
+    @classmethod
+    def lightweight(cls) -> ShapingBudget:
+        """The built-in budget of a direction that configures none: a window
+        `ongoing` for records and datagrams, an open account `handshake` for
+        handshake messages, no charge for cover (so no injection), and 2 ms of
+        added delay."""
+        return _zmux._shaping_lightweight()
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -2423,8 +2660,8 @@ class PipeOptions:
     for the pipe (`None`: none); `fate_group` (0: independent), pipes that
     fail together; `hold` (`False`), join the attachment held: its Hello
     carries no first batch and it carries only keep-alive frames until
-    released with `Pipe.set_hold(False)`; `NotNegotiatedError` when the peer
-    did not negotiate hold.
+    released with `Pipe.set_hold(False)`; `NotNegotiatedError` when multipath
+    is not in use.
 
     Changeable on a live pipe with `Pipe.update`: each is `INHERIT`, the
     default, which is the unset setting (`Pipe.update(field=CLEAR)` returns a
@@ -2754,8 +2991,7 @@ class CarrierCacheStats(NamedTuple):
     """Entries that cannot be evicted now: an attempt in flight, a recovery
     demand or a healthy member holds them."""
     evictions: int
-    """Entries removed by the `max_entries` bound or by `max_age` and
-    `min_weight` pruning."""
+    """Entries removed by the `max_entries` bound."""
     import_truncated: int
     """Imported rows skipped because they would be evicted at once."""
 
@@ -2784,7 +3020,7 @@ class DatagramDrop(_Enum):
 
 
 class DatagramDrops(NamedTuple):
-    """Outgoing originals dropped locally, grouped by Rust's decision."""
+    """Original datagrams dropped locally, grouped by cause."""
 
     no_native_path: int
     queue_overflow: int
@@ -2828,6 +3064,8 @@ class DatagramDispatchStats(NamedTuple):
 class DatagramStats(NamedTuple):
     """Datagram drops, replica degradation, handoffs and deduplication counts."""
 
+    receive_drops: DatagramDrops
+    """Inbound drops by cause, including queue and memory overflow."""
     duplicates_dropped: int
     stale_dropped: int
     drops: DatagramDrops
@@ -3084,11 +3322,14 @@ class AccountingPolicy:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class CarrierObservation:
-    """Original monotonic sample time, lifetime and protocol performance evidence."""
+    """Original monotonic sample time, lifetime and protocol performance evidence.
+
+    RTT is in seconds. ``None`` means no RTT sample; ``0.0`` is a measured RTT.
+    """
 
     at: float | None = None
     duration: float = 0.0
-    rtt: float = 0.0
+    rtt: float | None = None
     rate: int = 0
     valid_for: float = 0.0
 
@@ -3586,7 +3827,12 @@ class SpliceEnd(_Enum):
     RESET = "reset"
     STOPPED = "stopped"
     UPSTREAM_LOST = "upstream_lost"
+    """The upstream session ended: the downstream part was reset with
+    `SpliceDirection.code`, the session's nonzero application close code
+    (`CONNECTION_CLOSE` 0x1d from either end), else `ZMUX_CARRIER_FAILED`."""
     DOWNSTREAM_LOST = "downstream_lost"
+    """The downstream session ended: the upstream part was stopped with
+    `SpliceDirection.code`, chosen as for `UPSTREAM_LOST`."""
     CANCELLED = "cancelled"
     """Aborted with `SpliceAbort`; `SpliceDirection.code` is its code."""
     LIMITER_FAILED = "limiter_failed"
@@ -3684,6 +3930,9 @@ class SpliceDirection:
     """Bytes refunded by the relay before target acceptance at direction end."""
     end: SpliceEnd
     code: int | None
+    """The application code of the end: set for `RESET`, `STOPPED`,
+    `CANCELLED`, `HOOK_RESET`, and for `UPSTREAM_LOST` and `DOWNSTREAM_LOST`
+    (the code the other side's stream ended with)."""
     cause: str | None
     """Local budget failure, when it caused the direction to end."""
 
@@ -3901,17 +4150,16 @@ class Config:
     announces none). `liveness` holds the keep-alive and probe settings.
 
     Windows and memory: `initial_stream_receive_window` (256 KiB, at least
-    4 KiB), `max_stream_receive_window` (`AUTO`, or a fixed cap),
+    1), `max_stream_receive_window` (`AUTO`, or a fixed cap),
     `latency_budget` (100 us), `initial_connection_receive_window` (1 MiB,
-    at least 16 KiB), `max_connection_receive_window` (`AUTO`, or a fixed
-    cap), `memory_budget` (1 GiB; `None`: unlimited), `send_buffer` (4
-    MiB), `send_buffer_max` (`AUTO`, or a fixed maximum).
+    at least 1), `max_connection_receive_window` (`AUTO`, or a fixed
+    cap), `memory_budget` (a shared `MemoryBudget` or a private 1 GiB
+    per standalone session), `send_buffer` (4 MiB of unsent stream data).
     `max_send_record` (16382, one TLS record) is the largest Frames field
     of the records this endpoint sends before the peer's `max_record_size`
     caps it: at least 8192, the carrier record floor, with no upper bound.
 
-    Streams: `max_incoming_streams` (256; 0: the peer may open none, else at
-    least 4 and at most `MAX_STREAM_CREDIT`), `max_incoming_uni_streams`
+    Streams: `max_incoming_streams` (256; 0: the peer may open none, else at most `MAX_STREAM_CREDIT`), `max_incoming_uni_streams`
     (`STAGED`: 16 at first and 256 once the application accepts one; or a
     count, 0 for none, at most `MAX_STREAM_CREDIT`).
 
@@ -3947,7 +4195,10 @@ class Config:
 
     `scheduler`, `probation`, `overflow_delay` and `redundancy` govern local
     streams and pipes. Set `carrier_early_data` to allow replayable
-    transport early data on carriers that support it. `hold_first_flight`
+    transport early data on carriers that support it (only a plain QMux peer
+    receives application early data; a server needs the carrier's plain QMux
+    evidence for it: `Listener.serve_quic(..., plain_qmux_resumption=True)`).
+    `hold_first_flight`
     stages a flight before it is released. The session's `protocols` are
     the supported application protocols.
 
@@ -3988,7 +4239,10 @@ class Config:
     max_connection_receive_window: int | Auto = _DEFAULTS[
         "max_connection_receive_window"
     ]
-    memory_budget: int | None = _DEFAULTS["memory_budget"]
+    memory_budget: _zmux.MemoryBudget | None = _DEFAULTS["memory_budget"]
+    """Shared budget for standalone sessions. `None` gives each its own 1 GiB.
+    Pass `MemoryBudget(None)` for unlimited memory. Accepted sessions use
+    their listener's budget."""
     max_incoming_streams: int = _DEFAULTS["max_incoming_streams"]
     max_incoming_uni_streams: int | Staged = _DEFAULTS["max_incoming_uni_streams"]
     enable_datagrams: bool = _DEFAULTS["enable_datagrams"]
@@ -3998,6 +4252,7 @@ class Config:
     """Datagram entries held per stream and direction (32; 0 is the default; `None` is unlimited)."""
     datagram: DatagramConfig | None = None
     datagram_receive_bytes: int = _DEFAULTS["datagram_receive_bytes"]
+    """Byte limit across all session and stream datagram receive queues."""
     datagram_send_bytes: int = _DEFAULTS["datagram_send_bytes"]
     """Bound on queued and in-flight outgoing datagram bytes, copies included (1 MiB)."""
     datagram_queue_delay: float | None = _DEFAULTS["datagram_queue_delay"]
@@ -4009,7 +4264,7 @@ class Config:
         default=None, compare=False
     )
     send_buffer: int = _DEFAULTS["send_buffer"]
-    send_buffer_max: int | Auto = _DEFAULTS["send_buffer_max"]
+    """Unsent bytes shared fairly across sending directions in this session."""
     max_send_record: int = _DEFAULTS["max_send_record"]
     max_lanes: int = _DEFAULTS["max_lanes"]
     resume_timeout: float | None = _DEFAULTS["resume_timeout"]
@@ -4088,13 +4343,9 @@ class ListenerLimits:
     `source_prefix_v6` say). `max_pending_per_session` (4) bounds the
     pending joins of one session. `max_suspended` (1024) bounds the
     suspended sessions. `first_record_timeout` (2 s; no off setting) bounds
-    a carrier's first record. `memory_budget` (1 GiB; `None`: unlimited)
-    bounds what the sessions hold together, in place of their own
-    `Config.memory_budget`; a change applies at once, as if the sum crossed
-    the new bound (the `on_memory_pressure` hook is told). The rest of the
-    `ListenerConfig` is fixed for the listener's life; the bounds of a
-    session are its `Config`, which `session_config` answers for every new
-    session. Change one with `dataclasses.replace(listener.limits(), ...)`.
+    a carrier's first record. Change these limits with
+    `listener.set_limits(dataclasses.replace(listener.limits(), ...))`.
+    The listener's shared budget has its own `MemoryBudget.set_limit` method.
 
     A source is counted by its first `source_prefix_v4` bits (0 to 32;
     `None`: 32, the address on its own) when IPv4 and its first
@@ -4111,7 +4362,6 @@ class ListenerLimits:
     max_pending_per_source: int = _LISTENER["max_pending_per_source"]
     max_suspended: int = _LISTENER["max_suspended"]
     first_record_timeout: float = _LISTENER["first_record_timeout"]
-    memory_budget: int | None = _LISTENER["memory_budget"]
     session_receive_growth_limit: int = _LISTENER["session_receive_growth_limit"]
     """Additional physical receive bytes per session above its bootstrap grant.
     Zero uses a quarter of the listener budget, or unlimited with no budget.
@@ -4140,9 +4390,8 @@ class ListenerConfig:
     `accept` took frees its place at once, so a lane or Join of the
     accepted session is admitted right after.
     `instance_id` (at most 8 bytes) starts every session locator, for
-    load-balancer stickiness. `on_memory_pressure(used, budget, active)` is
-    called when memory pressure starts and ends. `on_pipe_attached(session,
-    pipe)` is called once for every bootstrap and every Join the listener
+    load-balancer stickiness. `on_pipe_attached(session, pipe)` is called
+    once for every bootstrap and every Join the listener
     admitted through `handle_pipe` or a `serve_*` entry (the QUIC and
     WebTransport adapters included), as soon as its `Pipe` is installed and
     outside the session's own locking: it may start `await pipe.wait_first_rtt()`
@@ -4199,7 +4448,11 @@ class ListenerConfig:
     refuses at once), until a use from a running loop binds the listener
     to that loop. `secure_server` runs Establish on
     every new carrier; it is a transform, so not together with
-    `inbound_transform`. `session_config(carrier)` runs once for every
+    `inbound_transform`; its handshakes pay under the shaping budget of the
+    listener's `Config`, drawn once when the listener is made and shared by
+    the sessions reusing its shaping configuration. A `session_config` answer
+    with different shaping must still be able to accept the handshake's
+    receipts. `session_config(carrier)` runs once for every
     carrier that starts a session, never for a join, and returns its
     `Config`, or `None` for the listener's (or is `async` and resolves to
     one within the handshake timeout); joins verify with the session's own. The
@@ -4207,19 +4460,19 @@ class ListenerConfig:
     invalid configuration, an exception or another value closes the carrier
     without a byte, counted as `rejected`. `logger` receives the failures of
     the listener's own callbacks that it contains; its sessions log through
-    their `Config.logger`. `logger` and `on_memory_pressure` run on the
-    listener's event loop, through a queue of their own past which the
-    item that arrives is dropped (counted in a warning to `logger`)."""
+    their `Config.logger`. The listener's logger runs on its event loop.
+    A warning reports lines dropped when the log queue fills."""
 
     limits: ListenerLimits = ListenerLimits()
+    memory_budget: _zmux.MemoryBudget | None = _LISTENER["memory_budget"]
+    """Budget shared by all sessions of this listener. `None` gives each
+    listener its own 1 GiB. Pass `MemoryBudget(None)` for unlimited memory.
+    Change a shared limit with `MemoryBudget.set_limit`."""
     handshake_timeout: float = _LISTENER["handshake_timeout"]
     max_record_size: int = _LISTENER["max_record_size"]
     accept_sessions: bool = _LISTENER["accept_sessions"]
     max_unaccepted: int | None = _LISTENER["max_unaccepted"]
     instance_id: bytes = b""
-    on_memory_pressure: Callable[[int, int, bool], object] | None = field(
-        default=None, compare=False
-    )
     on_pipe_attached: Callable[[_zmux.Session, _zmux.Pipe], object] | None = field(
         default=None, compare=False
     )
@@ -4250,11 +4503,12 @@ class Shaper:
     the JSON `definition`, or `by_kind` (definitions by carrier kind, the
     `None` key the default, for a pipe of no kind or of a kind not listed)
     and `by_variant` (by carrier variant, which come first; a pipe without a
-    definition is not shaped); not both. `limits` bounds the definitions,
+    definition is not shaped); not both, and one of them (assign `None` to
+    `Session.shaper` to disable shaping). `limits` bounds the definitions,
     `seed` (for tests) makes every pipe draw the same deterministic sequence
     instead of the operating system's generator (never use it for real
-    traffic), and `budget` is the spending
-    budget. An invalid definition raises `ValueError` at assignment."""
+    traffic), and `budget` is the spending budget (`None`: the built-in
+    one). An invalid definition raises `ValueError` at assignment."""
 
     definition: str | None = None
     by_kind: Mapping[CarrierKind | str | None, str] | None = None

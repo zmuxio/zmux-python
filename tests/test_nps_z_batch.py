@@ -582,7 +582,9 @@ async def test_window_growth_leaves_the_next_local_stream_funded() -> None:
     # A stream's window grows under a memory budget as its transfer goes on;
     # both ends can still open a stream afterwards without waiting.
     config = zmux.Config(
-        memory_budget=16 << 20, max_incoming_streams=8, max_incoming_uni_streams=4
+        memory_budget=zmux.MemoryBudget(16 << 20),
+        max_incoming_streams=8,
+        max_incoming_uni_streams=4,
     )
     async with tcp_pair(config, config) as (c, s, _l):
         a = await c.open_bi()

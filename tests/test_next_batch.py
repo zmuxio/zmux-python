@@ -796,8 +796,11 @@ async def test_accounting_source_budget_rejects_excess_attribution(limit: int) -
             receive=zmux.CarrierHalfAttribution(route="receive"),
         )
         if limit == 1:
-            with pytest.raises(zmux.InvalidArgumentError, match="source limit"):
+            with pytest.raises(zmux.CapacityChangeError) as failed:
                 await client.add_pipe(pipe)
+            assert failed.value.reason == "ConfirmationFailed"
+            assert isinstance(failed.value.__cause__, zmux.InvalidArgumentError)
+            assert "source limit" in str(failed.value.__cause__)
             assert len(client.pipes()) == 1
         else:
             extra = await client.add_pipe(pipe)
@@ -815,8 +818,11 @@ async def test_strict_accounting_requires_a_source_without_a_budget() -> None:
     cfg = config(accounting=zmux.AccountingPolicy(enabled=True, strict=True))
     async with tcp_pair(cfg, config()) as (client, _, _):
         pipe, peer = zmux.adapter.pipe_pair()
-        with pytest.raises(zmux.InvalidArgumentError, match="accounting"):
+        with pytest.raises(zmux.CapacityChangeError) as failed:
             await client.add_pipe(pipe)
+        assert failed.value.reason == "ConfirmationFailed"
+        assert isinstance(failed.value.__cause__, zmux.InvalidArgumentError)
+        assert "accounting" in str(failed.value.__cause__)
         assert await peer.read() == b""
         assert len(client.pipes()) == 1
         await client.ping()
@@ -932,9 +938,13 @@ async def test_next_batch_h_shaping_profile_bounds_padding() -> None:
     cfg = config(
         shaping={None: pad},
         shaping_limits=zmux.shaping.ShapingLimits(
-            profile=zmux.shaping.ShapingProfileLimits(
-                extra_bytes_ppm=0, floor_bytes=0, max_added_delay=0
-            )
+            max_added_delay=0,
+            accounts={
+                "host": zmux.shaping.ShapingAccount(
+                    zmux.shaping.ShapingWindow(extra_bytes_ppm=0, floor_bytes=0)
+                )
+            },
+            require=[zmux.shaping.ShapingRequire("host")],
         ),
     )
     async with tcp_pair(cfg, cfg) as (client, server, _):
@@ -944,10 +954,12 @@ async def test_next_batch_h_shaping_profile_bounds_padding() -> None:
         _, rx = await server.accept_bi()
         assert await rx.read_to_end() == b"shaped"
         stats = client.shaping_stats()
-        assert stats["ledger"]["baseline_bytes"] > 0
-        assert stats["wire_spent"] == stats["max_added_delay"] == 0
-        local = stats["ledger"]["local"]
-        assert local is not None and local["allowance_bytes"] == 0
+        assert stats["baseline_bytes"] > 0
+        assert stats["max_added_delay"] == 0
+        assert stats["accounts"]["ongoing"]["consumed_bytes"] == 0
+        assert stats["clipped_bytes"] > 0
+        local = stats["local_accounts"]["host"]
+        assert local["balance"] == 0
         assert local["consumed_bytes"] == 0
 
 

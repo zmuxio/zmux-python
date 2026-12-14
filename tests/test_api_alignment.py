@@ -282,11 +282,12 @@ async def test_receive_window_assignment_rules() -> None:
         recv.receive_window = (4096, 0)
         assert recv.receive_window == (4096, 0)
         assert recv.stats().recv_window >= 1 << 20
-        # An initial window below 4 KiB is invalid and changes nothing.
-        for low in (0, 4095):
-            with pytest.raises(zmux.InvalidArgumentError):
-                recv.receive_window = (low, 0)
+        # An initial window of 0 is invalid and changes nothing; any positive one is valid.
+        with pytest.raises(zmux.InvalidArgumentError):
+            recv.receive_window = (0, 0)
         assert recv.receive_window == (4096, 0)
+        recv.receive_window = (1, 0)
+        assert recv.receive_window == (1, 0)
 
 
 async def test_session_getters_read_unset_as_none() -> None:

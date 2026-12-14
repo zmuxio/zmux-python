@@ -3,6 +3,7 @@
 import asyncio
 
 import pytest
+from support import with_cover, with_ongoing
 
 import zmux
 
@@ -17,8 +18,25 @@ STREAM_OPEN_COVER = (
 )
 
 
+def cover_budget(
+    ceiling: int, ongoing: zmux.shaping.ShapingWindow | None = None
+) -> zmux.shaping.ShapingBudget:
+    """The built-in budget with a full balance `cover` of `ceiling` bytes for
+    cover, which also passes the window `ongoing` (the built-in one unless
+    given)."""
+    budget = zmux.shaping.ShapingBudget.lightweight()
+    if ongoing is not None:
+        budget = with_ongoing(budget, ongoing)
+    return with_cover(budget, ceiling)
+
+
+def cover_spent(st: zmux.shaping.ShapingStats) -> int:
+    """The proved bytes the cover balance paid."""
+    return st["accounts"]["cover"]["consumed_bytes"]
+
+
 async def cover_after_open(
-    ceiling: int, profile: zmux.shaping.ShapingProfileLimits | None = None
+    ceiling: int, ongoing: zmux.shaping.ShapingWindow | None = None
 ) -> zmux.shaping.ShapingStats:
     async with zmux.Listener() as listener:
         addr = await listener.serve_tcp("127.0.0.1", 0)
@@ -28,10 +46,7 @@ async def cover_after_open(
         ):
             client.shaper = zmux.shaping.Shaper(
                 definition=STREAM_OPEN_COVER,
-                budget=zmux.shaping.ShapingBudget(
-                    wire=zmux.shaping.ShapingAccount(ceiling=ceiling, initial=ceiling),
-                    profile=profile,
-                ),
+                budget=cover_budget(ceiling, ongoing),
             )
             send, _recv = await client.open_bi()
             await send.write(b"x" * 10)
@@ -55,25 +70,25 @@ async def test_stream_open_injects() -> None:
     st = await cover_after_open(10_000)
     assert st["injection_accepted_requests"] == 1, st
     assert st["injection_accepted_bytes"] == 200, st
-    assert 200 < st["wire_spent"] <= 210, st
+    assert 200 < cover_spent(st) <= 210, st
 
 
 async def test_stream_open_rejected_costs_nothing() -> None:
     st = await cover_after_open(1)
     assert st["injection_rejected_requests"] == 1, st
     assert st["injection_accepted_requests"] == 0, st
-    assert st["wire_spent"] == 0, st
-    assert st["injection_rejected_insufficient_cover_credit"] == 1, st
+    assert cover_spent(st) == 0, st
+    assert st["injection_rejected_insufficient_credit"] == 1, st
 
 
 async def test_stream_open_cover_that_does_not_fit_is_rejected() -> None:
     # The overhead allowance leaves the first frame's record no room for it.
-    profile = zmux.shaping.ShapingProfileLimits(extra_bytes_ppm=1, floor_bytes=1)
-    st = await cover_after_open(10_000, profile)
+    ongoing = zmux.shaping.ShapingWindow(extra_bytes_ppm=1, floor_bytes=1)
+    st = await cover_after_open(10_000, ongoing)
     assert st["injection_rejected_requests"] == 1, st
     assert st["injection_accepted_requests"] == 0, st
     assert st["injection_accepted_bytes"] == 0, st
-    assert st["wire_spent"] == 0, st
+    assert cover_spent(st) == 0, st
     assert st["injection_rejected_overhead_limit"] == 1, st
 
 
@@ -88,9 +103,7 @@ async def peer_opened(bidi: bool) -> zmux.shaping.ShapingStats:
         ):
             client.shaper = zmux.shaping.Shaper(
                 definition=STREAM_OPEN_COVER,
-                budget=zmux.shaping.ShapingBudget(
-                    wire=zmux.shaping.ShapingAccount(ceiling=10_000, initial=10_000)
-                ),
+                budget=cover_budget(10_000),
             )
             if bidi:
                 s_send, s_recv = await server.open_bi()
@@ -120,22 +133,20 @@ async def test_peer_bidi_stream_open_cover_rides_our_first_frame() -> None:
     assert st["injection_accepted_bytes"] == 200, st
     assert st["injection_rejected_requests"] == 0, st
     # merged: only the record's growth, never a record of its own (202)
-    assert 200 <= st["wire_spent"] <= 201, st
+    assert 200 <= cover_spent(st) <= 201, st
 
 
 async def test_peer_uni_stream_open_creates_no_intent() -> None:
     st = await peer_opened(False)
     assert st["injection_accepted_requests"] == 0, st
     assert st["injection_rejected_requests"] == 0, st
-    assert st["wire_spent"] == 0, st
+    assert cover_spent(st) == 0, st
 
 
 def funded_shaper(definition: str = STREAM_OPEN_COVER) -> zmux.shaping.Shaper:
     return zmux.shaping.Shaper(
         definition=definition,
-        budget=zmux.shaping.ShapingBudget(
-            wire=zmux.shaping.ShapingAccount(ceiling=10_000, initial=10_000)
-        ),
+        budget=cover_budget(10_000),
     )
 
 
@@ -162,7 +173,7 @@ async def test_peer_bidi_stream_open_cover_rejected_on_close_before_write() -> N
             assert st["injection_rejected_clipped_room"] == 1, st
             assert st["injection_accepted_requests"] == 0, st
             assert st["injection_sent_bytes"] == 0, st
-            assert st["wire_spent"] == 0, st
+            assert cover_spent(st) == 0, st
 
 
 async def test_stream_open_cover_replacement_rejects_first() -> None:
@@ -189,7 +200,7 @@ async def test_stream_open_cover_replacement_rejects_first() -> None:
             st = client.shaping_stats()
             assert st["injection_rejected_requests"] == 1, st
             assert st["injection_rejected_clipped_room"] == 1, st
-            assert st["wire_spent"] == 0, st
+            assert cover_spent(st) == 0, st
 
             for send, recv, accepted in (
                 (c_first, s_first_recv, 0),

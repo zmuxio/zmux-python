@@ -82,7 +82,7 @@ class CacheVector:
                         at=None
                         if at is None
                         else self.base + (unix_ns(at) - self.wall_start) / 1e9,
-                        rtt=step.get("rtt_ns", 0) / 1e9,
+                        rtt=step["rtt_ns"] / 1e9 if "rtt_ns" in step else None,
                         rate=step.get("rate_bytes_per_second", 0),
                     )
                     report = partial(

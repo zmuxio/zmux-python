@@ -82,7 +82,6 @@ async def test_a_cancelled_blocked_write_releases_the_part() -> None:
         initial_stream_receive_window=4096,
         max_stream_receive_window=4096,
         send_buffer=4096,
-        send_buffer_max=4096,
     )
     async with zmux.Listener(config=config) as listener:
         addr = await listener.serve_tcp("127.0.0.1", 0)

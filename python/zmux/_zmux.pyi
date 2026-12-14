@@ -134,11 +134,28 @@ def _pipe_option_defaults() -> dict[str, Any]:
 def _check_pipe_option_sentinels(options: _t.PipeOptions) -> None:
     """Internal: raises `TypeError` for an update sentinel in pipe options."""
 
+def _check_shaping_kind(
+    o: _t.ShapingBalance | _t.ShapingWindow | _t.ShapingOpen,
+) -> None:
+    """Internal: raises `ValueError` for an invalid shaping account kind."""
+
 def _check_shaping_account(o: _t.ShapingAccount) -> None:
     """Internal: raises `ValueError` for an invalid shaping account."""
 
-def _check_shaping_profile(o: _t.ShapingProfileLimits) -> None:
-    """Internal: raises `ValueError` for an invalid shaping profile."""
+def _check_shaping_require(
+    o: _t.ShapingRequire,
+) -> tuple[_t.ShapingUnitClass, ...] | None:
+    """Internal: raises `ValueError` for an invalid shaping requirement, and
+    returns its classes in their canonical form (`None` for all four)."""
+
+def _check_shaping_budget(o: _t.ShapingBudget) -> None:
+    """Internal: raises `ValueError` for an invalid shaping budget."""
+
+def _check_shaping_limits(o: _t.ShapingLimits) -> None:
+    """Internal: raises `ValueError` for invalid shaping limits."""
+
+def _shaping_lightweight() -> _t.ShapingBudget:
+    """Internal: the built-in shaping budget."""
 
 def _check_shaper_sources(v: _t.Shaper) -> None:
     """Internal: raises `ValueError` for conflicting shaping sources."""
@@ -277,6 +294,23 @@ def _matrix_pipe_writability(
 def _matrix_replica_domain(session: Session, *, pipe: int, domain: int) -> None:
     """Sets the positively identified fate domain of a test pipe."""
 
+_footprint_release: bool
+
+def _footprint_pair() -> tuple[PipeIo, PipeIo]:
+    """In-memory carrier for the standby measurement."""
+
+def _native_large_blocks() -> int:
+    """Live native 128 KiB allocations in the test-hooks build."""
+
+def _native_pool_bytes() -> int:
+    """Idle storage in the shared core read pool, in test builds."""
+
+def _native_live_bytes() -> int:
+    """Live native allocation bytes in a test-hooks build."""
+
+def _native_peak_bytes(*, reset: bool = False) -> int:
+    """Peak native live bytes since the last reset in a test-hooks build."""
+
 async def _panic() -> None:
     """Internal, only in builds with the `test-hooks` feature: a future that
     panics (tests how a panic reaches its awaiter)."""
@@ -289,6 +323,29 @@ def _listener_defaults() -> dict[str, Any]:
 
 def shaping_limits_from_json(text: str) -> _t.ShapingLimits:
     """Reads local limits from JSON; any error raises `ValueError`."""
+
+@final
+class MemoryBudget:
+    """A shared memory budget for listeners and standalone sessions."""
+
+    def __init__(self, limit: int | None) -> None:
+        """Creates a budget in bytes. `None` means unlimited."""
+    def limit(self) -> int | None:
+        """The current byte limit, or `None` when unlimited."""
+    def set_limit(self, limit: int | None) -> None:
+        """Changes the limit for all users. A limit below outstanding
+        commitments raises `InvalidArgumentError` and changes nothing."""
+    def used(self) -> int:
+        """Total committed bytes, including unused reservations."""
+    def pressure(self) -> bool:
+        """Whether the shared budget is under memory pressure."""
+    def snapshot(self) -> _t.MemorySnapshot:
+        """One detached, consistent cut across all users of this budget."""
+    def on_pressure(
+        self, callback: Callable[[_t.PressureEvent], object] | None
+    ) -> None:
+        """Install a serial hook on the running loop. A new transition
+        replaces any pending event. Pass None to unregister from any thread."""
 
 @final
 class Config:
@@ -1144,8 +1201,6 @@ class CarrierCache:
         import_limit: int | None = DEFAULT_CARRIER_CACHE_IMPORT_ENTRIES,
         import_byte_limit: int | None = DEFAULT_CARRIER_CACHE_IMPORT_BYTES,
         max_entries: int | None = DEFAULT_CARRIER_CACHE_ENTRIES,
-        max_age: float | None = None,
-        min_weight: float = 0.0,
         clock_domain: ClockDomain | None = None,
         wall_clock: WallClock | None = None,
         rtt_quantizer: Callable[[float], float] | None = None,
@@ -1194,7 +1249,11 @@ class CarrierCache:
         outcome: _t.CacheOutcome | str,
         observation: _t.CarrierObservation | None = None,
     ) -> bool:
-        """Applies a sequenced observation. Returns whether it was new."""
+        """Apply a sequenced observation and return whether it was new.
+
+        The observation's RTT is in seconds. Pass None for an unknown RTT or
+        0.0 for a measured zero RTT.
+        """
     def export(self) -> bytes:
         """Exports a UTF-8 JSON snapshot."""
     def import_snapshot(self, snapshot: bytes) -> None:
@@ -1677,12 +1736,35 @@ class QuicClient:
     ) -> Session:
         """A session on a new connection; see `Session.zero_rtt`."""
     def forget(self, server_name: str) -> None:
-        """Forgets the parameters remembered for `server_name` (after
-        `EarlyDataRejectedError`)."""
+        """Forgets the parameters remembered for `server_name`."""
     def clear(self) -> None:
         """Forgets every remembered server."""
     def remembers(self, server_name: str) -> bool:
         """Whether parameters are remembered for `server_name`."""
+
+@final
+class _TestChunkGrant:
+    """An instrumented raw grant for testing external roots."""
+
+    def commit(self) -> int:
+        """Commit the reserved view once."""
+    def alive(self) -> bool:
+        """Whether the original root can still be upgraded."""
+
+@final
+class _WriteBatch:
+    """An entire funded convenience write."""
+
+    def mark_queued(self) -> None:
+        """Transfer the accepted reservation to the convenience queue."""
+    def begin_flush(self) -> None:
+        """Begin passing this queued entry to the core."""
+    def _commit_prefix(self, n: int) -> int:
+        """Admit one prepaid piece in a stepped handoff test."""
+    def commit(self) -> int:
+        """Transfer this batch to the stream and return the accepted count."""
+    def discard(self) -> None:
+        """Release any remaining grant."""
 
 @final
 class SendStream:
@@ -1727,20 +1809,23 @@ class SendStream:
         sending part holds `Priority.LOCAL_DEFAULT`."""
     @priority.setter
     def priority(self, priority: _Prio) -> None: ...
+    def _test_reserve_chunk(self, data: Buffer) -> _TestChunkGrant:
+        """Hold a raw grant and a weak probe of the original root."""
+    async def _wait_write_input(self, data: Buffer) -> None:
+        """Wait for funding of a prefix of this input without accepting bytes."""
+    def _reserve_batch(
+        self, data: Buffer, *, overhead: int, segments: int = 1
+    ) -> _WriteBatch:
+        """Fund one complete asyncio write, including its overhead."""
     async def write(self, data: Buffer) -> None:
-        """Writes all of `data`, any buffer-protocol object, waiting for room.
-        `bytes` (or a contiguous `memoryview` of `bytes`) is sent without a
-        copy; any other buffer is copied when the call is made, so the caller
-        may reuse it at once. Not cancellation-safe: a cancelled call may
-        have taken a prefix of `data` and does not say how much, so a stream
-        whose `write` was cancelled is to be reset, not written to again
-        (`write_some` is the cancellation-safe write)."""
+        """Write funded prefixes until complete. Keep the input stable
+        until return. Cancellation may have sent a prefix of unknown size.
+        A permanently unfundable minimum raises MemoryBudgetError."""
     async def write_some(self, data: Buffer) -> int:
-        """Writes a prefix of `data` (copied as `write` says), waiting until
-        the stream takes some, and returns the number of bytes taken (0 only
-        for empty `data`). Cancellation-safe: the call only waits
-        for `writable`, which takes nothing, and then writes synchronously, so
-        a call that raises `CancelledError` took nothing of `data`."""
+        """Wait for a funded prefix of this input, then write it synchronously.
+        A shared root can be ready before ordinary copy space is available.
+        Return the number accepted (zero only for empty input). Cancellation
+        takes no bytes."""
     async def writev(self, buffers: Iterable[Buffer]) -> int:
         """`write_some` over several buffers: writes a prefix of their
         concatenation (copied as `write` says) and returns the number of bytes
@@ -1749,8 +1834,8 @@ class SendStream:
         """Writes as much of `data` as the stream takes now (copied as
         `write` says), without waiting: the number of bytes taken, 0 when there is
         no room (or `data` is empty); `StreamBusyError` while another
-        operation holds the part. With `writable` it is the building
-        block of `write_some`."""
+        operation holds the part. A funded immutable root can be accepted
+        even when `writable` is waiting for copy space."""
     def try_writev(self, buffers: Iterable[Buffer]) -> int:
         """`try_write` over several buffers in order: the number of bytes
         taken."""
@@ -1775,9 +1860,8 @@ class SendStream:
         """Marks the bytes written so far as delivered even if the stream is
         reset later (RESET_STREAM_AT Reliable Size)."""
     async def writable(self) -> int:
-        """Waits until `try_write` takes bytes (room in the send buffer, not
-        credit) and returns how many it takes now; the stream's error once the
-        part ended. Takes nothing, so a cancelled call has no effect."""
+        """Quote the largest funded ordinary copy prefix without taking room.
+        A write sharing a funded root can progress independently."""
     def send_capacity(self) -> int:
         """The bytes the part could transmit now: the smaller of its stream
         and session credit, minus what it holds unsent."""
@@ -1787,9 +1871,9 @@ class SendStream:
         while nothing is unsent, and returns it; the stream's error otherwise."""
     @property
     def send_buffer(self) -> int:
-        """The written-but-unreleased bytes this part may hold: the last
-        assignment, else the value the session's `Config.send_buffer` gave it
-        when the stream was created (it does not follow the session after)."""
+        """This part's unsent byte limit, initially `Config.send_buffer`.
+        Assignments have a 16 KiB minimum. Lowering the limit preserves
+        accepted writes."""
     @send_buffer.setter
     def send_buffer(self, n: int) -> None: ...
     @property
@@ -1816,9 +1900,10 @@ class SendStream:
         at most `max_datagram_size`; `None` without datagram flows."""
     def send_datagram(self, payload: Buffer, context: int = 0) -> None:
         """Sends a datagram of the stream with the context ID `context`;
-        `payload` is any buffer-protocol object, copied unless it is `bytes`.
+        copies the payload only after the core grants storage.
         Never waits and does not take the part: it works while a write, a
-        flush or a wait is in progress."""
+        flush or a wait is in progress. Raises MemoryBudgetError on
+        physical refusal and DatagramDroppedError on queue overflow."""
     def stats(self) -> StreamStats:
         """A snapshot of the stream; its final values once the session released it."""
     async def stopped(self) -> int | None:
@@ -1922,8 +2007,7 @@ class RecvStream:
         cap on auto-tuning automatic, whatever the session's
         `max_stream_receive_window` is. Credit already advertised is never
         withdrawn: an initial below the window in force only changes what the
-        getter reads back. An initial window below 4096 (the floor of
-        `initial_stream_receive_window`) or a nonzero maximum below the
+        getter reads back. An initial window of 0 or a nonzero maximum below the
         initial window raises `InvalidArgumentError` and changes nothing."""
     @property
     def peer_priority(self) -> Priority | None:
@@ -2067,8 +2151,8 @@ class Pipe:
         end holds it (`PipeStats.held_by`); only the peer releases its own
         hold. Repeating the current value does nothing. Holding the last
         attachment that serves suspends the session (when it can resume) or
-        closes it with `NO_VIABLE_PATH`. `NotNegotiatedError` when the peer
-        did not negotiate hold; nothing changes then."""
+        closes it with `NO_VIABLE_PATH`. `NotNegotiatedError` when multipath is
+        not in use; nothing changes then."""
     def update(
         self,
         *,
@@ -2142,13 +2226,18 @@ class Session:
     `capacity_floor`, `shaper`, `shaping_limits` and `liveness` are writable
     properties; an invalid value raises `ValueError` and changes nothing."""
 
+    async def wait_quiescent(self) -> None:
+        """Wait for transient carrier buffers to retire in a test-hooks build."""
+    def _test_write_bytes(self) -> tuple[int, int]:
+        """Test-only counts of adopted and copied write bytes."""
     def _test_revision(self) -> _TestRevision:
         """Subscribes to owner commits in the test-hooks build."""
     def _test_read_loan_slots(self, slots: int) -> None:
         """Sets the borrow slot limit before the first loan in the test-hooks build."""
     @staticmethod
     async def connect(pipe: PipeIo, *, config: _t.Config | None = None) -> Session:
-        """Establishes a session as the dialling side of `pipe`."""
+        """Establishes a session as the dialling side of `pipe`. If `establish`
+        took a configuration, omit `config` here or pass that same object."""
     @staticmethod
     async def accept(pipe: PipeIo, *, config: _t.Config | None = None) -> Session:
         """Establishes a single-pipe session as the accepting side of `pipe`."""
@@ -2321,14 +2410,14 @@ class Session:
     async def accept_uni(self) -> RecvStream:
         """The next unidirectional stream the peer opened."""
     def send_datagram(self, data: Buffer) -> None:
-        """Queues an unreliable datagram (copied unless it is `bytes`); never waits. At capacity, the oldest queued original makes room. If native carrier
+        """Queues an unreliable datagram without waiting. At capacity, the oldest queued original makes room. If native carrier
         outcomes hold every slot, the new original raises `DatagramDroppedError`.
+        Raises `MemoryBudgetError` for insufficient physical funding.
         Raises `DatagramError` if datagrams are not
         negotiated or `data` exceeds `max_datagram_size`."""
     async def send_datagram_wait(self, data: Buffer) -> None:
-        """Queues a datagram, any buffer-protocol object (copied unless it is
-        `bytes`), waiting for a free slot in the send queue; the
-        same errors as `send_datagram`. Cancellation-safe: cancelled while
+        """Queues a datagram from a buffer after waiting for an admission grant. Keep mutable input stable
+        until completion. The same errors as `send_datagram` apply. Cancelled while
         it waits, it queued nothing (a cancellation that lands as it
         completes cannot take the datagram back)."""
     async def read_datagram(self) -> bytes:
@@ -2398,11 +2487,16 @@ class Session:
     @property
     def shaper(self) -> InstalledShaper | None:
         """The shaper in force on every outbound pipe, the `Config`'s or the
-        last one assigned, as an opaque `InstalledShaper`; `None` for no
-        shaping. Assigning takes a `Shaper` (a JSON definition, or
+        last one assigned, as an opaque `InstalledShaper`; `None` when no
+        factory is installed. Assigning `None` disables shaping: every account freezes,
+        the local ones included, and the handshakes and peer-reported quality
+        proceed unshaped. Before any shaper is installed, the built-in budget
+        applies. Assigning takes a `Shaper` (a JSON definition, or
         definitions by carrier kind and by variant, with limits, a seed and
         a budget), a `ShapingBundle`, an `InstalledShaper` or `None`; an
-        invalid definition raises `ValueError` and changes nothing."""
+        invalid definition raises `ValueError` and changes nothing. The
+        budget is the one given with the shaper, else a bundle's for the
+        direction the session sends, else the built-in one."""
     @shaper.setter
     def shaper(
         self, shaper: _t.Shaper | ShapingBundle | InstalledShaper | None
@@ -2458,15 +2552,24 @@ class Session:
         credit only grows: a value at or below the current one, 0 included,
         leaves that type unchanged. A negative value or one above 2**60 raises
         `ValueError` and changes nothing."""
+    @property
+    def shaping_budget(self) -> _t.ShapingBudget | None:
+        """The budget in force for the direction the session sends: the
+        configured one (`Config.shaping_budget`, a bundle's draw or the
+        budget of the last shaper assigned), the built-in one before any is
+        installed, or `None` while shaping is disabled."""
     def shaping_meters(self) -> _t.ShapingMeters:
-        """Direction credit and proved outbound volume on the initial pipe. The window belongs to its first machine."""
+        """The accounts of the budget in force by name, and the proved outbound
+        volume on the initial pipe. The window belongs to its first machine."""
     def shaping_stats(self) -> _t.ShapingStats:
         """Outbound shaping counters, including targets met by proved output without a cover write."""
     async def add_pipe(
         self, pipe: PipeIo, *, options: PipeOptions | None = None
     ) -> Pipe:
         """Adds a carrier and returns after the peer confirms its attachment.
-        Cancelling before commit releases the carrier."""
+        Cancelling before commit releases the carrier. An unsuccessful
+        attempt reports its settled reason and retains any underlying pipe
+        error as the exception's `__cause__`."""
     def revalidate_pipes(self) -> None:
         """Probes every live outbound pipe again, for example after a network change."""
     def advance_epoch(self) -> None:
@@ -2585,10 +2688,18 @@ class Listener:
         tls: TlsConfig,
         lanes: int = DEFAULT_LANES,
         zero_rtt: bool = False,
+        plain_qmux_resumption: bool = False,
     ) -> tuple[str, int]:
         """With `zero_rtt`, 0-RTT is accepted when `Config(carrier_early_data=True)`.
-        With the listener's `admission`, the prefix is the first stream's
-        first bytes; it excludes `zero_rtt` (ValueError)."""
+        `plain_qmux_resumption` (needs `zero_rtt`, else ValueError) is the
+        host's assertion that the TLS resumption context of these
+        connections is shared with plain QMux peers alone: the carrier's
+        evidence that the 0-RTT data it accepted is bound to a plain QMux
+        resumption context. Without it every application frame of 0-RTT data
+        closes the session with PROTOCOL_VIOLATION; with it a plain QMux
+        peer's early STREAM frames are processed (replayable). With the
+        listener's `admission`, the prefix is the first stream's first
+        bytes; it excludes `zero_rtt` (ValueError)."""
     async def serve_http3(
         self, host: _Host, port: int, *, tls: TlsConfig, lanes: int = DEFAULT_LANES
     ) -> tuple[str, int]:
@@ -2681,9 +2792,8 @@ class Listener:
         it, a changed `first_record_timeout` applies to carriers that
         arrive after the call, changed source prefixes apply to carriers
         that arrive after the call (a held carrier keeps the source it was
-        counted under), and a changed `memory_budget` applies at once, as if
-        the sum crossed it. A source prefix outside its range raises
-        `ValueError`."""
+        counted under). A source prefix outside its range raises
+        `ValueError`. Use `MemoryBudget.set_limit` to change the memory limit."""
     async def __aenter__(self) -> Self: ...
     async def __aexit__(
         self,
@@ -2713,6 +2823,8 @@ def _splice_start(
     abort: SpliceAbort | None = None,
     a_to_b_datagrams: _t.DatagramSendOptions | None = None,
     b_to_a_datagrams: _t.DatagramSendOptions | None = None,
+    a_to_b_packets: SendPolicy | str = "prefer_datagram",
+    b_to_a_packets: SendPolicy | str = "prefer_datagram",
     a_to_b_hooks: _t.SpliceHooks | None = None,
     b_to_a_hooks: _t.SpliceHooks | None = None,
     a_to_b_label: str = "",
@@ -2740,6 +2852,8 @@ def _splice_start(
     abort: SpliceAbort | None = None,
     a_to_b_datagrams: _t.DatagramSendOptions | None = None,
     b_to_a_datagrams: _t.DatagramSendOptions | None = None,
+    a_to_b_packets: SendPolicy | str = "prefer_datagram",
+    b_to_a_packets: SendPolicy | str = "prefer_datagram",
     a_to_b_hooks: _t.SpliceHooks | None = None,
     b_to_a_hooks: _t.SpliceHooks | None = None,
     a_to_b_label: str = "",
@@ -2976,7 +3090,9 @@ class PacketStream:
         ones. Queued capsules and datagrams of the stream share
         `DatagramConfig.stream_receive_bytes`; the oldest are dropped first
         and a later drop is counted in `stats()`, not reported. A packet
-        beyond the whole budget is taken alone. Errors as `send`, at once;
+        above the logical per-stream byte limit may be taken alone.
+        Physical refusal raises MemoryBudgetError without selecting a form.
+        Errors as `send`, at once;
         `StreamBusyError` while a `send` or `close` of the same sender is
         in progress."""
     async def send_with(
@@ -3276,7 +3392,10 @@ class SigningKey:
 @final
 class SecureServer:
     """The server's side of Establish, for `ListenerConfig(secure_server=...)`. `shaper`, a
-    `ShapingBundle`, plans each handshake message.
+    `ShapingBundle`, plans each handshake message (unset: the selected session's
+    `Config` supplies the plans). Their optional bytes pay under that configuration's
+    shaping budget, drawn once per session, and within its limits tightened by
+    `shaping_limits`.
     `accepted_profiles` (unset: 1 and 3; empty raises `ValueError`) is the only way to accept a
     Profile without a pre-shared key (4, 5). `client_verifier` verifies clients from
     message 3 (unset: only the gate's `commit` admits them); `local_context` is this
@@ -3327,6 +3446,7 @@ async def establish(
     require_pq_auth: bool = False,
     signer: Signer | SigningKey | None = None,
     shaper: ShapingBundle | None = None,
+    config: _t.Config | None = None,
     shaping_limits: _t.ShapingLimits | None = None,
     reply_timeout: float | None = 10.0,
 ) -> tuple[PipeIo, _t.Peer]:
@@ -3351,14 +3471,22 @@ async def establish(
     data of messages 1 (Profiles 1 and 3) and 3, and `max_app_data` bounds the
     server's (`DEFAULT_MAX_APP_DATA` bytes; `None`: no bound beyond the message);
     `require_pq_auth` fails a server without post-quantum authentication; `signer`
-    proves message 3 for a server whose verdict names its key. Its hooks run on
+    proves message 3 for a server whose verdict names its key. `shaper` plans the
+    handshake messages (unset: `config` supplies the plans). Their optional bytes pay
+    under the session's budget (`None` for `config`: the built-in budget) and its
+    shaping limits tightened by `shaping_limits`. If supplied, `config` and the
+    budget sampled for this handshake travel with the returned carrier. Omit `config`
+    in `Session.connect` or pass the same object. The handshake's receipts move into
+    that session's accounts. Its hooks run on
     the event loop running when it is called (`NoRunningLoopError` without one)."""
 
 @final
 class InstalledShaper:
     """The shaper in force on a session's outbound pipes, as `Session.shaper`
     reads it: opaque, and assignable to the `Session.shaper` of another
-    session (without a budget)."""
+    session. It keeps its budget: the one given with it, else a bundle's
+    budget for the direction the receiving session sends, else the built-in
+    one."""
 
 @final
 class ShapingBundle:
@@ -3383,4 +3511,6 @@ class ShapingBundle:
         """The plan of a handshake message of `kind`, or `None`."""
     def direction_budget(self, role: _t.Role) -> _t.ShapingBudget | None:
         """One draw of the budget of the direction `role` sends (a client up,
-        a server down), or `None` without one or for `Role.AUTO`."""
+        a server down; the built-in one for a direction without one), or
+        `None` for `Role.AUTO`. Its accounts and charges are in the order the
+        bundle's machines name them by."""

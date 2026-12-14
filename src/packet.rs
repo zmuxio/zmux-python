@@ -18,7 +18,7 @@ use crate::rt::{deferred, future_into_py, undoable_future_into_py};
 use crate::{Part, RecvStream, Returned, SendStream, held, raise, typed, types};
 
 /// `SendPolicy` by value.
-fn policy_of(s: &str) -> PyResult<h::SendPolicy> {
+pub(crate) fn policy_of(s: &str) -> PyResult<h::SendPolicy> {
     match s {
         "prefer_datagram" => Ok(h::SendPolicy::PreferDatagram),
         "stream_only" => Ok(h::SendPolicy::StreamOnly),
@@ -34,10 +34,24 @@ pub(crate) fn options(policy: &str, max_packet: usize) -> PyResult<h::PacketOpti
     Ok(o)
 }
 
-/// A packet operation's failure, classified by what happened.
-fn packet_err(e: h::PacketError) -> PyErr {
-    use h::PacketError as E;
+pub(super) fn datagram_err(e: zmux::PacketError) -> PyErr {
     match e {
+        zmux::PacketError::TooLarge { max } => {
+            crate::datagram_err(zmux::DatagramError::TooLarge { max })
+        }
+        other => packet_err(other),
+    }
+}
+
+/// A packet operation's failure, classified by what happened.
+fn packet_err(e: zmux::PacketError) -> PyErr {
+    use zmux::PacketError as E;
+    match e {
+        E::ResourceExhausted => crate::write::budget_error(false),
+        E::QueueOverflow => crate::datagram_err(zmux::DatagramError::Dropped(
+            zmux::DatagramDrop::QueueOverflow,
+        )),
+        E::Closed => crate::stream_err(zmux::StreamError::ClosedLocally),
         E::Stream(s) => crate::stream_err(s),
         E::Datagram(d) => crate::datagram_err(d),
         E::TooLarge { max } => crate::rt::decorate(

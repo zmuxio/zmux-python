@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::time::Duration;
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -391,19 +390,6 @@ pub(crate) fn layout(value: &Bound<'_, PyAny>) -> PyResult<Vec<zmux::AttachmentS
     sequence(value, attachment_of)
 }
 
-pub(crate) fn change_error(e: zmux::ChangeError) -> PyErr {
-    match e {
-        zmux::ChangeError::Closed(e) => crate::session_err(e),
-        zmux::ChangeError::Drain(e) => crate::pipe_err(e),
-        zmux::ChangeError::NotNegotiated => crate::pipe_err(zmux::PipeError::NotNegotiated),
-        zmux::ChangeError::Deadline => {
-            crate::pipe_err(zmux::PipeError::Failed(zmux::PipeFailure::CallerDeadline))
-        }
-        zmux::ChangeError::Capacity => crate::raise("JoinPendingError", &e, true, None),
-        _ => crate::raise("CapacityChangeError", &e, false, None),
-    }
-}
-
 fn controller_error(e: zmux::ControllerError) -> PyErr {
     match e {
         zmux::ControllerError::Config(e) => crate::config_err(e),
@@ -447,59 +433,6 @@ fn attempt_result<'py>(py: Python<'py>, r: &zmux::AttemptResult) -> PyResult<Bou
         PyTuple::new(py, pipe_ids(&r.pipes))?,
         PyTuple::new(py, r.tickets.iter().cloned().map(AccountingTicket))?,
     ))
-}
-
-pub(crate) async fn add_pipe(
-    session: &zmux::Session,
-    io: zmux::PipeIo,
-    options: zmux::PipeOptions,
-) -> PyResult<zmux::Pipe> {
-    let dirs = match options.direction {
-        zmux::PipeDirection::Out => zmux::Directions::SEND,
-        zmux::PipeDirection::In => zmux::Directions::RECEIVE,
-        zmux::PipeDirection::Bidi => zmux::Directions::BOTH,
-    };
-    let mut request = zmux::ChangeRequest::new(session.capacity(), Duration::ZERO);
-    request.add.push(zmux::MemberSpec {
-        candidate: None,
-        attachments: vec![zmux::AttachmentSpec::new(dirs, options)],
-    });
-    let change = session
-        .queue_change(request)
-        .map_err(change_error)?
-        .wait()
-        .await
-        .map_err(change_error)?;
-    let attempt = change
-        .start_member(0, zmux::CarrierOpener::prepared(vec![io]))
-        .map_err(change_error)?;
-    let result = attempt.wait().await;
-    if let Some(e) = result.error {
-        return Err(crate::pipe_err(e));
-    }
-    if let Some(e) = result.open_error {
-        return Err(open_error(&e));
-    }
-    if result.reason == zmux::AttemptReason::Deadline {
-        return Err(crate::pipe_err(zmux::PipeError::Failed(
-            zmux::PipeFailure::CallerDeadline,
-        )));
-    }
-    if result.reason != zmux::AttemptReason::Confirmed {
-        return Err(crate::raise_kind(
-            "CapacityChangeError",
-            format!("Join ended with {:?}", result.reason),
-            kind_of(&result.reason),
-            false,
-            None,
-        ));
-    }
-    change.commit().map_err(change_error)?;
-    result
-        .pipes
-        .first()
-        .and_then(|id| session.pipe(*id))
-        .ok_or_else(|| crate::pipe_err(zmux::PipeError::UnknownPipe))
 }
 
 /// An independently observable carrier opening and confirmation.
@@ -570,12 +503,12 @@ impl CapacityChange {
         self.0
             .start_member(index, opener(open, lp))
             .map(Attempt)
-            .map_err(change_error)
+            .map_err(crate::change_error)
     }
 
     /// Commits confirmed additions and drains replaced members after the native checks.
     fn commit<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let result = self.0.commit().map_err(change_error)?;
+        let result = self.0.commit().map_err(crate::change_error)?;
         types(py)?.getattr("ChangeResult")?.call1((
             PyTuple::new(py, result.draining.iter().map(|id| id.0))?,
             capacity_obj(py, result.capacity)?,

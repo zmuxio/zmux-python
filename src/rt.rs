@@ -223,6 +223,8 @@ enum Wake {
 pub(crate) struct Queue {
     /// `None` once closed.
     jobs: StdMutex<Option<Vec<Job>>>,
+    closing: StdMutex<std::collections::BTreeMap<usize, CloseHook>>,
+    closed: tokio::sync::Notify,
     /// A wake-up is under way: the loop drains the queue soon.
     armed: AtomicBool,
     wake: Wake,
@@ -286,6 +288,11 @@ impl Queue {
             drop(lock(socks).take());
         }
         drop(jobs);
+        self.closed.notify_waiters();
+        let hooks = std::mem::take(&mut *lock(&self.closing));
+        for hook in hooks.into_values() {
+            hook();
+        }
     }
 
     /// Whether the queue closed with its loop.
@@ -389,6 +396,8 @@ fn new_queue(lp: &Bound<'_, PyAny>) -> PyResult<Arc<Queue>> {
     let fd = sock_fd(&rx);
     let q = Arc::new(Queue {
         jobs: StdMutex::new(Some(Vec::new())),
+        closing: StdMutex::default(),
+        closed: tokio::sync::Notify::new(),
         armed: AtomicBool::new(false),
         wake: Wake::Socket(StdMutex::new(Some((tx, rx)))),
     });
@@ -396,6 +405,8 @@ fn new_queue(lp: &Bound<'_, PyAny>) -> PyResult<Arc<Queue>> {
         Ok(_) => Ok(q),
         Err(e) if e.is_instance_of::<PyNotImplementedError>(py) => Ok(Arc::new(Queue {
             jobs: StdMutex::new(Some(Vec::new())),
+            closing: StdMutex::default(),
+            closed: tokio::sync::Notify::new(),
             armed: AtomicBool::new(false),
             wake: Wake::Thread(lp.clone().unbind()),
         })),
@@ -1184,7 +1195,49 @@ impl Drop for CancelOnDrop {
     }
 }
 
+type CloseHook = Box<dyn FnOnce() + Send>;
+
+/// Unlink the loop shutdown handler on explicit unregistration.
+pub(crate) struct OnClose(Weak<Queue>, usize);
+
+impl Drop for OnClose {
+    fn drop(&mut self) {
+        if let Some(queue) = self.0.upgrade() {
+            let hook = lock(&queue.closing).remove(&self.1);
+            drop(hook);
+        }
+    }
+}
+
 impl LoopRef {
+    /// Register on the current loop before giving control back to it.
+    pub(crate) fn on_close(&self, key: usize, hook: CloseHook) -> OnClose {
+        let at = lock(&self.0.at);
+        let queue = &at.as_ref().expect("bound loop").queue;
+        lock(&queue.closing).insert(key, hook);
+        OnClose(Arc::downgrade(queue), key)
+    }
+
+    /// Release a pending hook even when loop shutdown drops its task's
+    /// completion callback after the hook has started.
+    pub(crate) async fn closed(&self) {
+        let queue = self.at().await.queue;
+        let closed = queue.closed.notified();
+        if !queue.is_closed() {
+            closed.await;
+        }
+    }
+
+    pub(crate) fn visit_context(
+        &self,
+        visit: &pyo3::PyVisit<'_>,
+    ) -> Result<(), pyo3::PyTraverseError> {
+        if let Some(at) = &*lock(&self.0.at) {
+            visit.call(&*at.context)?;
+        }
+        Ok(())
+    }
+
     /// The running loop, and the current context.
     pub(crate) fn current(py: Python<'_>) -> PyResult<Self> {
         let slot = Slot {
@@ -1390,10 +1443,8 @@ impl LoopRef {
     }
 }
 
-/// The listener's log lines and memory pressure reports a subscription to
-/// the observing hooks holds unread: these are not session lines, and the
-/// bound is the same 256 as the core's own backlogs of a session's trace
-/// records and log lines inside the subscription.
+/// Maximum unread listener log lines in a subscription. Matches the
+/// core's per-session trace and log backlog sizes.
 pub(crate) const LOG_QUEUE: usize = 256;
 
 /// The most events one run on the loop delivers before it yields.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import (
     AbstractContextManager,
@@ -38,6 +39,63 @@ def read_shaping_fixture(path: Path) -> str:
         return path.read_text(encoding="utf-8")
     except FileNotFoundError:
         pytest.skip(f"shaping fixture {path} is missing")
+
+
+def direction_budget(
+    accounts: dict[str, dict[str, Any]] | None = None,
+    charges: dict[str, list[list[str]]] | None = None,
+    defaults: dict[str, str] | None = None,
+    **members: Any,
+) -> dict[str, Any]:
+    """The built-in direction budget in the configuration format, with these
+    accounts, charges, defaults and other members added."""
+    window = {"window_seconds": 10, "extra_bytes_ppm": 50000, "floor_bytes": 540}
+    return {
+        "max_added_delay": 2000,
+        "accounts": {
+            "ongoing": {"scope": "direction", "kind": "window", **window},
+            "handshake": {"scope": "direction", "kind": "open"},
+            **(accounts or {}),
+        },
+        "charges": {
+            "ongoing": [["ongoing"]],
+            "handshake": [["handshake"]],
+            **(charges or {}),
+        },
+        "defaults": {
+            "record": "ongoing",
+            "datagram": "ongoing",
+            "handshake": "handshake",
+            **(defaults or {}),
+        },
+        **members,
+    }
+
+
+def with_ongoing(
+    budget: zmux.shaping.ShapingBudget, window: zmux.shaping.ShapingWindow
+) -> zmux.shaping.ShapingBudget:
+    """`budget` with its window `ongoing` replaced by `window`."""
+    accounts = {**budget.accounts, "ongoing": zmux.shaping.ShapingAccount(window)}
+    return dataclasses.replace(budget, accounts=accounts)
+
+
+def with_cover(
+    budget: zmux.shaping.ShapingBudget, ceiling: int
+) -> zmux.shaping.ShapingBudget:
+    """`budget` with a full direction balance `cover` that pays cover, which
+    also passes the window `ongoing`."""
+    return dataclasses.replace(
+        budget,
+        accounts={
+            **budget.accounts,
+            "cover": zmux.shaping.ShapingAccount(
+                zmux.shaping.ShapingBalance(ceiling, initial=ceiling)
+            ),
+        },
+        charges={**budget.charges, "cover": [["cover"], ["ongoing"]]},
+        defaults={**budget.defaults, "cover": "cover"},
+    )
 
 
 def manual_clock() -> _zmux._TestClock:

@@ -5,12 +5,17 @@ pipe input (`pipe_from_streams`)."""
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import sys
+import types
 from collections.abc import Awaitable, Callable, Iterable
+from itertools import chain
 from typing import TYPE_CHECKING, Any
 
 from ._errors import (
     IncompleteReadError,
     LimitExceededError,
+    MemoryBudgetError,
     StreamBusyError,
     StreamClosedError,
     ZmuxError,
@@ -20,9 +25,24 @@ from ._zmux import PipeIo, RecvStream, SendStream, UnsentCount, pipe_pair
 
 if TYPE_CHECKING:
     from ._layer import LayerWriter
+    from ._zmux import _WriteBatch
 
 
 _DEFAULT_LIMIT = 1 << 16
+
+# The native ticket includes its Vec header and payload. Python owns the
+# list slot and one drain task shared by all outstanding writes.
+_ENTRY_COST = sys.getsizeof([None]) - sys.getsizeof([])
+_DRAIN_COST = sum(
+    cls.__basicsize__
+    for cls in (
+        asyncio.Task,
+        asyncio.Handle,
+        types.CoroutineType,
+        types.MethodType,
+        contextvars.Context,
+    )
+)
 
 
 class StreamPairReader:
@@ -148,7 +168,8 @@ class StreamPairWriter:
         self.stream = stream
         """The underlying `SendStream`."""
         self._high_water = high_water
-        self._buf = bytearray()
+        self._batches: list[_WriteBatch] = []
+        self._drain_grant: _WriteBatch | None = None
         self._queued = 0
         self._task: asyncio.Future[None] | None = None
         self._closing: asyncio.Future[None] | None = None
@@ -160,35 +181,102 @@ class StreamPairWriter:
             raise self._error
 
     def write(self, data: bytes | bytearray | memoryview) -> None:
-        """Queues `data`; raises the error of an earlier failed send."""
+        """Fund and queue all of `data` or raise `MemoryBudgetError`
+        synchronously without accepting a prefix. Mutable inputs may be
+        reused immediately after return. Use `stream.write` for large inputs."""
         self._check()
-        if self._closing is not None:
-            raise StreamClosedError("write after close or write_eof")
-        self._buf += data
-        self._queued += len(data)
-        if self._task is None or self._task.done():
-            task = asyncio.ensure_future(self._flush())
-            task.add_done_callback(_retrieve)
-            self._task = task
+        if self.is_closing():
+            raise StreamClosedError("write after close or abort")
+        with memoryview(data) as view:
+            size = view.nbytes
+            if not size:
+                return
+            try:
+                start = self._task is None or self._task.done()
+                # The task outlives the first payload. Its metadata-only
+                # ticket stays live until the entire FIFO settles.
+                if start:
+                    self._drain_grant = self.stream._reserve_batch(
+                        b"", overhead=_DRAIN_COST
+                    )
+                try:
+                    batch = self._reserve(data)
+                except BaseException:
+                    if start:
+                        self._discard()
+                    raise
+            except MemoryBudgetError:
+                raise
+            except ZmuxError as error:
+                self._error = error
+                raise
+        self._accept(batch, size, start=start)
+
+    def _reserve(self, data: bytes | bytearray | memoryview) -> _WriteBatch:
+        return self.stream._reserve_batch(data, overhead=_ENTRY_COST)
+
+    def _accept(self, batch: _WriteBatch, size: int, *, start: bool) -> None:
+        try:
+            self._batches.append(batch)
+            self._queued += size
+            batch.mark_queued()
+            if start:
+                coroutine = self._flush()
+                try:
+                    task = asyncio.create_task(coroutine)
+                except BaseException:
+                    coroutine.close()
+                    raise
+                self._task = task
+                task.add_done_callback(self._completed)
+        except BaseException:
+            batch.discard()
+            if start:
+                self._discard()
+            elif self._batches and self._batches[-1] is batch:
+                self._batches.pop()
+                self._queued -= size
+            raise
 
     def writelines(self, data: Iterable[bytes | bytearray | memoryview]) -> None:
         """Queues each item of `data`."""
         for d in data:
             self.write(d)
 
+    def _discard(self) -> None:
+        for batch in self._batches:
+            batch.discard()
+        self._batches.clear()
+        self._queued = 0
+        if self._drain_grant is not None:
+            self._drain_grant.discard()
+            self._drain_grant = None
+
+    def _completed(self, task: asyncio.Future[None]) -> None:
+        # A loop can cancel a task before its coroutine starts.
+        if task is self._task and task.cancelled():
+            self._discard()
+        _retrieve(task)
+
     async def _flush(self) -> None:
-        while self._buf:
-            # The write copies the queued bytes once: new writes queue in a
-            # fresh buffer meanwhile.
-            data, self._buf = self._buf, bytearray()
-            try:
-                await self.stream.write(data)
-            except BaseException as e:
-                if self._error is None and not isinstance(e, asyncio.CancelledError):
-                    self._error = e
-                raise
-            finally:
-                self._queued -= len(data)
+        # Room and dispatch progress were already granted. Handoff itself
+        # needs no wait, so cancellation cannot split a commit and its debit.
+        try:
+            # Pop completed entries immediately in FIFO order.
+            self._batches.reverse()
+            while self._batches:
+                batch = self._batches[-1]
+                batch.begin_flush()
+                self._queued -= await self._handoff(batch)
+                self._batches.pop()
+        except BaseException as error:
+            self._error = error
+            raise
+        finally:
+            self._discard()
+
+    async def _handoff(self, batch: _WriteBatch) -> int:
+        return batch.commit()
 
     async def _settled(self) -> None:
         task = self._task
@@ -247,7 +335,7 @@ class StreamPairWriter:
         """Resets the stream with the application error `code` at once; the
         queue is dropped."""
         self._aborted = True
-        self._buf.clear()
+        self._discard()
         if self._task is not None:
             self._task.cancel()
         self.stream.reset(code)
@@ -261,7 +349,7 @@ class StreamPairWriter:
         aborted; raises the error of a failed send."""
         if self._aborted:
             return
-        await self._finishing()
+        await asyncio.shield(self._finishing())
 
     def get_extra_info(self, name: str, default: Any = None) -> Any:
         """`stream_id` (the stream's ID, or `None` before it has one) and
@@ -335,33 +423,32 @@ async def _anext(recv: RecvStream) -> bytes:
     return bytes(b)
 
 
-def _write_some(send: SendStream, data: Any) -> Awaitable[int]:
-    return _write_with_credit(send, data, vectored=False)
+async def _write_some(send: SendStream, data: Any) -> int:
+    if not memoryview(data).nbytes:
+        return 0
+    return await _write_ready(send, data, lambda: send.try_write(data))
 
 
-def _writev(send: SendStream, buffers: list[Any]) -> Awaitable[int]:
-    return _write_with_credit(send, buffers, vectored=True)
+async def _writev(send: SendStream, buffers: Iterable[Any]) -> int:
+    it = iter(buffers)
+    first = next((b for b in it if memoryview(b).nbytes), None)
+    if first is None:
+        return 0
+    # On zero progress only this item was visited. Replay it on retry,
+    # even for one-shot iterators.
+    return await _write_ready(send, first, lambda: send.try_writev(chain((first,), it)))
 
 
-async def _write_with_credit(send: SendStream, data: Any, *, vectored: bool) -> int:
+async def _write_ready(send: SendStream, head: Any, write: Callable[[], int]) -> int:
     """Await readiness without taking bytes, then write synchronously."""
-    write: Callable[[Any], int]
-    if vectored:
-        if not any(memoryview(b).nbytes for b in data):
-            return 0
-        write = send.try_writev
-    else:
-        if not memoryview(data).nbytes:
-            return 0
-        write = send.try_write
     while True:
         try:
-            n = write(data)
+            n = write()
         except StreamBusyError:
             n = 0
         if n:
             return n
-        await send.writable()
+        await send._wait_write_input(head)
 
 
 def _retrieve(task: asyncio.Future[None]) -> None:

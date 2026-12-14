@@ -101,7 +101,7 @@ def test_cache_exposes_each_measurement_and_its_original_validity() -> None:
         source,
         sequence=1,
         outcome=zmux.CacheOutcome.PERFORMANCE,
-        observation=zmux.CarrierObservation(rtt=0.05, valid_for=5),
+        observation=zmux.CarrierObservation(rtt=0.0, valid_for=5),
     )
     run.clock.advance(2)
     assert run.cache.report(
@@ -113,13 +113,13 @@ def test_cache_exposes_each_measurement_and_its_original_validity() -> None:
     reported = score()
     assert reported.age is None
     host = zmux.CarrierMeasurementSource.HOST_REPORT
-    assert reported.rtt == zmux.CarrierMeasurement(0.05, 2, 5, host)
+    assert reported.rtt == zmux.CarrierMeasurement(0.0, 2, 5, host)
     assert reported.rate == zmux.CarrierMeasurement(2_500_000, 0, 60, host)
     snapshot = run.cache.export()
     run.restart()
     run.cache.import_snapshot(snapshot)
     imported = score()
-    assert imported.rtt == zmux.CarrierMeasurement(0.05, 2, 5, None)
+    assert imported.rtt == zmux.CarrierMeasurement(0.0, 2, 5, None)
     assert imported.rate == zmux.CarrierMeasurement(2_500_000, 0, 60, None)
     run.clock.advance(3)
     expired = score()

@@ -14,6 +14,7 @@ from typing import Any, Never, cast
 import pytest
 import zmux
 from support import round_trip as exchange
+from support import with_ongoing
 from support import (
     LOOPBACK,
     TEST_HOOKS,
@@ -1081,6 +1082,27 @@ async def test_zmux_family_does_not_authorize_quic_zero_rtt(tls: Tls) -> None:
         await asyncio.gather(server, return_exceptions=True)
 
 
+async def test_plain_qmux_resumption_needs_zero_rtt(tls: Tls) -> None:
+    server_tls, client_tls = tls
+    config = zmux.Config(carrier_early_data=True)
+    async with zmux.Listener(config=config) as listener:
+        with pytest.raises(ValueError, match="requires zero_rtt"):
+            await listener.serve_quic(
+                "127.0.0.1", 0, tls=server_tls, plain_qmux_resumption=True
+            )
+        addr = await listener.serve_quic(
+            "127.0.0.1", 0, tls=server_tls, zero_rtt=True, plain_qmux_resumption=True
+        )
+        server = asyncio.create_task(echo(listener))
+        client = zmux.QuicClient(client_tls, zero_rtt=True)
+        async with await client.connect(
+            *addr, server_name="localhost", config=config
+        ) as session:
+            await round_trip(session)
+        server.cancel()
+        await asyncio.gather(server, return_exceptions=True)
+
+
 async def test_resume_controls() -> None:
     config = zmux.Config(
         session_policy=zmux.SessionPolicy(
@@ -1738,8 +1760,9 @@ async def test_shaper() -> None:
                 client.shaper = zmux.shaping.Shaper(definition=PAD_1000, by_kind={})
             client.shaper = zmux.shaping.Shaper(
                 definition=PAD_1000,
-                budget=zmux.shaping.ShapingBudget(
-                    profile=zmux.shaping.ShapingProfileLimits(floor_bytes=1000)
+                budget=with_ongoing(
+                    zmux.shaping.ShapingBudget.lightweight(),
+                    zmux.shaping.ShapingWindow(floor_bytes=1000),
                 ),
             )
             send, _recv = await client.open_bi()
@@ -1748,11 +1771,10 @@ async def test_shaper() -> None:
             _s_send, s_recv = await server.accept_bi()
             assert await s_recv.read_to_end() == b"x" * 10
             st = client.shaping_stats()
-            assert st["ledger"]["measured_bytes"] >= 900, st
-            assert st["wire_spent"] == st["faults"] == 0, st
+            assert st["accounts"]["ongoing"]["consumed_bytes"] >= 900, st
+            assert st["faults"] == 0, st
             client.shaper = None
             assert set(st) == {
-                "wire_spent",
                 "stall_spent",
                 "injection_accepted_bytes",
                 "injection_sent_bytes",
@@ -1762,17 +1784,18 @@ async def test_shaper() -> None:
                 "injection_rejected_disabled",
                 "injection_rejected_rate_limit",
                 "injection_rejected_clipped_room",
-                "injection_rejected_insufficient_cover_credit",
+                "injection_rejected_insufficient_credit",
                 "injection_rejected_overhead_limit",
                 "runtime_reasons",
                 "generation",
-                "ledger",
-                "grants",
+                "boundary",
+                "precision",
+                "accounts",
+                "local_accounts",
+                "clipped_bytes",
+                "baseline_bytes",
                 "record_splits",
                 "record_split_rejected_overhead_limit",
-                "handshake_measured_bytes",
-                "handshake_reserved_bytes",
-                "handshake_unresolved_bytes",
                 "max_added_delay",
                 "clamped",
                 "handshake_unplanned",
@@ -1804,30 +1827,50 @@ async def shaped_padding(
 
 
 async def test_shaping_limits_and_seed() -> None:
-    profile = zmux.shaping.ShapingProfileLimits(floor_bytes=2048)
+    window = zmux.shaping.ShapingWindow(floor_bytes=2048)
     limits = zmux.shaping.ShapingLimits(
-        wire=zmux.shaping.ShapingAccount(ceiling=1, initial=1),
-        profile=profile,
+        accounts={
+            "host-window": zmux.shaping.ShapingAccount(window),
+            "host-cover": zmux.shaping.ShapingAccount(
+                zmux.shaping.ShapingBalance(1, initial=1)
+            ),
+        },
+        require=[
+            zmux.shaping.ShapingRequire("host-window"),
+            zmux.shaping.ShapingRequire("host-cover", classes=["cover"]),
+        ],
     )
     st = await shaped_padding(zmux.Config(shaping_limits=limits), definition=PAD_1000)
-    assert st["ledger"]["measured_bytes"] > st["ledger"]["baseline_bytes"]
-    local = st["ledger"]["local"]
-    assert local is not None and local["profile"] == profile
-    assert st["wire_spent"] == 0  # padding on a record is not cover spending
+    ongoing = st["accounts"]["ongoing"]["consumed_bytes"]
+    assert ongoing > st["baseline_bytes"], st
+    local = st["local_accounts"]["host-window"]
+    # Every chain of a charge pays the whole increment.
+    assert local["balance"] == 2048 and local["consumed_bytes"] == ongoing, st
+    # Padding on a record is not cover spending.
+    assert st["local_accounts"]["host-cover"]["consumed_bytes"] == 0, st
     bad: dict[str, Any]
     for bad in (
         {"window_seconds": 0},
         {"extra_bytes_ppm": 1_000_001},
         {"floor_bytes": -1},
+    ):
+        with pytest.raises(ValueError):
+            zmux.shaping.ShapingWindow(**bad)
+    for bad in (
         {"max_added_delay": float("nan")},
         {"max_added_delay": float("inf")},
         {"max_added_delay": True},
     ):
         with pytest.raises(ValueError):
-            zmux.shaping.ShapingProfileLimits(**bad)
-    for bad in ({"initial": -1}, {"per_mb": 1.5}, {"per_sec": (1 << 43) + 1}):
+            zmux.shaping.ShapingLimits(**bad)
+    for bad in (
+        {"initial": -1},
+        {"initial": 11},
+        {"per_mb": 1.5},
+        {"per_sec": (1 << 43) + 1},
+    ):
         with pytest.raises(ValueError):
-            zmux.shaping.ShapingAccount(**bad)
+            zmux.shaping.ShapingBalance(10, **bad)
     assert zmux.shaping.ShapingSizeLimits(max_slots=0).max_slots == 0  # no slot
     assert zmux.shaping.ShapingSizeLimits().max_slots == zmux.shaping.DEFAULT_MAX_SLOTS
     assert zmux.shaping.ShapingSizeLimits(max_slots=None).max_slots is None
@@ -1835,7 +1878,7 @@ async def test_shaping_limits_and_seed() -> None:
         zmux.Config(shaping_limits=zmux.shaping.ShapingLimits(no_padding=True)),
         definition=PAD_1000,
     )
-    assert st["wire_spent"] == 0, st
+    assert st["accounts"]["ongoing"]["consumed_bytes"] == 0, st
     for bad in ({"max_bytes": -1}, {"max_states": 1.5}):
         with pytest.raises(ValueError):
             zmux.shaping.ShapingSizeLimits(**bad)
@@ -1868,9 +1911,9 @@ async def test_shaping_limits_and_seed() -> None:
                 limits=zmux.shaping.ShapingSizeLimits(max_bytes=len(PAD_1000)),
             )
     runs = [
-        (await shaped_padding(definition=PAD_RANGE, seed=b"seed"))["ledger"][
-            "measured_bytes"
-        ]
+        (await shaped_padding(definition=PAD_RANGE, seed=b"seed"))["accounts"][
+            "ongoing"
+        ]["consumed_bytes"]
         for _ in range(2)
     ]
     # The same draw both times; the records it pads differ by a few control bytes.
@@ -2141,9 +2184,11 @@ async def test_split_join_as_further_pipes() -> None:
         async with asyncio.timeout(30):
             async with await zmux.connect_streaming(*addr, config=config) as session:
                 # A split bootstrap's carrier makes pipe pair 0 only.
-                with pytest.raises(zmux.InvalidArgumentError) as refused:
+                with pytest.raises(zmux.CapacityChangeError) as refused:
                     await session.add_pipe(await zmux.dial_split(*addr))
-                assert refused.value.kind == zmux.ErrorKind.INVALID_ARGUMENT
+                assert refused.value.reason == "ConfirmationFailed"
+                assert isinstance(refused.value.__cause__, zmux.InvalidArgumentError)
+                assert refused.value.__cause__.kind == zmux.ErrorKind.INVALID_ARGUMENT
                 options = zmux.PipeOptions(label="split")
                 pipes = await zmux.join_split(session, *addr, options=options)
                 assert len(pipes) == 1, "one Join across the pair, one attachment"
@@ -2980,7 +3025,7 @@ async def test_split_request_withdrawal(first: str, initial_bytes: int) -> None:
 
     entered: asyncio.Queue[None] = asyncio.Queue()
     stopped: asyncio.Queue[None] = asyncio.Queue()
-    held = []
+    held: list[zmux.adapter.PipeEnd] = []
 
     async def transform(pipe: zmux.PipeIo, _: zmux.adapter.PipeHint) -> Never:
         unused, worker = zmux.adapter.pipe_pair()
@@ -2998,7 +3043,11 @@ async def test_split_request_withdrawal(first: str, initial_bytes: int) -> None:
         admission=zmux.Admission(lambda *_: zmux.AdmissionVerdict.accept()),
         inbound_transform=transform,
     )
-    token = base64.urlsafe_b64encode(token_bytes(16)).rstrip(b"=")
+
+    def new_token() -> bytes:
+        return base64.urlsafe_b64encode(token_bytes(16)).rstrip(b"=")
+
+    tokens = [new_token()]
     async with (
         asyncio.timeout(WATCHDOG),
         zmux.Listener(listener_config=conf) as listener,
@@ -3016,7 +3065,11 @@ async def test_split_request_withdrawal(first: str, initial_bytes: int) -> None:
             # The large POST exceeds the Rust setup probe's replay budget.
             # Withdrawal then depends on observing the TCP reset independently.
             return await _split_half(
-                addr, sockets=cleanup, token=token, method=method, initial=initial_bytes
+                addr,
+                sockets=cleanup,
+                token=tokens[0],
+                method=method,
+                initial=initial_bytes,
             )
 
         other = "POST" if first == "GET" else "GET"
@@ -3037,6 +3090,11 @@ async def test_split_request_withdrawal(first: str, initial_bytes: int) -> None:
         assert await duplicate.read_until(b"\n") in (b"0\r\n", b"")
         duplicate.close()
         held.pop()._bridge_done()
+        # The token is reusable only once every holder of the carrier (the
+        # worker, the session's own tasks, the transform's frame) released it;
+        # tokens are single-use, and that release is not observable, so the
+        # next pair uses a new one.
+        tokens[0] = new_token()
         a = await half(other)
         b = await half(first)
         await entered.get()

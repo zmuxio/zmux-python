@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hashlib
+import json
 from contextlib import AsyncExitStack, suppress
 
 import pytest
 import zmux
 from support import CallbackSignal
+from support import direction_budget
 from support import WATCHDOG, round_trip
 from support import echo_session
 from support import until
@@ -303,6 +306,13 @@ async def test_a_server_credential_and_the_shaper() -> None:
         pad_to=600, delay=0.001
     )
 
+    # A budget without a handshake charge: the handshakes have no optional bytes.
+    builtin = zmux.shaping.ShapingBudget.lightweight()
+    unpadded = dataclasses.replace(
+        builtin,
+        defaults={k: v for k, v in builtin.defaults.items() if k != "handshake"},
+    )
+
     gate = Gate()
     server = zmux.SecureServer(gate, NODE, shaper=shaper)
     async with zmux.Listener(
@@ -328,6 +338,139 @@ async def test_a_server_credential_and_the_shaper() -> None:
             assert peer.verdict.principal == zmux.Principal(
                 "static_key", peer.static_key
             )
+            _, peer = await zmux.establish(
+                await zmux.dial_tcp(*addr),
+                verifier=probe,
+                handle=HANDLE,
+                psk=PSK,
+                shaper=shaper,
+                config=CONFIG.replace(shaping_bundle=shaper, shaping_budget=unpadded),
+            )
+            assert peer.credential == (7, b"opaque")
+
+
+@pytest.mark.parametrize("handshake_charge", [False, True])
+async def test_establish_pays_under_the_bundle_budget(handshake_charge: bool) -> None:
+    # Both ends of Establish pay under the budget of the session that attaches
+    # the carrier, the bundle's for the direction they send: the receipts
+    # transfer into that session's accounts.
+    budget = direction_budget()
+    if not handshake_charge:
+        del budget["defaults"]["handshake"]
+    plans = {m: {"pad_to": 1600} for m in ("hello", "reply", "finish")}
+    bundle = zmux.shaping.ShapingBundle.from_json(
+        json.dumps(
+            {
+                "session_budget": {"up": budget, "down": budget},
+                "kinds": {"default": [{"handshakes": {"establish": plans}}]},
+            }
+        )
+    )
+    config = CONFIG.replace(shaping_bundle=bundle)
+    server = zmux.SecureServer(Gate(), NODE)
+    async with (
+        asyncio.timeout(WATCHDOG),
+        zmux.Listener(
+            config=config, listener_config=zmux.ListenerConfig(secure_server=server)
+        ) as listener,
+    ):
+        addr = await listener.serve_tcp("127.0.0.1", 0)
+        pipe, _ = await zmux.establish(
+            await zmux.dial_tcp(*addr),
+            verifier=Trusting(),
+            handle=HANDLE,
+            psk=PSK,
+            config=config,
+        )
+        async with (
+            await zmux.Session.connect(pipe, config=config) as client,
+            await listener.accept() as accepted,
+        ):
+            for session in (client, accepted):
+                paid = session.shaping_stats()["accounts"]["handshake"]
+                assert (paid["consumed_bytes"] > 0) == handshake_charge, paid
+
+
+@pytest.mark.parametrize("select_config", [False, True])
+@pytest.mark.parametrize("profile", [1, 4])
+async def test_establish_shares_one_draw_with_its_sessions(
+    select_config: bool, profile: int
+) -> None:
+    # Compare against a separate, identically seeded bundle to count the draws.
+    budget = direction_budget(
+        {
+            "handshake": {
+                "scope": "direction",
+                "kind": "balance",
+                "ceiling": 512,
+                "initial": {"t": [[1, 100, 400]], "scope": "session"},
+            }
+        }
+    )
+    plans = {m: {"pad": 512} for m in ("hello", "reply", "finish")}
+    definition = json.dumps(
+        {
+            "session_budget": {"up": budget, "down": budget},
+            "kinds": {"default": [{"handshakes": {"establish": plans}}]},
+        }
+    )
+    seed = b"\x03" * 32
+    bundle = zmux.shaping.ShapingBundle.from_json(definition, seed=seed)
+    expected = zmux.shaping.ShapingBundle.from_json(definition, seed=seed)
+    up = zmux.Role.CLIENT
+    down = zmux.Role.SERVER
+    first_up, second_up = expected.direction_budget(up), expected.direction_budget(up)
+    first_down, second_down = (
+        expected.direction_budget(down),
+        expected.direction_budget(down),
+    )
+    assert first_up is not None and second_up is not None and first_up != second_up
+    assert (
+        first_down is not None and second_down is not None and first_down != second_down
+    )
+    config = CONFIG.replace(shaping_bundle=bundle)
+    listener_config = zmux.ListenerConfig(
+        secure_server=zmux.SecureServer(Gate(), NODE, accepted_profiles=[profile]),
+        session_config=(lambda _: config) if select_config else None,
+    )
+    handle, psk = (HANDLE, PSK) if profile == 1 else (b"", b"")
+    async with (
+        asyncio.timeout(WATCHDOG),
+        zmux.Listener(
+            config=CONFIG if select_config else config, listener_config=listener_config
+        ) as listener,
+        AsyncExitStack() as stack,
+    ):
+        addr = await listener.serve_tcp("127.0.0.1", 0)
+        pipes = []
+        for _ in range(2):
+            pipe, _ = await zmux.establish(
+                await zmux.dial_tcp(*addr),
+                verifier=Trusting(),
+                allowed_profiles=[profile],
+                handle=handle,
+                psk=psk,
+                config=config,
+            )
+            pipes.append(pipe)
+        with pytest.raises(ValueError, match="same config"):
+            await zmux.Session.connect(pipes[0], config=CONFIG)
+        # Each carrier keeps its own draw regardless of session start order.
+        for pipe, drawn_up, drawn_down in (
+            (pipes[1], second_up, second_down),
+            (pipes[0], first_up, first_down),
+        ):
+            client = await stack.enter_async_context(await zmux.Session.connect(pipe))
+            accepted = await stack.enter_async_context(await listener.accept())
+            for session, drawn in ((client, drawn_up), (accepted, drawn_down)):
+                assert session.shaping_budget == drawn
+                balance = drawn.accounts["handshake"].kind
+                assert isinstance(balance, zmux.shaping.ShapingBalance)
+                paid = session.shaping_stats()["accounts"]["handshake"]
+                # Both plans exceed the sampled allowance, which the receipts exhaust.
+                assert paid["consumed_bytes"] == balance.initial, paid
+    assert bundle.direction_budget(up) == expected.direction_budget(up)
+    assert bundle.direction_budget(down) == expected.direction_budget(down)
 
 
 @pytest.mark.parametrize("profile", [1, 3, 4, 5])
@@ -386,7 +529,9 @@ async def test_each_profile(profile: int) -> None:
 
 def test_a_bundle_chooses_a_candidate_and_plans() -> None:
     text = """{"tables":{"a":[[1,100,100]]},
-      "session_budget":{"up":{"wire":{"ceiling":500,"initial":500}}},
+      "session_budget":{"up":{"max_added_delay":2000,
+        "accounts":{"cover":{"scope":"direction","kind":"balance","ceiling":500,"initial":500}},
+        "charges":{"cover":[["cover"]]},"defaults":{"cover":"cover"}}},
       "kinds":{"default":[
       {"requires":["later"],"nonsense":1},
       {"handshakes":{"join":{"hello":{"pad_to":{"t":"a"},"delay":2000}}}}]}}"""
@@ -397,8 +542,9 @@ def test_a_bundle_chooses_a_candidate_and_plans() -> None:
     )
     assert b.plan("default", "join", "reply") is None
     budget = b.direction_budget(zmux.Role.CLIENT)
-    assert budget is not None and budget.wire is not None
-    assert budget.wire.initial == 500
+    assert budget is not None
+    cover = budget.accounts["cover"].kind
+    assert isinstance(cover, zmux.shaping.ShapingBalance) and cover.initial == 500
     zmux.Config(shaping_bundle=b)
     with pytest.raises(ValueError, match="no_candidate"):
         zmux.shaping.ShapingBundle.from_json(

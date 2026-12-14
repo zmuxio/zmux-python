@@ -23,6 +23,7 @@ PIPE_QUALITY = 0x0D86_9ED8
 MAX_DATA = 0x04
 MAX_STREAM_DATA_BIDI_REMOTE = 0x06
 MAX_STREAMS_BIDI = 0x08
+ZMUX_FAMILY = 0x27E7_A042
 ZMUX_PIPE_ACK = 0x34B4_7621
 ZMUX_ACK_TIME = 0x3746_BE20
 ZMUX_PEER_QUALITY = 0x0E07_8660
@@ -52,6 +53,7 @@ def transport_parameters(
 ) -> bytes:
     """A QX_TRANSPORT_PARAMETERS frame of a scripted peer."""
     parameters = [
+        (ZMUX_FAMILY, b""),
         (MAX_DATA, varint(16384)),
         (MAX_STREAM_DATA_BIDI_REMOTE, varint(4096)),
         (MAX_STREAMS_BIDI, varint(4)),

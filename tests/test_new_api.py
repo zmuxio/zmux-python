@@ -168,9 +168,9 @@ async def test_stream_pair_writer_raises_the_first_send_error() -> None:
             _send, recv = await s.accept_bi()
             recv.stop(9)
             assert await writer.stream.stopped() == 9
-            writer.write(b"y")
             with pytest.raises(zmux.StreamStoppedError) as first:
-                await writer.flush()
+                writer.write(b"y")
+            assert first.value.code == 9
             # Kept: every later call raises it again.
             with pytest.raises(zmux.StreamStoppedError) as write:
                 writer.write(b"z")

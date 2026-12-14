@@ -8,6 +8,60 @@ use pyo3::types::PyDict;
 
 use crate::{dur, field_count, field_opt_secs, field_secs, is_setting, types};
 
+use crate::write::Input;
+
+type Grant = Result<zmux::DatagramReservation, zmux::PacketError>;
+
+/// Resolve the root, context and local options before admission. A packet
+/// cannot be shortened or switched to a different view after its grant.
+pub(crate) fn send(
+    data: &Bound<'_, PyAny>,
+    reserve_chunk: impl FnOnce(&zmux::Chunk) -> Grant + Send,
+    reserve_copy: impl FnOnce(usize) -> Grant + Send,
+) -> PyResult<()> {
+    let py = data.py();
+    match Input::new(data)? {
+        Input::Shared(view) => py
+            .detach(move || reserve_chunk(&view)?.commit_chunk(view))
+            .map_err(crate::packet::datagram_err),
+        Input::Copy(export) => {
+            let grant = py
+                .detach(|| reserve_copy(export.len))
+                .map_err(crate::packet::datagram_err)?;
+            grant.commit_with(|out| export.fill(py, 0, out))?;
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn wait<'py>(
+    session: zmux::Session,
+    data: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let input = Input::new(data)?;
+    crate::rt::future_on_loop(data.py(), async move {
+        match input {
+            Input::Shared(view) => {
+                let grant = session
+                    .reserve_datagram_chunk(&view)
+                    .await
+                    .map_err(crate::packet::datagram_err)?;
+                grant
+                    .commit_chunk(view)
+                    .map_err(crate::packet::datagram_err)?;
+            }
+            Input::Copy(export) => {
+                let grant = session
+                    .reserve_datagram(export.len)
+                    .await
+                    .map_err(crate::packet::datagram_err)?;
+                grant.commit_with(|out| Python::attach(|py| export.fill(py, 0, out)))?;
+            }
+        }
+        Ok(crate::rt::deferred(|py| Ok(py.None())))
+    })
+}
+
 pub(crate) fn options(value: Option<&Bound<'_, PyAny>>) -> PyResult<zmux::DatagramSendOptions> {
     let Some(v) = value else {
         return Ok(zmux::DatagramSendOptions::default());
@@ -159,6 +213,7 @@ fn dispatch(py: Python<'_>, value: zmux::DatagramDispatchStats) -> PyResult<Boun
 
 pub(crate) fn stats<'py>(py: Python<'py>, s: &zmux::DatagramStats) -> PyResult<Bound<'py, PyAny>> {
     types(py)?.getattr("DatagramStats")?.call1((
+        drops(py, s.receive_drops)?,
         s.duplicates_dropped,
         s.stale_dropped,
         drops(py, s.drops)?,

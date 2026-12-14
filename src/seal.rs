@@ -690,18 +690,45 @@ fn app_data_of(
     )
 }
 
+/// The configuration of the dialling session, with the budget sampled before Establish.
+pub(crate) struct EstablishedSession {
+    original: Arc<zmux::Config>,
+    prepared: Arc<zmux::Config>,
+}
+
+impl EstablishedSession {
+    pub(crate) fn config(
+        &self,
+        supplied: Option<&Arc<zmux::Config>>,
+        client: bool,
+    ) -> PyResult<Arc<zmux::Config>> {
+        if !client {
+            return Err(PyValueError::new_err(
+                "use Session.connect with a carrier prepared by establish",
+            ));
+        }
+        if supplied.is_some_and(|c| !Arc::ptr_eq(c, &self.original)) {
+            return Err(PyValueError::new_err(
+                "use the same config as establish or omit it from Session.connect",
+            ));
+        }
+        Ok(self.prepared.clone())
+    }
+}
+
 /// Runs the client's handshake on `pipe`: the carrier for `Session.connect`, with what it
 /// learned of the server. On a failure the carrier is closed; nothing is retried.
 #[pyfunction]
 #[pyo3(signature = (pipe, *, verifier=None, allow_psk_only=false, handle=b"".to_vec(), psk=b"".to_vec(),
     static_key=None, allowed_profiles=None, record_mode=None, credential=None,
     local_context=b"".to_vec(), app_data=None, max_app_data=Some(seal::DEFAULT_MAX_APP_DATA),
-    require_pq_auth=false, signer=None, shaper=None,
+    require_pq_auth=false, signer=None, shaper=None, config=None,
     shaping_limits=None, reply_timeout=Some(10.0)),
     text_signature = "(pipe, *, verifier=None, allow_psk_only=False, handle=b'', psk=b'', \
         static_key=..., allowed_profiles=None, record_mode=None, credential=None, \
         local_context=b'', app_data=None, max_app_data=256, require_pq_auth=False, \
-        signer=None, shaper=None, shaping_limits=None, reply_timeout=10.0)")]
+        signer=None, shaper=None, config=None, shaping_limits=None, \
+        reply_timeout=10.0)")]
 #[allow(clippy::too_many_arguments)]
 fn establish<'p>(
     py: Python<'p>,
@@ -720,6 +747,7 @@ fn establish<'p>(
     require_pq_auth: bool,
     signer: Option<Bound<'p, PyAny>>,
     shaper: Option<Bound<'p, PyAny>>,
+    config: Option<Bound<'p, PyAny>>,
     shaping_limits: Option<Bound<'p, PyAny>>,
     reply_timeout: Option<f64>,
 ) -> PyResult<Bound<'p, PyAny>> {
@@ -728,7 +756,7 @@ fn establish<'p>(
         .map(|s| crate::seconds("reply_timeout", s))
         .transpose()?;
     let failure = Arc::new(Mutex::new(None));
-    let cfg = seal::ClientConfig {
+    let mut cfg = seal::ClientConfig {
         verifier: verifier.map(|a| verifier_of(&a, &lp, Some(failure.clone()))),
         allow_psk_only,
         handle,
@@ -750,11 +778,25 @@ fn establish<'p>(
         require_pq_auth,
         signer: signer.map(|s| signer_of(&s, &lp)).transpose()?,
         shaper: shaper.as_ref().map(crate::shaping::hook_of).transpose()?,
+        shaping_budget: None,
         shaping_limits: shaping_limits
             .as_ref()
             .map(crate::shaping::limits_of)
             .transpose()?,
         reply_timeout,
+    };
+    let session = if let Some(config) = config {
+        let original = crate::cfg(Some(config))?;
+        let mut prepared = (*original).clone();
+        cfg.use_session_shaping(&mut prepared)
+            .map_err(crate::value_err)?;
+        cfg.shaper = cfg.shaper.or_else(|| prepared.handshake_shaper.clone());
+        Some(EstablishedSession {
+            original,
+            prepared: Arc::new(prepared),
+        })
+    } else {
+        None
     };
     let io = pipe.take()?;
     future_into_py(py, async move {
@@ -763,7 +805,8 @@ fn establish<'p>(
             establish_err(e, original)
         })?;
         Ok(rt::deferred(move |py| {
-            let out = (Py::new(py, PipeIo::wrap(io))?, peer_obj(py, &peer)?);
+            let pipe = PipeIo::from_input(crate::PipeInput { io, session });
+            let out = (Py::new(py, pipe)?, peer_obj(py, &peer)?);
             Ok(out.into_pyobject(py)?.into_any().unbind())
         }))
     })
@@ -908,7 +951,8 @@ impl SecureServer {
     /// key alone raise `ValueError`.
     #[new]
     #[pyo3(signature = (gate, static_key=None, *, accepted_profiles=None, allow_record_mode=None,
-        shaper=None, shaping_limits=None, client_verifier=None, local_context=b"".to_vec(),
+        shaper=None, shaping_limits=None, client_verifier=None,
+        local_context=b"".to_vec(),
         require_pq_auth=false, signer=None, app_data=None,
         max_app_data=Some(seal::DEFAULT_MAX_APP_DATA)))]
     #[allow(clippy::too_many_arguments)]
@@ -978,6 +1022,7 @@ impl seal::Verifier for Unasked {
 }
 
 impl SecureServer {
+    /// The listener's transform shares the selected session's shaping budget with Reply.
     pub(crate) fn transform(
         &self,
         py: Python<'_>,
@@ -1034,7 +1079,8 @@ impl SecureServer {
             accepted_profiles: self.accepted_profiles.clone(),
             allow_record_mode: check,
             shaper: self.shaper.clone(),
-            shaping_limits: self.shaping_limits,
+            shaping_budget: None,
+            shaping_limits: self.shaping_limits.clone(),
             client_verifier,
             local_context: self.local_context.clone(),
             require_pq_auth: self.require_pq_auth,

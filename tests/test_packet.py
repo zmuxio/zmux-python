@@ -251,6 +251,7 @@ async def relayed(
     *,
     tasks: asyncio.TaskGroup,
     limits: zmux.helpers.SpliceLimits | None = None,
+    a_to_b_packets: str = "prefer_datagram",
 ) -> tuple[asyncio.Task[zmux.helpers.SpliceResult], int]:
     """A packet relay of the next stream `upstream` accepts onto a new
     stream of `downstream`, and the largest datagram payload with Context
@@ -263,7 +264,9 @@ async def relayed(
     async def relay() -> zmux.helpers.SpliceResult:
         a = await upstream.accept_bi()
         if limits is None:
-            return await zmux.helpers.splice_packets(a, (send, recv), chunk=1024)
+            return await zmux.helpers.splice_packets(
+                a, (send, recv), chunk=1024, a_to_b_packets=a_to_b_packets
+            )
         _, run = zmux.helpers.controlled_splice_packets(
             a, (send, recv), chunk=1024, limits=limits
         )
@@ -288,10 +291,34 @@ async def upstream_stream(c: zmux.Session) -> tuple[zmux.BiStream, int]:
     return stream, up
 
 
-async def test_relay_drops_what_exceeds_only_the_record_limit() -> None:
+async def test_datagram_only_relay_drops_what_exceeds_the_record_limit() -> None:
+    # `a_to_b_packets="datagram_only"` drops instead of converting.
+    async with (
+        pair(DGRAM, DGRAM) as (c, relay_in, _l1),
+        pair(DGRAM, DGRAM, max_record=8192) as (relay_out, server, _l2),
+        asyncio.TaskGroup() as tasks,
+    ):
+        task, down = await relayed(
+            relay_in, relay_out, tasks=tasks, a_to_b_packets="datagram_only"
+        )
+        (send, recv), _up = await upstream_stream(c)
+        q = await accept_relayed(server)
+        send.send_datagram(b"L" * (down + 1), 0)
+        send.send_datagram(b"s" * down, 0)
+        assert await asyncio.wait_for(q.recv(), 5) == Packet(0, b"s" * down)
+        await send.finish()
+        assert await asyncio.wait_for(q.recv(), 5) is None
+        await q.close()
+        assert await asyncio.wait_for(recv.read_to_end(), 5) == b""
+        f = (await asyncio.wait_for(task, 10)).a_to_b
+        assert f.datagrams_as_capsules == 0
+        assert (f.drops.total, f.drops.dropped_too_large) == (1, 1)
+
+
+async def test_relay_converts_what_exceeds_only_the_record_limit() -> None:
     # The second hop's carrier takes records of at most 8192 bytes, but its
-    # peer announced no such limit: a datagram above the path's limit is
-    # dropped as too large, never turned into a capsule.
+    # peer announced no such limit: a datagram above the path's limit cannot
+    # be sent as a datagram there, so it arrives as a capsule (Z17).
     async with (
         pair(DGRAM, DGRAM) as (c, relay_in, _l1),
         pair(DGRAM, DGRAM, max_record=8192) as (relay_out, server, _l2),
@@ -302,15 +329,16 @@ async def test_relay_drops_what_exceeds_only_the_record_limit() -> None:
         assert down < up
         q = await accept_relayed(server)
         send.send_datagram(b"s" * down, 0)
-        send.send_datagram(b"L" * (down + 1), 0)
         assert await asyncio.wait_for(q.recv(), 5) == Packet(0, b"s" * down)
+        send.send_datagram(b"L" * (down + 1), 0)
+        assert await asyncio.wait_for(q.recv(), 5) == Packet(0, b"L" * (down + 1))
         await send.finish()
         assert await asyncio.wait_for(q.recv(), 5) is None
         st = q.stats()
-        assert (st.received_datagrams, st.received_capsules) == (1, 0)
+        assert (st.received_datagrams, st.received_capsules) == (1, 1)
         await q.close()
         assert await asyncio.wait_for(recv.read_to_end(), 5) == b""
         f = (await asyncio.wait_for(task, 10)).a_to_b
-        assert f.datagrams_as_capsules == 0 and f.datagram_bytes == down
-        assert (f.drops.total, f.drops.dropped_too_large) == (1, 1)
+        assert f.datagrams_as_capsules == 1 and f.datagram_bytes == 2 * down + 1
+        assert (f.drops.total, f.drops.dropped_too_large) == (0, 0)
         assert f.end is zmux.helpers.SpliceEnd.FINISHED

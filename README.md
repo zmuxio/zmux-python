@@ -237,6 +237,9 @@ candidates to new cache keys, for example after a network change: later
 decisions use the new key's experience, while members and attempts keep
 reporting to the key they started under. `CarrierCache(rtt_quantizer=f)` maps
 an RTT in seconds to the value the score uses, without changing the evidence.
+When reporting host performance evidence, `CarrierObservation(rtt=0.0)`
+records a measured zero RTT. Omit `rtt` or pass `None` when there is no RTT
+sample.
 
 A `CarrierCache` keeps at most `max_entries` keys (4096; `None`: no bound):
 past it the least recently used key that no attempt, recovery demand or
@@ -246,12 +249,25 @@ skipped for the bound. `import_snapshot` takes at most `import_byte_limit`
 bytes (16 MiB) and `import_limit` rows (65536), else
 `CarrierCacheLimitError`; an import never evicts a resident key.
 
-A `ShapingProfileLimits` describes a sliding outbound overhead window
-with a minimum byte allowance, a parts-per-million allowance on proved
-baseline bytes, and a per-unit delay limit. Its defaults are Lightweight.
+A `ShapingBudget` names, as the configuration format does, the accounts
+that pay shaping overhead (`ShapingAccount` of a `ShapingBalance`, a
+`ShapingWindow` or a `ShapingOpen`, per direction or per pipe), the charges
+that say which accounts pay an increment, and the default charge of each unit
+class; `ShapingBudget.lightweight()` is the built-in one and
+`session.shaping_budget` the one in force. Every entry that takes a shaper
+picks the budget the same way: the one given with it, else a bundle's for the
+direction this end sends (a client up, a server down), else the built-in
+one. `ShapingLimits` only tightens it:
+its local accounts are added to the charges of the classes each
+`ShapingRequire` lists. `establish(config=...)` samples the client budget once
+and carries the configured session and its budget forward to `Session.connect`.
+A listener with `SecureServer` samples the selected configuration's budget once
+per session and uses that draw for both the Establish reply and the session.
+Assigning `None` to `session.shaper` disables shaping and freezes every account.
 Load shaping definitions such as L15 using `ShapingBundle.from_json()`.
-`session.shaping_stats()` reports committed and handed-off cover separately,
-with measured and baseline bytes and per-window allowance in `ledger`.
+`session.shaping_stats()` reports committed and
+handed-off cover separately, and the readings of every account by name in
+`accounts` and `local_accounts`.
 
 ## Carrier choice
 
@@ -296,17 +312,43 @@ default of those, and the unset value of every updatable field of a
 (`float`). Fragment:
 
 ```python
+budget = zmux.MemoryBudget(256 << 20)
 config = zmux.Config(
     max_idle_timeout=60.0,
     liveness=zmux.Liveness(keep_alive_period=10.0, probe_interval=None),
-    memory_budget=None,  # unlimited
+    memory_budget=budget,
     max_stream_receive_window=zmux.AUTO,  # the default
     scheduler=zmux.sched.Scheduler.SPREAD_ETA,
 )
+listener_config = zmux.ListenerConfig(memory_budget=budget)
 ```
 
+Pass the same budget to share a limit across outgoing sessions and listeners.
+Each listener uses its budget for all accepted sessions. With no budget object,
+each listener or standalone session gets a private 1 GiB. For unlimited
+memory, pass `zmux.MemoryBudget(None)`.
+
+`budget.used()` includes unused reservations. `budget.set_limit(n)` changes
+the live limit for every user. A limit below committed bytes raises
+`InvalidArgumentError` and leaves `budget.limit()` unchanged. Use
+`budget.pressure()` to check the current pressure state. On a running event
+loop, `budget.on_pressure(callback)` registers one hook for both entering and
+leaving pressure. It receives one frozen `PressureEvent` with `sequence`,
+`pressure`, `used` and `limit` at the transition. The sequence starts at one.
+While the hook runs only the latest pending transition is kept. Gaps show
+how many were replaced.
+Calls run outside locks and each finishes before the next starts, including
+when the callback is async. Clear the hook with `budget.on_pressure(None)`.
+
+`budget.snapshot()` returns a detached `MemorySnapshot`. Read
+`session.stats().memory` for the session's own `SessionMemory` cut.
+`core_committed`, `carrier_committed` and `asyncio_committed` divide the
+commitment by owner. `asyncio_queued` and `asyncio_flushing` count payload
+before handoff. Only bytes admitted by the core enter `send_buffered`.
+The budget also reports `pressure_coalesced` across recipients.
+
 `Config(liveness=zmux.Liveness(...))` holds the keep-alive and probe
-settings; a running session replaces them with `session.liveness = ...`.
+settings; a running session sets them anew with `session.liveness = ...`.
 The other runtime settings of a session are writable properties too. Each
 reads back what the session holds (the last assignment, or the configuration
 that set it), never fails and still answers after the session ended:
@@ -337,15 +379,19 @@ Datagram queues are bounded per stream and direction by
 `datagram_stream_queue` (32 entries; 0 is the default, `None` unlimited) and
 `DatagramConfig.stream_receive_bytes` (512 KiB; 0 is the default, `None`
 unlimited); session datagrams are sent at the fixed urgency 3,
-and the session queue by `datagram_receive_queue` and
-`datagram_receive_bytes` (1 MiB), which does not count the stream queues.
+and `datagram_receive_queue` bounds the session queue.
+`datagram_receive_bytes` (1 MiB) covers all receive queues together,
+including stream queues and datagrams awaiting admission.
+`session.datagram_stats().receive_drops` reports inbound drops by cause.
 Outgoing datagram bytes, queued and in flight with every copy, are bounded
 by `datagram_send_bytes` (1 MiB; positive, there is no unbounded setting and 0
 raises ValueError).
 `session.send_datagram(data)` never waits and drops the oldest queued
-queued datagram when the send queue is full. If every slot is waiting for
+datagram when the send queue is full. If every slot is waiting for
 a native carrier outcome, the sender raises `DatagramDroppedError`; `await session.send_datagram_wait(data)`
-waits for room instead and is cancellation-safe.
+waits for room instead and is cancellation-safe. Keep mutable input stable
+until this await completes. Session and stream datagrams reserve space
+before copying the payload, including when send options are supplied.
 Every queue, the send queue included, also bounds how long datagrams wait
 (`datagram_queue_delay`, 0.02 s; `None`: off): once the datagrams leaving
 a queue have waited longer for 0.1 s, CoDel drops some as they leave,
@@ -366,10 +412,10 @@ once, like `asyncio.Transport.abort`; both always take the code. Every
 coroutine is cancellation-safe except `write`: a cancelled `write` may have
 sent a prefix of its data and says nothing about how much, so reset the
 stream rather than write to it again. `await send.write_some(data)` and
-`await send.writev(buffers)` are the cancellation-safe writes: they wait for
-`await send.writable()` (room in the send buffer, which takes nothing; it
-returns the bytes `try_write` takes now), then write synchronously and return
-the length taken, so a cancelled call took nothing. `send_capacity()` and
+`await send.writev(buffers)` wait for funding for the input and then take a
+prefix synchronously. A cancelled call takes nothing. `await send.writable()`
+quotes ordinary copy room without reserving it. A write sharing an already
+funded immutable root can succeed even with no ordinary copy room. `send_capacity()` and
 `wait_send_capacity(minimum)` report the flow-control credit instead. `send.try_write(data)` and
 `send.try_writev(buffers)` write without waiting (0 when there is no room).
 Reading mirrors it: `await recv.wait_readable()` returns `None` once the next
@@ -385,23 +431,38 @@ Use
 reads back the value the part holds, never as the session's value it follows:
 `send.priority` (a new part holds `zmux.Priority.LOCAL_DEFAULT`, urgency 3 and
 incremental; `Priority.WIRE_DEFAULT`, urgency 3 and not incremental, is what
-the wire means without a signal; the peer's update replaces the local value if
+the wire means without a signal; the peer's update overrides the local value if
 it comes later), `send.send_buffer`, `send.scheduler` and `send.redundant`
 (`None` follows the session), `recv.receive_window` and `recv.peer_priority`
 (`None` when none was asked). A reading never fails and never waits: it
 answers while a write, `flush` or `wait_send_capacity` holds the part, and so do
 `send.send_datagram` and `send.max_datagram_size`. An
 assignment does not take the part either: it works meanwhile too, and a
-raised `send.send_buffer` wakes a write that waits for room;
+raised `send.send_buffer` wakes a write that waits for room.
+`Config.send_buffer` (4 MiB) is shared across sending directions and limits
+unsent bytes. Assigning `send.send_buffer` sets the stream's unsent byte
+limit with a 16 KiB minimum and preserves accepted writes. Session and
+stream statistics report those queued bytes in `send_buffered` and distinct
+sent bytes awaiting multipath acknowledgement in `retained`.
+
 `await recv.read_chunk(n)` returns a read-only `memoryview` that keeps the
 received buffer alive. Release views when finished with them. If the session
 cannot lend another chunk, `BorrowLimitError` leaves the bytes available to
 `read()`. `recv.preamble_priority` is the priority the peer put in the stream's opening
 preamble (`None` when it sent none), for a relay that copies it to the next
-hop. Stream writes accept byte-oriented buffers. `write()` samples the buffer
-at the call, and cancellation may have sent a prefix. `write_some()` and
-`writev()` return the number of bytes taken from the input. A stream write
-that cannot reserve its backing raises `MemoryBudgetError`.
+hop. Stream writes accept byte-oriented buffers. Keep the input stable
+until `await send.write(data)` completes. It accepts funded prefixes and
+cancellation may have sent a prefix. For immutable `bytes` and contiguous
+views, the first reservation funds the entire object. Concurrent users of
+the same allocation under one budget pay only for their own descriptors
+and queue overhead. A divisible write can fall back to a smaller funded
+copy. Mutable input is copied only after admission. `write_some` and `writev` return the
+accepted count. Vectors are visited in order up to the first short write.
+A minimum unit that cannot fit raises `MemoryBudgetError` with
+`permanent=True`. Nonwaiting datagram and packet sends report failed
+funding as `MemoryBudgetError` and logical overflow as
+`DatagramDroppedError` with reason `DatagramDrop.QUEUE_OVERFLOW`.
+`DatagramConfig.stream_receive_bytes` bounds each stream per direction.
 `recv.try_read_chunk(n)` uses the same receive lease as `read_chunk(n)`.
 It returns `None` if it would wait, and an empty view at EOF. The lease stays
 alive until the last derived view releases it.
@@ -412,8 +473,12 @@ StreamPairWriter)` pair: the reader has the reads of `asyncio.StreamReader`
 (`read`, `readexactly`, `readline`, `readuntil`, `at_eof`; `limit` is its
 buffer limit), the writer the writes of `asyncio.StreamWriter` (`write`,
 `drain`, `close`, `abort(code)`, `wait_closed`); after a failed send every
-later write raises that error.
-Fragment:
+later write raises that error. Each `writer.write(data)` synchronously funds
+the entire input and queue overhead against the session budget. A refused
+write raises `MemoryBudgetError` and accepts no bytes. Mutable inputs can
+be reused immediately. Use `await writer.drain()` to pace production and
+`await writer.stream.write(data)` for divisible inputs after flushing the queue.
+
 
 ```python
 reader, writer = await session.open_stream_pair()
@@ -439,7 +504,10 @@ Use `zmux.helpers.splice(a, b)` to relay two bidirectional streams. Each
 direction forwards independently until it ends. The call takes ownership of
 both sets of halves and returns a coroutine for the relay. A
 `SpliceAbort` passed as `abort=` ends the splices sharing it with the first
-application code supplied to `abort.abort(code)`.
+application code supplied to `abort.abort(code)`. When a session ends, the
+relay ends the other side's stream with the session's nonzero application
+close code, else `ZMUX_CARRIER_FAILED`: `SpliceEnd.UPSTREAM_LOST` and
+`DOWNSTREAM_LOST` report that code as `SpliceDirection.code`.
 
 Use `controlled_splice` or `controlled_splice_packets` and pass `SpliceHooks` as `a_to_b_hooks=` or `b_to_a_hooks=` to transform
 forwarded data. A byte splice calls `stream` hooks for bounded byte blocks.
@@ -606,8 +674,8 @@ delivered or lingered, and with the same application code.
 probed and carries no traffic in either direction while either end holds it
 (`PipeStats.held`, `held_by`; the `PipeHold` event reports each change).
 Holding the last attachment that serves suspends the session, or closes it
-with `NO_VIABLE_PATH`; `NotNegotiatedError` when the peer did not negotiate
-hold. `await pipe.wait_held()` returns once this end's hold settled: the peer
+with `NO_VIABLE_PATH`; `NotNegotiatedError` when multipath is not in use.
+`await pipe.wait_held()` returns once this end's hold settled: the peer
 applied it and every record already sent on the pipe was acknowledged or
 reinjected, so the peer sends no new traffic on it (`PipeStats.hold_settled`;
 the `PipeHoldSettled` event). It raises `PipeNotHeldError` when the hold is
@@ -631,7 +699,13 @@ pipe.options.send_priority  # zmux.INHERIT: unset, as a PipeOptions writes it
 `add_pipe` returns once the peer attached the pipe (`return_on_reply=True`:
 once the Reply is verified, after which `await pipe.wait_attached()` waits for the attachment), within `Config(join_timeout=...)`, and raises
 `zmux.JoinRefusedError` when the peer refused the join and
-`zmux.DeadlineExceededError` when the bound passed. `PipeOptions` holds every
+`zmux.DeadlineExceededError` when the bound passed. An attempt that
+fails after admission reports its terminal `reason` and preserves the
+underlying pipe error, if present, in `__cause__`. A policy change during
+admission raises `CapacityChangeError` with kind `Stale`. After a Join has
+started, invalidating its policy or closing its session settles the attempt
+with kind `Cancelled` or `SessionClosed`. Cancelling the awaiting task
+still raises `asyncio.CancelledError`. `PipeOptions` holds every
 option of a pipe; `pipe.update(**fields)` is the one way to change the
 settings of a live pipe, together: `send_priority`, `receive_priority`,
 `send_standby`, `receive_standby`, `weight`, `probation`, `liveness` and
@@ -934,8 +1008,7 @@ happened; `retryable`; and `code`, only a wire error code, `None` without one) a
 the same condition. The end of a session is `SessionClosedError` (a
 `ConnectionError`) with the subclasses `ApplicationClosedError`,
 `TransportClosedError`, `IdleTimeoutError`, `HandshakeTimeoutError`,
-`ResumeTimeoutError`, `PipesLostError`, `ResumeFailedError` and
-`EarlyDataRejectedError`: it is never a `TimeoutError`, so code that retries
+`ResumeTimeoutError`, `PipesLostError` and `ResumeFailedError`: it is never a `TimeoutError`, so code that retries
 timed-out operations does not retry on it. `DeadlineExceededError` (a
 `TimeoutError`) is a bound the library applies, such as `join_timeout`, and
 the object stays usable; your own `asyncio.timeout` raises its own
@@ -977,12 +1050,21 @@ decision callbacks close on timeout.
 
 ## Early data
 
-`Config(early_data=True)` toward a zmux peer sends the first streams before
-the peer's parameters arrive. QUIC 0-RTT: keep one
-`QuicClient(tls, zero_rtt=True)` with `Config(carrier_early_data=True)` at
-both ends and `serve_quic(..., zero_rtt=True)`. Early data can be replayed,
-so servers should refuse non-idempotent requests on replayable streams.
-Fragment:
+Only carrier early data (QUIC 0-RTT, TLS 1.3 early data) toward a plain QMux
+peer exists: a zmux endpoint never sends application early data, and a
+remembered parameter block with `zmux_family` is not used for it. QUIC 0-RTT:
+keep one `QuicClient(tls, zero_rtt=True)` with
+`Config(carrier_early_data=True)` and `serve_quic(..., zero_rtt=True)` with
+the same `Config` option. A server processes a plain QMux client's early
+STREAM frames only with the carrier's evidence that the accepted 0-RTT data
+is bound to a plain QMux resumption context: `serve_quic(...,
+zero_rtt=True, plain_qmux_resumption=True)`, the host's assertion for a
+resumption context shared with plain QMux peers alone. Without it every
+application frame of early data closes the session with a protocol
+violation. If the carrier rejects the data, it is sent again after the
+handshake (`Session.early_data` is `EarlyDataState.REJECTED`). Early data
+can be replayed, so servers should refuse non-idempotent requests on
+replayable streams. Fragment:
 
 ```python
 async for send, recv in session:

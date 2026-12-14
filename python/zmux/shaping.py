@@ -1,4 +1,5 @@
-"""Traffic shaping: definitions, bundles, limits and budgets. A shaper is
+"""Traffic shaping: definitions, bundles, limits and budgets of named accounts
+and charges, as in the configuration format. A shaper is
 given to `Config` (`shaping`, `shaping_by_variant`, `shaping_bundle`,
 `shaping_limits`, `shaping_budget`, `handshake_shaper`, all data) or assigned to
 `Session.shaper`."""
@@ -10,15 +11,19 @@ from ._types import (
     Placement,
     Shaper,
     ShapingAccount,
+    ShapingAccountMeter,
+    ShapingAccountStats,
+    ShapingBalance,
     ShapingBudget,
-    ShapingGrantStats,
-    ShapingLedgerStats,
     ShapingLimits,
     ShapingMeters,
-    ShapingProfileLimits,
+    ShapingOpen,
+    ShapingRequire,
+    ShapingScope,
     ShapingSizeLimits,
     ShapingStats,
-    ShapingWindowStats,
+    ShapingUnitClass,
+    ShapingWindow,
     UnitPlan,
 )
 from ._zmux import (
@@ -37,16 +42,20 @@ __all__ = [
     "Placement",
     "Shaper",
     "ShapingAccount",
+    "ShapingAccountMeter",
+    "ShapingAccountStats",
+    "ShapingBalance",
     "ShapingBudget",
     "ShapingBundle",
-    "ShapingGrantStats",
-    "ShapingLedgerStats",
     "ShapingLimits",
     "ShapingMeters",
-    "ShapingProfileLimits",
+    "ShapingOpen",
+    "ShapingRequire",
+    "ShapingScope",
     "ShapingSizeLimits",
     "ShapingStats",
-    "ShapingWindowStats",
+    "ShapingUnitClass",
+    "ShapingWindow",
     "UnitPlan",
     "shaping_limits_from_json",
 ]

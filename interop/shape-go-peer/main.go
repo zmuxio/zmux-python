@@ -6,7 +6,7 @@
 //
 // SHAPE_DEF names a shaping definition (JSON) applied to the session's
 // outbound pipes. At the end each side prints
-// "STATS padding=.. injected=.. dropped=.. clamped=.. faults=.." and "OK"; a
+// "STATS extra_bytes=.. clamped=.. faults=.." and "OK"; a
 // shaped side fails unless it added wire bytes and recorded no fault.
 package main
 
@@ -58,7 +58,7 @@ func shape(c *zmux.Conn) {
 
 func report(c *zmux.Conn) {
 	st := c.ShapingStats()
-	overhead := c.ShapingMeters().ConsumedBytes
+	overhead := c.ShapingReadings().Accounts["ongoing"].ConsumedBytes
 	fmt.Printf("STATS extra_bytes=%d clamped=%d faults=%d\n", overhead, st.Clamped, st.Faults)
 	if os.Getenv("SHAPE_DEF") != "" && (overhead == 0 || st.Faults != 0) {
 		die("not shaped")

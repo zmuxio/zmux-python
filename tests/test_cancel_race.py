@@ -176,10 +176,10 @@ async def test_send_exit_by_exception_does_not_wait_for_a_blocked_write() -> Non
         initial_stream_receive_window=4096, max_stream_receive_window=4096
     ) as (c, _s):
         send, _ = await c.open_bi()
-        # The peer reads nothing and the part may hold one byte: a write of
-        # more than the peer's window can never finish by itself, however
-        # slowly the loop runs (a deterministic block, not a timing guess).
+        # The peer reads nothing. This write exceeds its window plus the
+        # minimum unsent buffer and cannot finish by itself.
         send.send_buffer = 1
+        assert send.send_buffer == 16 << 10
         blocked = await start_pending(lambda: send.write(b"x" * 65536))
         with pytest.raises(RuntimeError):
             async with asyncio.timeout(WATCHDOG):

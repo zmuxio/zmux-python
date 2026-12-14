@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 import zmux
 from support import LOOPBACK, QUIET_LIVENESS, TEST_HOOKS, WATCHDOG, manual_clock
-from support import start_pending, until
+from support import start_pending, tcp_pair, until
 
 KEY = b"close-handoff---0123456789abcdef"
 
@@ -142,8 +142,10 @@ async def test_failed_add_pipe_leaves_no_live_pipe(cancel: bool) -> None:
                 else:
                     await clock.wait_for_timer(join_timeout)
                     clock.advance(join_timeout)
-                    with pytest.raises(zmux.DeadlineExceededError):
+                    with pytest.raises(zmux.DeadlineExceededError) as expired:
                         await joining
+                    assert expired.value.reason == "Deadline"
+                    assert expired.value.kind is zmux.ErrorKind.FAILED
                     with pytest.raises(zmux.DeadlineExceededError):
                         await unconfirmed.wait_closed()
                 assert await silent.read() == b""
@@ -155,6 +157,111 @@ async def test_failed_add_pipe_leaves_no_live_pipe(cancel: bool) -> None:
             finally:
                 joining.cancel()
                 await asyncio.gather(joining, return_exceptions=True)
+
+
+@pytest.mark.parametrize(
+    ("queued", "close", "kind"),
+    [
+        (True, False, "Stale"),
+        (False, False, "Cancelled"),
+        (False, True, "SessionClosed"),
+    ],
+)
+async def test_add_pipe_reports_the_settled_reason(
+    queued: bool, close: bool, kind: str
+) -> None:
+    clock = manual_clock()
+    limits = zmux.CapacityLimits(
+        steady_attachments=4, local_carriers=1 if queued else None
+    )
+    cfg = config(clock_domain=clock.domain, liveness=QUIET_LIVENESS)
+    client_cfg = cfg.replace(session_policy=zmux.SessionPolicy(limits=limits))
+    async with tcp_pair(client_cfg, cfg) as (client, peer, _):
+        carrier, silent = zmux.adapter.pipe_pair()
+        joining = await start_pending(lambda: client.add_pipe(carrier))
+        try:
+            if queued:
+                cap = client.capacity()
+                assert cap.local_carriers == cap.local_carrier_limit == 1
+            else:
+                # The Hello fixes the distinction between an admission
+                # failure and an already running attempt.
+                assert await silent.read()
+            if close:
+                client.abort(7)
+            else:
+                client.set_session_policy(zmux.SessionPolicy(limits=limits, revision=1))
+            with pytest.raises(zmux.CapacityChangeError) as failure:
+                await joining
+            error = failure.value
+            assert (error.kind, error.retryable, error.code) == (kind, False, None)
+            assert error.reason == (None if queued else kind)
+            assert error.__cause__ is None
+        finally:
+            joining.cancel()
+            await asyncio.gather(joining, return_exceptions=True)
+            client.abort(0)
+            peer.abort(0)
+            clock.advance(60)
+
+
+async def test_capacity_exhaustion_and_queued_join_deadline() -> None:
+    clock = manual_clock()
+    cfg = config(clock_domain=clock.domain, join_timeout=7, liveness=QUIET_LIVENESS)
+    limits = zmux.CapacityLimits(steady_attachments=4, local_carriers=1)
+    client_cfg = cfg.replace(session_policy=zmux.SessionPolicy(limits=limits))
+    async with tcp_pair(client_cfg, cfg) as (client, peer, _):
+        cap = client.capacity()
+        request = zmux.ChangeRequest(
+            observed=cap.observed,
+            policy_revision=cap.policy_revision,
+            add=(zmux.MemberSpec((zmux.AttachmentSpec(zmux.Directions.BOTH),)),),
+        )
+        with pytest.raises(zmux.JoinPendingError) as refused:
+            client.begin_change(request)
+        assert refused.value.kind == "Capacity"
+        assert refused.value.retryable and refused.value.code is None
+
+        carrier, silent = zmux.adapter.pipe_pair()
+        joining = await start_pending(lambda: client.add_pipe(carrier))
+        try:
+            await clock.wait_for_timer(7)
+            clock.advance(7)
+            with pytest.raises(zmux.DeadlineExceededError) as expired:
+                await joining
+            assert expired.value.kind is zmux.ErrorKind.FAILED
+            assert not expired.value.retryable and expired.value.code is None
+            assert await silent.read() == b""
+        finally:
+            joining.cancel()
+            await asyncio.gather(joining, return_exceptions=True)
+            client.abort(0)
+            peer.abort(0)
+            clock.advance(60)
+
+
+async def test_add_pipe_keeps_authenticated_refusal_as_cause() -> None:
+    clock = manual_clock()
+    cfg = config(clock_domain=clock.domain, liveness=QUIET_LIVENESS)
+    limits = zmux.CapacityLimits(steady_attachments=2, join_headroom=0)
+    server_cfg = cfg.replace(session_policy=zmux.SessionPolicy(limits=limits))
+    async with tcp_pair(cfg, server_cfg) as (client, peer, listener):
+        try:
+            address = await listener.serve_tcp(LOOPBACK, 0)
+            first = await client.add_pipe(await zmux.dial_tcp(*address))
+            await first.joined()
+            with pytest.raises(zmux.JoinRefusedError) as refused:
+                await client.add_pipe(await zmux.dial_tcp(*address))
+            error = refused.value
+            assert error.kind is zmux.ErrorKind.FAILED
+            assert not error.retryable and error.code is None
+            assert error.reason == "JoinRefused"
+            assert isinstance(error.__cause__, zmux.JoinRefusedError)
+            assert error.__cause__ is not error
+        finally:
+            client.abort(0)
+            peer.abort(0)
+            clock.advance(60)
 
 
 async def test_close_takes_a_code_and_reason_and_the_first_call_decides() -> None:

@@ -5,6 +5,7 @@ import threading
 import contextlib
 import dataclasses
 import datetime
+import logging
 import math
 import sys
 from typing import Any, cast
@@ -24,14 +25,14 @@ from support import tcp_pair as pair
 
 
 def test_config_fields() -> None:
+    budget = zmux.MemoryBudget(None)
     c = zmux.Config(
         max_idle_timeout=20,
         liveness=zmux.Liveness(keep_alive_period=None, standby_probe=None),
         enable_datagrams=True,
         max_stream_receive_window=1 << 20,
-        memory_budget=None,
+        memory_budget=budget,
         max_incoming_uni_streams=0,
-        send_buffer_max=1 << 22,
         session_policy=zmux.SessionPolicy(
             limits=zmux.CapacityLimits(steady_attachments=4, join_headroom=2)
         ),
@@ -50,7 +51,8 @@ def test_config_fields() -> None:
         )
     )
     assert updated.session_policy.limits.steady_attachments == 2
-    assert c.memory_budget is None and c.liveness.keep_alive_period is None
+    assert c.memory_budget is updated.memory_budget is budget
+    assert budget.limit() is None and c.liveness.keep_alive_period is None
     with pytest.raises(TypeError):
         zmux.Config(idle_timeout=5)  # type: ignore[call-arg]
     with pytest.raises(ValueError):
@@ -86,11 +88,11 @@ async def test_keep_alive_and_standby_probe_values() -> None:
     assert lv.dead_timeout is zmux.AUTO
     assert c.max_stream_receive_window is zmux.AUTO
     assert c.max_incoming_uni_streams is zmux.STAGED
-    assert c.memory_budget == 1 << 30
+    assert c.memory_budget is None and zmux.ListenerConfig().memory_budget is None
     off: dict[str, Any] = {
         "handshake_timeout": None,
         "max_idle_timeout": None,
-        "memory_budget": None,
+        "memory_budget": zmux.MemoryBudget(None),
         "liveness": zmux.Liveness(
             keep_alive_period=None, standby_probe=None, probe_interval=None
         ),
@@ -101,7 +103,7 @@ async def test_keep_alive_and_standby_probe_values() -> None:
     async with pair(client=minimum):
         pass
     with pytest.raises(zmux.MemoryBudgetError):
-        async with pair(client=minimum.replace(memory_budget=0)):
+        async with pair(client=minimum.replace(memory_budget=zmux.MemoryBudget(0))):
             pytest.fail("a zero budget cannot fund session setup")
     bad: dict[str, Any]
     for bad in (
@@ -117,8 +119,6 @@ async def test_keep_alive_and_standby_probe_values() -> None:
         {"max_idle_timeout": 0.0005},
         {"handshake_timeout": math.inf},
         {"handshake_timeout": -math.inf},
-        {"memory_budget": -1},
-        {"memory_budget": 1.5},
     ):
         with pytest.raises((ValueError, zmux.ZmuxError)):
             async with pair(client=zmux.Config(**bad)):
@@ -161,17 +161,133 @@ async def test_listener_set_limits() -> None:
             lim,
             max_pending=7,
             first_record_timeout=0.5,
-            memory_budget=None,
             session_receive_growth_limit=65536,
         )
         listener.set_limits(new)
         assert listener.limits() == new
 
 
+def test_memory_budget_arguments() -> None:
+    assert "MemoryBudget" in zmux.__all__
+    with pytest.raises(ValueError):
+        zmux.MemoryBudget(-1)
+    with pytest.raises(TypeError):
+        zmux.Config(**cast("dict[str, Any]", {"memory_budget": 1024}))
+    budget = zmux.MemoryBudget(None)
+    with pytest.raises(ValueError):
+        budget.set_limit(1 << 64)
+    assert budget.limit() is None
+    with pytest.raises(zmux.NoRunningLoopError):
+        budget.on_pressure(lambda event: None)
+    budget.on_pressure(None)
+    assert budget.snapshot().sequence == 0
+
+
+async def test_memory_budget_shared_by_outgoing_and_accepted_sessions() -> None:
+    clock = manual_clock()
+    cfg = zmux.Config(clock_domain=clock.domain, liveness=QUIET_LIVENESS)
+    budget = zmux.MemoryBudget(1 << 30)
+    assert budget.used() == 0
+    async with pair(cfg.replace(memory_budget=budget), cfg) as (outgoing, _, _):
+        # Retire transient handshake buffers before sampling the shared budget.
+        await outgoing.wait_quiescent()
+        first = budget.used()
+        assert first > 0
+        listener = zmux.ListenerConfig(memory_budget=budget)
+        async with pair(cfg, cfg, listener_config=listener) as (_, accepted, _):
+            await accepted.wait_quiescent()
+            both = budget.used()
+            assert both > first
+            with pytest.raises(zmux.InvalidArgumentError, match="memory_budget"):
+                budget.set_limit(both - 1)
+            assert budget.limit() == 1 << 30
+            assert budget.used() == both
+            assert not budget.pressure()
+
+            changes: asyncio.Queue[zmux.PressureEvent] = asyncio.Queue()
+
+            def relieve(event: zmux.PressureEvent) -> None:
+                changes.put_nowait(event)
+                if event.pressure:
+                    budget.set_limit(None)
+
+            budget.on_pressure(relieve)
+            try:
+                funded = budget.used()
+                budget.set_limit(funded)
+                assert await changes.get() == zmux.PressureEvent(
+                    1, True, funded, funded
+                )
+                assert await changes.get() == zmux.PressureEvent(2, False, funded, None)
+                assert not budget.pressure()
+            finally:
+                budget.on_pressure(None)
+
+
+async def test_pressure_hook_fits_at_zero_but_listener_queue_needs_funding() -> None:
+    budget = zmux.MemoryBudget(0)
+    budget.on_pressure(lambda event: None)
+    try:
+        assert budget.used() == 0
+        config = zmux.ListenerConfig(
+            memory_budget=budget, logger=logging.getLogger(__name__)
+        )
+        with pytest.raises(zmux.MemoryBudgetError) as denied:
+            zmux.Listener(listener_config=config)
+        assert denied.value.permanent
+        assert budget.snapshot().committed == 0
+    finally:
+        budget.on_pressure(None)
+
+
+async def test_memory_budget_pressure_snapshots() -> None:
+    budget = zmux.MemoryBudget(None)
+    loop = asyncio.get_running_loop()
+    snapshots: list[zmux.PressureEvent] = []
+    entered, release, done = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def observe(event: zmux.PressureEvent) -> None:
+        assert asyncio.get_running_loop() is loop
+        if event.sequence == 1:
+            entered.set()
+            await release.wait()
+        snapshots.append(event)
+        if not event.pressure:
+            done.set()
+
+    budget.on_pressure(observe)
+    try:
+        async with asyncio.timeout(WATCHDOG):
+            used = budget.used()
+            budget.set_limit(used)
+            await entered.wait()
+            first = budget.snapshot()
+            assert first.pressure and first.sequence == 1
+            for _ in range(8):
+                budget.set_limit(None)
+                budget.set_limit(used)
+            budget.set_limit(None)
+            last = budget.snapshot()
+            assert not last.pressure and last.sequence == 18
+            assert last.pressure_coalesced == 16
+            assert first.pressure and first.sequence == 1
+            release.set()
+            await done.wait()
+            assert snapshots == [
+                zmux.PressureEvent(1, True, used, used),
+                zmux.PressureEvent(18, False, used, None),
+            ]
+    finally:
+        release.set()
+        budget.on_pressure(None)
+
+
 async def test_connect_memory_budget_error() -> None:
     carrier, other = zmux.adapter.pipe_pair()
     with pytest.raises(zmux.MemoryBudgetError) as denied:
-        await zmux.Session.connect(carrier, config=zmux.Config(memory_budget=1))
+        await zmux.Session.connect(
+            carrier, config=zmux.Config(memory_budget=zmux.MemoryBudget(1))
+        )
     assert denied.value.kind is zmux.ErrorKind.MEMORY_BUDGET
     assert await other.read() == b""
 
@@ -481,6 +597,8 @@ async def test_datagram_queue_sizes() -> None:
         assert await asyncio.wait_for(s.read_datagram(), 5) == b"\x01"
         assert await asyncio.wait_for(s.read_datagram(), 5) == b"\x02"
         assert s.stats().datagrams_dropped_recv == 1
+        assert s.datagram_stats().receive_drops.queue_overflow == 1
+        assert s.datagram_stats().drops.queue_overflow == 0
     with pytest.raises(ValueError):
         async with pair(
             client=zmux.Config(enable_datagrams=True, datagram_send_queue=0)
@@ -570,7 +688,8 @@ async def test_quality_band_every_change_reports_every_change() -> None:
         )
         s = await accept
         try:
-            await c.ping()
+            assert (await c.ping(), c.pipe_stats()[0].latest_rtt) == (0, 0)
+            assert c.stats().latest_rtt == c.stats().min_rtt == 0.0
             c.quality_band = zmux.QualityBand(rate_ratio=1.0, min_interval=None)
             send, _ = await c.open_bi()
             await send.flush()
@@ -811,7 +930,7 @@ async def test_stream_credit_maximum_and_datagram_stream_bytes() -> None:
     assert zmux.MAX_STREAM_CREDIT == 1 << 60
     assert zmux.DatagramConfig().stream_receive_bytes == 512 * 1024
     big = zmux.Config(
-        memory_budget=None,
+        memory_budget=zmux.MemoryBudget(None),
         max_incoming_streams=zmux.MAX_STREAM_CREDIT,
         max_incoming_uni_streams=zmux.MAX_STREAM_CREDIT,
         enable_datagrams=True,
@@ -877,6 +996,9 @@ async def test_the_stream_datagram_queue_is_bounded_by_its_bytes() -> None:
                 return recv.stats().datagrams_received == count
 
             await until(server, delivered)
+        assert server.datagram_stats().receive_drops.queue_overflow == 6
+        assert recv.stats().datagrams_dropped_recv == 6
+        assert recv.stats().datagrams_expired_recv == 0
         # The queue can hold only the last two 1500-byte datagrams.
         got = [await recv.read_datagram(), await recv.read_datagram()]
         assert [body for _, body in got] == [bytes([i]) * 1500 for i in (6, 7)]
@@ -1090,7 +1212,9 @@ def test_record_policy_and_budget_are_data() -> None:
         zmux.Config(record_policy=zmux.RecordPolicy(by_label={"x": "nonsense"}))
     zmux.Config(
         record_policy=zmux.RecordPolicy(secure="bound", by_label={"lan": "trusted"}),
-        shaping_budget=zmux.shaping.ShapingBudget(no_injection=True),
+        shaping_budget=dataclasses.replace(
+            zmux.shaping.ShapingBudget.lightweight(), no_injection=True
+        ),
     )
 
 
