@@ -131,7 +131,10 @@ async def test_receive_quality_fields_map_from_rust() -> None:
         stats, start, end = _zmux._path_samples(client)
     quality = stats.receive_quality
     assert quality is not None
-    valid_until = end + 60
+    assert quality.rtt is not None
+    # The native end converts integer nanoseconds; the sum here rounds.
+    assert quality.rtt.valid_until == pytest.approx(end + 60)
+    valid_until = quality.rtt.valid_until
     assert quality.rtt == zmux.QualityObservation(
         zmux.QualitySource.LOCAL, end, valid_until, 0.02
     )
