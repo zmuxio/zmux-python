@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 import zmux
+from scripted_peer import ScriptedPeer, pipe_ack, transport_parameters
 from support import WATCHDOG, Tls, connected_carriers
 
 PSK = bytes(32)
@@ -142,18 +143,21 @@ async def test_pipe_attached_can_wait_for_the_first_rtt_without_blocking() -> No
         asyncio.timeout(WATCHDOG),
         zmux.Listener(listener_config=config) as listener,
     ):
-        client, handling = await publish(listener)
-        assert isinstance(client, zmux.Session)
-        async with client, await listener.accept() as server:
-            await handling
+        # A live peer can acknowledge the bootstrap before accept() returns.
+        # Hold back all PIPE_ACKs until the attachment callback has run.
+        carrier, end = zmux.adapter.pipe_pair()
+        peer = ScriptedPeer(end)
+        await peer.send(transport_parameters())
+        await listener.handle_pipe(carrier)
+        async with await listener.accept() as server:
             waiting = await first_rtt.get()
-            assert not waiting.done()
-            # The server sends and the client acknowledges.
             send, _ = await server.open_bi()
             await send.write(b"sample")
-            _, incoming = await client.accept_bi()
-            await incoming.read_exact(6)
+            await peer.record_with(b"sample")
+            assert not waiting.done()
+            await peer.send(pipe_ack(peer.received))
             await waiting
+            await end.write(b"")
 
 
 async def test_a_failing_pipe_attached_callback_leaves_the_session_alone(
