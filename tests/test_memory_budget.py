@@ -143,7 +143,10 @@ async def test_pressure_cycle_and_unregister() -> None:
     assert ref() is None
 
 
-def test_closed_loop_releases_hook() -> None:
+@pytest.mark.parametrize("without_reader", [False, True])
+def test_closed_loop_releases_hook(
+    monkeypatch: pytest.MonkeyPatch, without_reader: bool
+) -> None:
     budget = zmux.MemoryBudget(None)
 
     async def register() -> weakref.ReferenceType[Any]:
@@ -155,7 +158,14 @@ def test_closed_loop_releases_hook() -> None:
 
     with asyncio.Runner() as runner:
         loop = runner.get_loop()
+        if without_reader:
+            # Exercise the Proactor fallback even on selector platforms.
+            monkeypatch.setattr(
+                loop, "add_reader", asyncio.AbstractEventLoop.add_reader.__get__(loop)
+            )
+        close = loop.close
         ref = runner.run(register())
+        assert loop.close == close
         assert ref() is not None
     assert loop.is_closed()
     gc.collect()

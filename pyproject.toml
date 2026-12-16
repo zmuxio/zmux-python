@@ -23,9 +23,9 @@ classifiers = [
 
 [dependency-groups]
 build = ["maturin>=1.16.0,<2"]
-test = ["pytest>=9.2.0", "pytest-asyncio>=1.5.0", "hypothesis>=6.170.28"]
+test = ["pytest>=9.2.0", "pytest-asyncio>=1.5.0", "hypothesis>=6.177.0"]
 test-tls = ["cryptography>=51.0.1"]
-lint = ["mypy>=2.4.1", "ruff==0.17.6"]
+lint = ["mypy>=2.5.0", "ruff==0.17.7"]
 
 [project.urls]
 Repository = "https://github.com/zmuxio/zmux-python"

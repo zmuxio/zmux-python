@@ -29,7 +29,7 @@ use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::{PyBaseException, PyNotImplementedError, PyRuntimeError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBytes, PyCFunction, PyWeakrefReference};
+use pyo3::types::{PyBytes, PyWeakrefReference};
 use pyo3::{PyErrArguments, intern};
 use tokio::sync::oneshot;
 
@@ -414,18 +414,20 @@ fn new_queue(lp: &Bound<'_, PyAny>) -> PyResult<Arc<Queue>> {
                 armed: AtomicBool::new(false),
                 wake: Wake::Thread(PyWeakrefReference::new(lp)?.unbind()),
             });
-            // With no persistent reader to drop, closing an idle loop
-            // must explicitly close its queue and release its recipients.
-            let queue = Arc::downgrade(&q);
-            let close_queue = PyCFunction::new_closure(py, None, None, move |_, _| {
-                if let Some(queue) = queue.upgrade() {
-                    queue.close();
-                }
-                Ok::<(), PyErr>(())
-            })?;
-            drive(py)?
-                .getattr("close_with_queue")?
-                .call1((lp, close_queue))?;
+            // Proactor has no persistent reader. Keep one unrun Drain in
+            // the loop's timer queue: close() discards pending callbacks,
+            // even on an idle loop still held by its owner. No periodic
+            // wakeups, strong loop reference or caller context are needed.
+            let kw = pyo3::types::PyDict::new(py);
+            kw.set_item(
+                "context",
+                py.import("contextvars")?.call_method0("Context")?,
+            )?;
+            lp.call_method(
+                "call_at",
+                (f64::INFINITY, Drain::new(q.clone(), false)),
+                Some(&kw),
+            )?;
             Ok(q)
         }
         Err(e) => Err(e),
@@ -796,21 +798,8 @@ async def drive_on_loop(operation, loop, context):
     finally:
         operation.close()
 
-def close_with_queue(loop, close_queue):
-    close = loop.close
-
-    def wrapped():
-        try:
-            close()
-        finally:
-            if loop.is_closed():
-                close_queue()
-
-    loop.close = wrapped
-
 drive.setup_future = SetupFuture
 drive.on_loop = drive_on_loop
-drive.close_with_queue = close_with_queue
 ";
             let m = PyModule::from_code(py, code, c"zmux_drive", c"zmux_drive")?;
             Ok::<_, PyErr>(m.getattr("drive")?.unbind())

@@ -1,5 +1,7 @@
 /target
 *.so
+/python/zmux/_zmux*.pyd
+/python/zmux/_zmux.pdb
 __pycache__/
 .venv/
 *.egg-info/
