@@ -77,10 +77,10 @@ async def scripted(
 
 
 async def end_session(s: Scripted) -> None:
-    """Aborts the session and lets its close finish: the bounded flush of the
-    close runs on the manual clock, and the peer reads what it wrote."""
+    """Half-close the scripted peer so close never depends on when
+    the background task arms its linger timer on the manual clock."""
     s.session.abort(0)
-    s.clock.advance(60)
+    await s.peer.end.write(b"")
     await asyncio.gather(s.session.wait_closed(), s.peer.drain())
 
 
