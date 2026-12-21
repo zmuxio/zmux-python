@@ -23,7 +23,9 @@ async def test_preamble_priority() -> None:
     async with zmux.Listener() as listener:
         addr = await listener.serve_tcp("127.0.0.1", 0)
         async with (
-            await zmux.Session.connect(await zmux.dial_tcp(*addr)) as c,
+            await zmux.Session.start(
+                await zmux.dial_tcp(*addr), role=zmux.Role.CLIENT
+            ) as c,
             await listener.accept() as s,
         ):
             send, recv = await c.open_bi(peer_priority=zmux.Priority(2, True))
@@ -78,7 +80,8 @@ async def test_fallback_on_peek_timeout() -> None:
     async with (
         asyncio.timeout(WATCHDOG),
         zmux.Listener(
-            config=zmux.Config(clock_domain=clock.domain), listener_config=config
+            config=zmux.Config(runtime=zmux.RuntimeConfig(clock_domain=clock.domain)),
+            listener_config=config,
         ) as listener,
         asyncio.TaskGroup() as tasks,
     ):
@@ -99,10 +102,10 @@ async def test_http_split_pair_field() -> None:
         pipe = await zmux.dial_split(*addr, pair_field="X-Pair")
         async with (
             asyncio.timeout(5),
-            await zmux.Session.connect(pipe) as c,
+            await zmux.Session.start(pipe, role=zmux.Role.CLIENT) as c,
             await listener.accept() as s,
         ):
-            assert c.is_established and s.is_established
+            assert c.info.is_established and s.info.is_established
     with pytest.raises(ValueError):
         await zmux.dial_split("127.0.0.1", 1, pair_field="bad name")
 
@@ -117,17 +120,19 @@ async def test_websocket_without_subprotocol() -> None:
         )
         async with (
             asyncio.timeout(5),
-            await zmux.Session.connect(pipe) as c,
+            await zmux.Session.start(pipe, role=zmux.Role.CLIENT) as c,
             await listener.accept() as s,
         ):
-            assert c.is_established and s.is_established
+            assert c.info.is_established and s.info.is_established
 
 
 async def test_stream_pair_reader_and_writer() -> None:
     async with zmux.Listener() as listener:
         addr = await listener.serve_tcp("127.0.0.1", 0)
         async with (
-            await zmux.Session.connect(await zmux.dial_tcp(*addr)) as c,
+            await zmux.Session.start(
+                await zmux.dial_tcp(*addr), role=zmux.Role.CLIENT
+            ) as c,
             await listener.accept() as s,
         ):
             reader, writer = await c.open_stream_pair(info=b"pair")
@@ -159,7 +164,9 @@ async def test_stream_pair_writer_raises_the_first_send_error() -> None:
     async with asyncio.timeout(WATCHDOG), zmux.Listener() as listener:
         addr = await listener.serve_tcp("127.0.0.1", 0)
         async with (
-            await zmux.Session.connect(await zmux.dial_tcp(*addr)) as c,
+            await zmux.Session.start(
+                await zmux.dial_tcp(*addr), role=zmux.Role.CLIENT
+            ) as c,
             await listener.accept() as s,
         ):
             _reader, writer = await c.open_stream_pair()
@@ -184,7 +191,9 @@ async def test_stream_pair_writer_abort() -> None:
     async with zmux.Listener() as listener:
         addr = await listener.serve_tcp("127.0.0.1", 0)
         async with (
-            await zmux.Session.connect(await zmux.dial_tcp(*addr)) as c,
+            await zmux.Session.start(
+                await zmux.dial_tcp(*addr), role=zmux.Role.CLIENT
+            ) as c,
             await listener.accept(),
         ):
             # Aborted before any write: closing, and wait_closed returns.

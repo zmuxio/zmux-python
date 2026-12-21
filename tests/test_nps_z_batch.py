@@ -21,7 +21,7 @@ KIND = "raw"
 
 
 def observe(
-    cache: zmux.CarrierCache, keys: str, wall: zmux.WallClock | None = None
+    cache: zmux.control.CarrierCache, keys: str, wall: zmux.WallClock | None = None
 ) -> None:
     for i, key in enumerate(keys):
         if wall is not None:
@@ -30,32 +30,34 @@ def observe(
         assert cache.report(source, sequence=1, outcome="usable")
 
 
-def resident(cache: zmux.CarrierCache) -> list[str]:
+def resident(cache: zmux.control.CarrierCache) -> list[str]:
     return sorted(e["key"] for e in json.loads(cache.export())["entries"])
 
 
 def test_cache_bound_defaults_and_configuration() -> None:
-    assert zmux.DEFAULT_CARRIER_CACHE_ENTRIES == 4096
-    assert zmux.DEFAULT_CARRIER_CACHE_IMPORT_ENTRIES == 65536
-    assert zmux.DEFAULT_CARRIER_CACHE_IMPORT_BYTES == 16 << 20
-    assert zmux.CarrierCache().stats() == zmux.CarrierCacheStats(0, 0, 0, 0)
+    assert zmux.control.DEFAULT_CARRIER_CACHE_ENTRIES == 4096
+    assert zmux.control.DEFAULT_CARRIER_CACHE_IMPORT_ENTRIES == 65536
+    assert zmux.control.DEFAULT_CARRIER_CACHE_IMPORT_BYTES == 16 << 20
+    assert zmux.control.CarrierCache().stats() == zmux.control.CarrierCacheStats(
+        0, 0, 0, 0
+    )
     for bad in (0, -1):
         with pytest.raises(ValueError, match="max_entries"):
-            zmux.CarrierCache(max_entries=bad)
-    unlimited = zmux.CarrierCache(max_entries=None)
+            zmux.control.CarrierCache(max_entries=bad)
+    unlimited = zmux.control.CarrierCache(max_entries=None)
     observe(unlimited, "abcdefghij" * 1)
     assert unlimited.stats().entries == 10 and unlimited.stats().evictions == 0
 
 
 def test_cache_evicts_the_least_recently_used_entry() -> None:
-    cache = zmux.CarrierCache(max_entries=3)
+    cache = zmux.control.CarrierCache(max_entries=3)
     observe(cache, "ABCD")
-    assert cache.stats() == zmux.CarrierCacheStats(3, 0, 1, 0)
+    assert cache.stats() == zmux.control.CarrierCacheStats(3, 0, 1, 0)
     assert resident(cache) == ["B", "C", "D"]
 
 
 def test_scoring_is_a_use_but_never_creates_an_entry() -> None:
-    cache = zmux.CarrierCache(max_entries=3)
+    cache = zmux.control.CarrierCache(max_entries=3)
     observe(cache, "ABC")
     cache.score("A", kind=KIND)
     cache.score("missing", kind=KIND)
@@ -65,7 +67,7 @@ def test_scoring_is_a_use_but_never_creates_an_entry() -> None:
 
 
 def test_metrics_and_export_are_not_uses() -> None:
-    cache = zmux.CarrierCache(max_entries=3)
+    cache = zmux.control.CarrierCache(max_entries=3)
     observe(cache, "ABC")
     cache.retry_metrics("A", kind=KIND)
     cache.export()
@@ -75,54 +77,58 @@ def test_metrics_and_export_are_not_uses() -> None:
 
 def test_import_keeps_the_newest_evidence_and_never_evicts_local_entries() -> None:
     wall = zmux.WallClock(0)
-    source = zmux.CarrierCache(wall_clock=wall)
+    source = zmux.control.CarrierCache(wall_clock=wall)
     observe(source, "ABCDE", wall)
     snapshot = source.export()
 
-    target = zmux.CarrierCache(max_entries=3, wall_clock=wall)
+    target = zmux.control.CarrierCache(max_entries=3, wall_clock=wall)
     wall.set(10_000_000_000)
     target.import_snapshot(snapshot)
     assert target.stats().import_truncated == 2
     assert resident(target) == ["C", "D", "E"]
 
-    local = zmux.CarrierCache(max_entries=3, wall_clock=wall)
+    local = zmux.control.CarrierCache(max_entries=3, wall_clock=wall)
     observe(local, "XYZ", wall)
     wall.set(10_000_000_000)
     local.import_snapshot(snapshot)
     assert resident(local) == ["X", "Y", "Z"]
-    assert local.stats() == zmux.CarrierCacheStats(3, 0, 0, 5)
+    assert local.stats() == zmux.control.CarrierCacheStats(3, 0, 0, 5)
 
 
 def test_import_is_bounded_in_rows_and_bytes() -> None:
-    source = zmux.CarrierCache()
+    source = zmux.control.CarrierCache()
     observe(source, "ABC")
     snapshot = source.export()
 
-    rows = zmux.CarrierCache(import_limit=2)
-    with pytest.raises(zmux.CarrierCacheLimitError):
+    rows = zmux.control.CarrierCache(import_limit=2)
+    with pytest.raises(zmux.control.CarrierCacheLimitError):
         rows.import_snapshot(snapshot)
     assert rows.stats().entries == 0
-    zmux.CarrierCache(import_limit=3).import_snapshot(snapshot)
-    zmux.CarrierCache(import_limit=None).import_snapshot(snapshot)
+    zmux.control.CarrierCache(import_limit=3).import_snapshot(snapshot)
+    zmux.control.CarrierCache(import_limit=None).import_snapshot(snapshot)
 
-    size = zmux.CarrierCache(import_byte_limit=len(snapshot) - 1)
-    with pytest.raises(zmux.CarrierCacheLimitError):
+    size = zmux.control.CarrierCache(import_byte_limit=len(snapshot) - 1)
+    with pytest.raises(zmux.control.CarrierCacheLimitError):
         size.import_snapshot(snapshot)
     assert size.stats().entries == 0
-    exact = zmux.CarrierCache(import_byte_limit=len(snapshot))
+    exact = zmux.control.CarrierCache(import_byte_limit=len(snapshot))
     exact.import_snapshot(snapshot)
     assert exact.stats().entries == 3
-    assert issubclass(zmux.CarrierCacheLimitError, zmux.CarrierCacheError)
+    assert issubclass(
+        zmux.control.CarrierCacheLimitError, zmux.control.CarrierCacheError
+    )
 
 
 # ---- Z2: activation hook and inbound Join report ------------------------------------------------
 
-POLICY = zmux.SessionPolicy(limits=zmux.CapacityLimits(steady_attachments=8))
-AUTH = zmux.PipeAuth.psk(b"k" * 32).with_end_to_end()
+AUTH = zmux.PipeAuth(psk=b"k" * 32, end_to_end=True)
 
 
 def pooled(**hooks: Any) -> zmux.Config:
-    return zmux.Config(session_policy=POLICY, pipe_auth=AUTH, **hooks)
+    return zmux.Config(
+        hooks=zmux.Hooks(**hooks),
+        multipath=zmux.MultipathConfig(pipe_auth=AUTH, steady_attachments=8),
+    )
 
 
 @asynccontextmanager
@@ -133,7 +139,9 @@ async def multipath(
         addr = await listener.serve_tcp("127.0.0.1", 0)
         async with asyncio.timeout(20):
             pipe = await zmux.dial_tcp(*addr)
-            async with await zmux.Session.connect(pipe, config=client or pooled()) as c:
+            async with await zmux.Session.start(
+                pipe, role=zmux.Role.CLIENT, config=client or pooled()
+            ) as c:
                 s = await listener.accept()
                 yield c, s, addr
 
@@ -228,8 +236,13 @@ async def test_before_active_cancel_fires_when_the_session_ends() -> None:
 
 
 def test_before_active_timeout_configuration() -> None:
-    assert zmux.Config().before_active_timeout == 10.0
-    assert zmux.Config(before_active_timeout=None).before_active_timeout is None
+    assert zmux.Config().hooks.before_active_timeout == 10.0
+    assert (
+        zmux.Config(
+            hooks=zmux.Hooks(before_active_timeout=None)
+        ).hooks.before_active_timeout
+        is None
+    )
 
 
 # ---- Z3: bounded packet streams -----------------------------------------------------------------
@@ -269,7 +282,7 @@ async def test_try_send_is_bounded_ordered_and_counted() -> None:
 
         # Counter scopes: capsule drops are the session's capsule counters,
         # never its datagram drops.
-        ds = c.datagram_stats()
+        ds = c.observation.datagram_stats()
         assert ds.capsules_sent == after.sent_capsules
         assert ds.capsule_bytes_sent == after.sent_capsules * len(BIG)
         assert ds.capsules_dropped_send.queue_overflow == after.dropped_overflow
@@ -286,7 +299,7 @@ async def test_try_send_of_datagrams_and_evictions_count_in_both_scopes() -> Non
         a = await c.open_packet_stream()
         forms = [a.try_send(b"d" * 12_000, context=i) for i in range(20)]
         assert set(forms) == {Sent.DATAGRAM}
-        st, ds = a.stats(), c.datagram_stats()
+        st, ds = a.stats(), c.observation.datagram_stats()
         assert st.sent_datagrams == 20
         assert st.dropped_overflow == ds.drops.queue_overflow
         assert ds.capsules_dropped_send.queue_overflow == 0
@@ -489,7 +502,7 @@ async def test_hold_and_release_are_seen_by_both_ends() -> None:
         pipe = await client.add_pipe(await zmux.dial_tcp(*addr))
         await pipe.wait_attached()
         assert (pstats(pipe).held, pstats(pipe).held_by) == (False, frozenset())
-        pipe.set_hold(True)
+        pipe.update(hold=True)
         event = await next_hold(client)
         assert (event.pipe, event.held, event.held_by) == (
             pipe.id,
@@ -503,16 +516,16 @@ async def test_hold_and_release_are_seen_by_both_ends() -> None:
             True,
             frozenset({"peer"}),
         )
-        far = server.pipe_stats()[-1]
+        far = server.observation.pipe_stats()[-1]
         assert far.pipe == pipe.id and far.held and far.held_by == {"peer"}
-        assert [m.held for m in client.members()][-1] == (pipe.id,)
-        assert client.capacity().held_attachments == 1
-        pipe.set_hold(True)  # repeating the value changes nothing
-        pipe.set_hold(False)
+        assert [m.held for m in client.membership.capacity().members][-1] == (pipe.id,)
+        assert client.membership.capacity().held_attachments == 1
+        pipe.update(hold=True)  # repeating the value changes nothing
+        pipe.update(hold=False)
         released = await next_hold(client)
         assert (released.held, released.held_by) == (False, frozenset())
         assert (await next_hold(server)).held is False
-        assert client.capacity().held_attachments == 0
+        assert client.membership.capacity().held_attachments == 0
         assert server.stats().held_arrivals >= 0
 
 
@@ -520,17 +533,17 @@ async def test_the_peer_cannot_release_a_hold_it_did_not_set() -> None:
     async with multipath() as (client, server, addr):
         pipe = await client.add_pipe(await zmux.dial_tcp(*addr))
         await pipe.wait_attached()
-        pipe.set_hold(True)
+        pipe.update(hold=True)
         assert (await next_hold(client)).held_by == frozenset({"local"})
         assert (await next_hold(server)).held_by == frozenset({"peer"})
         far = next(p for p in server.pipes() if p.id == pipe.id)
-        far.set_hold(False)
+        far.update(hold=False)
         assert pstats(far).held_by == frozenset({"peer"})
-        far.set_hold(True)
+        far.update(hold=True)
         both = await next_hold(server)
         assert both.held_by == frozenset({"local", "peer"})
         assert (await next_hold(client)).held_by == frozenset({"local", "peer"})
-        far.set_hold(False)
+        far.update(hold=False)
         assert (await next_hold(server)).held_by == frozenset({"peer"})
         assert (await next_hold(client)).held_by == frozenset({"local"})
         assert pstats(pipe).held_by == frozenset({"local"})
@@ -545,8 +558,8 @@ async def test_a_change_adding_a_held_member_commits() -> None:
         assert pipe.options.hold is True
         assert pstats(pipe).held_by == frozenset({"local"})
         assert (await next_hold(server)).held_by == frozenset({"peer"})
-        assert client.capacity().held_attachments == 1
-        assert [m.held for m in client.members()][-1] == (pipe.id,)
+        assert client.membership.capacity().held_attachments == 1
+        assert [m.held for m in client.membership.capacity().members][-1] == (pipe.id,)
         # The first pipe keeps serving; the held one carries no data.
         before = pstats(pipe).bytes_sent
         body = b"payload" * 30_000
@@ -562,7 +575,7 @@ async def test_a_change_adding_a_held_member_commits() -> None:
         far_pipe = next(p for p in server.pipes() if p.id == pipe.id)
         far_stats = pstats(far_pipe)
         assert far_stats.held_by == frozenset({"peer"})
-        pipe.set_hold(False)
+        pipe.update(hold=False)
         assert (await next_hold(server)).held is False
         assert not pstats(pipe).held
 
@@ -571,7 +584,7 @@ async def test_hold_without_multipath_is_not_negotiated() -> None:
     async with tcp_pair() as (client, _server, _l):
         pipe = client.pipes()[0]
         with pytest.raises(zmux.NotNegotiatedError):
-            pipe.set_hold(True)
+            pipe.update(hold=True)
         assert pstats(pipe).held is False
 
 
@@ -586,7 +599,7 @@ async def test_window_growth_leaves_the_next_local_stream_funded() -> None:
         max_incoming_streams=8,
         max_incoming_uni_streams=4,
     )
-    async with tcp_pair(config, config) as (c, s, _l):
+    async with tcp_pair(config, config.replace(memory_budget=None)) as (c, s, _l):
         a = await c.open_bi()
         await a.send.flush()
         b = await s.accept_bi()

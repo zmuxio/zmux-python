@@ -116,6 +116,11 @@ fn types(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
 
 fn session_err(e: zmux::SessionError) -> PyErr {
     use zmux::SessionError as E;
+    if let E::WithDrainIncomplete(cause) = e {
+        return rt::decorate(session_err(*cause), |py, v| {
+            let _ = v.setattr("__cause__", session_err(E::DrainIncomplete).into_value(py));
+        });
+    }
     let (code, reason, remote) = match &e {
         E::ApplicationClosed {
             code,
@@ -141,6 +146,7 @@ fn session_err(e: zmux::SessionError) -> PyErr {
         _ => None,
     };
     let err = match &e {
+        E::DrainIncomplete => raise("DrainIncompleteError", &e, false, None),
         E::ApplicationClosed { .. } => raise("ApplicationClosedError", &e, r, code),
         E::TransportClosed {
             code: zmux::TransportErrorCode::CONNECTION_REFUSED,
@@ -395,7 +401,10 @@ fn io_err(e: std::io::Error) -> PyErr {
         zmux::OpenError => open_err,
         zmux::DatagramError => datagram_err,
     );
-    raise_kind("ConnectError", e.to_string(), "Io", false, None)
+    let err = raise_kind("ConnectError", e.to_string(), "Io", false, None);
+    rt::decorate(err, move |py, v| {
+        let _ = v.setattr("__cause__", PyErr::from(e).into_value(py));
+    })
 }
 
 fn busy() -> PyErr {
@@ -470,10 +479,19 @@ fn field_wire_timeout(name: &str, v: &Bound<'_, PyAny>) -> PyResult<Option<Durat
     let value: f64 = v.extract()?;
     if (0.0..0.001).contains(&value) {
         return Err(PyValueError::new_err(format!(
-            "{name} is at least 0.001 s; None turns it off"
+            "{name}={value}: set at least 0.001 s or use None to turn it off"
         )));
     }
     seconds(name, value).map(Some)
+}
+
+fn safe_count(v: &Bound<'_, PyAny>) -> String {
+    if v.is_exact_instance_of::<pyo3::types::PyInt>()
+        && let Ok(i) = v.extract::<i128>()
+    {
+        return i.to_string();
+    }
+    "<invalid>".into()
 }
 
 /// A count of the field `name`.
@@ -481,9 +499,13 @@ fn field_count<T: for<'a, 'py> FromPyObject<'a, 'py>>(
     name: &str,
     v: &Bound<'_, PyAny>,
 ) -> PyResult<T> {
-    required(name, v)?
-        .extract()
-        .map_err(|_| PyValueError::new_err(format!("{name} is a non-negative integer")))
+    required(name, v)?.extract().map_err(|_| {
+        PyValueError::new_err(format!(
+            "{name}={}: set a non-negative integer in range for {}",
+            safe_count(v),
+            std::any::type_name::<T>()
+        ))
+    })
 }
 
 /// A cap: `zmux.AUTO` is auto, a value fixes it.
@@ -699,14 +721,16 @@ fn hook_loop(py: Python<'_>, owner: &str, what: &str) -> PyResult<rt::LoopRef> {
 /// `lp`'s loop; falsy or an exception refuses it.
 fn authorize_join(f: Py<PyAny>, lp: rt::LoopRef) -> zmux::AuthorizeJoin {
     let f = Arc::new(f);
-    zmux::AuthorizeJoin::new_async(move |pipe| {
+    let owner = f.clone();
+    let auth = zmux::AuthorizeJoin::new_async(move |pipe| {
         lp.decide(
             &f,
             move |f| f.call1((host::join_authorization(f.py(), pipe)?,)),
             |v| v.is_truthy(),
             || false,
         )
-    })
+    });
+    zmux::__private::with_authorizer_owner(auth, owner)
 }
 
 /// `allow_connection_window_increase(increase)`, on `lp`'s loop: falsy or
@@ -720,28 +744,15 @@ fn window_increase(f: Py<PyAny>, lp: rt::LoopRef) -> zmux::WindowIncrease {
 
 /// The join credentials of a `zmux.PipeAuth`.
 fn pipe_auth(v: &Bound<'_, PyAny>) -> PyResult<zmux::PipeAuth> {
-    let exporter: bool = v.getattr("_exporter")?.extract()?;
-    let end_to_end: bool = v.getattr("_end_to_end")?.extract()?;
-    let psk: Option<Vec<u8>> = v.getattr("_psk")?.extract()?;
-    let deferred: bool = v.getattr("_deferred")?.extract()?;
-    let base = if exporter {
-        zmux::PipeAuth::exporter()
-    } else {
-        zmux::PipeAuth::none()
-    };
-    let base = if end_to_end {
-        base.with_end_to_end()
-    } else {
-        base
-    };
-    let base = match psk {
-        Some(k) => base.with_psk(k),
-        None => base,
-    };
-    Ok(if deferred {
-        base.with_deferred_psk()
-    } else {
-        base
+    let exporter: bool = v.getattr("exporter")?.extract()?;
+    let end_to_end: bool = v.getattr("end_to_end")?.extract()?;
+    let psk: Option<Vec<u8>> = v.getattr("psk")?.extract()?;
+    let deferred: bool = v.getattr("deferred_psk")?.extract()?;
+    Ok(zmux::PipeAuth {
+        exporter,
+        end_to_end,
+        psk: psk.map(zmux::JoinSecret::new),
+        deferred_psk: deferred,
     })
 }
 
@@ -928,27 +939,30 @@ fn error_data() -> Vec<PyErr> {
 fn config_defaults(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     let c = zmux::Config::default();
     let d = PyDict::new(py);
-    d.set_item("handshake_timeout", dur(c.handshake_timeout))?;
-    d.set_item("join_timeout", c.join_timeout.as_secs_f64())?;
-    d.set_item("max_idle_timeout", dur(c.max_idle_timeout))?;
-    d.set_item("peer_quality", c.peer_quality)?;
-    d.set_item("queue_delay_window", c.queue_delay_window.as_secs_f64())?;
+    d.set_item("handshake_timeout", dur(c.timeouts.handshake_timeout))?;
+    d.set_item("join_timeout", c.timeouts.join_timeout.as_secs_f64())?;
+    d.set_item("max_idle_timeout", dur(c.timeouts.max_idle_timeout))?;
+    d.set_item("peer_quality", c.scheduling.peer_quality)?;
+    d.set_item(
+        "queue_delay_window",
+        c.scheduling.queue_delay_window.as_secs_f64(),
+    )?;
     d.set_item(
         "initial_stream_receive_window",
-        c.initial_stream_receive_window,
+        c.windows.initial_stream_receive_window,
     )?;
     d.set_item(
         "max_stream_receive_window",
-        cap_obj(py, c.max_stream_receive_window)?,
+        cap_obj(py, c.windows.max_stream_receive_window)?,
     )?;
-    d.set_item("latency_budget", c.latency_budget.as_secs_f64())?;
+    d.set_item("latency_budget", c.windows.latency_budget.as_secs_f64())?;
     d.set_item(
         "initial_connection_receive_window",
-        c.initial_connection_receive_window,
+        c.windows.initial_connection_receive_window,
     )?;
     d.set_item(
         "max_connection_receive_window",
-        cap_obj(py, c.max_connection_receive_window)?,
+        cap_obj(py, c.windows.max_connection_receive_window)?,
     )?;
     d.set_item("memory_budget", c.memory_budget.map(MemoryBudget::wrap))?;
     d.set_item("max_incoming_streams", c.max_incoming_streams)?;
@@ -960,42 +974,48 @@ fn config_defaults(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
         },
     )?;
     d.set_item("enable_datagrams", c.enable_datagrams)?;
-    d.set_item("datagram_send_queue", c.datagram_send_queue)?;
-    d.set_item("datagram_receive_queue", c.datagram_receive_queue)?;
-    d.set_item("datagram_stream_queue", c.datagram_stream_queue)?;
-    d.set_item("datagram_receive_bytes", c.datagram_receive_bytes)?;
-    d.set_item("datagram_send_bytes", c.datagram_send_bytes.get())?;
+    d.set_item("datagram_send_queue", c.datagram.send_queue)?;
+    d.set_item("datagram_receive_queue", c.datagram.receive_queue)?;
+    d.set_item("datagram_stream_queue", c.datagram.stream_queue)?;
+    d.set_item("datagram_receive_bytes", c.datagram.receive_bytes)?;
+    d.set_item("datagram_send_bytes", c.datagram.send_bytes.get())?;
     d.set_item("datagram", datagram::defaults(py)?)?;
-    d.set_item("datagram_queue_delay", dur(c.datagram_queue_delay))?;
-    d.set_item("before_active_timeout", dur(c.before_active_timeout))?;
-    d.set_item("send_buffer", c.send_buffer)?;
-    d.set_item("max_send_record", c.max_send_record)?;
-    d.set_item("max_lanes", c.max_lanes.get())?;
-    d.set_item("resume_timeout", dur(c.resume_timeout))?;
-    d.set_item("join_early_hello", c.join_early_hello)?;
-    d.set_item("scheduler", policy_name(&c.scheduler))?;
-    d.set_item("spread_chunk", c.spread_chunk)?;
-    d.set_item("probation", probation_obj(py, c.probation)?)?;
-    d.set_item("overflow_delay", c.overflow_delay.as_secs_f64())?;
+    d.set_item("datagram_queue_delay", dur(c.datagram.queue_delay))?;
+    d.set_item("before_active_timeout", dur(c.hooks.before_active_timeout))?;
+    d.set_item("send_buffer", c.windows.send_buffer)?;
+    d.set_item("max_send_record", c.windows.max_send_record)?;
+    d.set_item("max_lanes", c.multipath.max_lanes.get())?;
+    d.set_item("resume_timeout", dur(c.multipath.resume_timeout))?;
+    d.set_item("join_early_hello", c.multipath.join_early_hello)?;
+    d.set_item("scheduler", policy_name(&c.scheduling.scheduler))?;
+    d.set_item("spread_chunk", c.scheduling.spread_chunk)?;
+    d.set_item("probation", probation_obj(py, c.scheduling.probation)?)?;
+    d.set_item("overflow_delay", c.scheduling.overflow_delay.as_secs_f64())?;
     d.set_item(
         "redundancy",
-        match c.redundancy {
+        match c.scheduling.redundancy {
             zmux::Redundancy::Off => "off",
             _ => "urgent",
         },
     )?;
     d.set_item(
         "session_crypto",
-        (&c.session_crypto.suites, &c.session_crypto.groups),
+        (
+            &c.security.session_crypto.suites,
+            &c.security.session_crypto.groups,
+        ),
     )?;
-    d.set_item("epoch_policy", epoch_fields(c.epoch_policy))?;
+    d.set_item("epoch_policy", epoch_fields(c.security.epoch_policy))?;
     d.set_item(
         "manual_epoch_policy",
         epoch_fields(zmux::EpochPolicy::MANUAL),
     )?;
-    d.set_item("liveness", liveness_fields(py, &c.liveness)?)?;
-    d.set_item("carrier_early_data", c.early_data.carrier_early_data)?;
-    d.set_item("hold_first_flight", c.early_data.hold_first_flight)?;
+    d.set_item("liveness", liveness_fields(py, &c.scheduling.liveness)?)?;
+    d.set_item(
+        "carrier_early_data",
+        c.security.early_data.carrier_early_data,
+    )?;
+    d.set_item("hold_first_flight", c.security.early_data.hold_first_flight)?;
     // The built-in budget's delay bound and its window, the defaults of a
     // `ShapingBudget` and a `ShapingWindow`.
     let builtin = Budget::lightweight();
@@ -1016,9 +1036,18 @@ fn config_defaults(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
             builtin.max_added_delay.as_secs_f64(),
         ),
     )?;
+    d.set_item("steady_attachments", c.multipath.steady_attachments)?;
+    d.set_item("join_headroom", c.multipath.join_headroom)?;
+    d.set_item(
+        "local_carriers",
+        c.multipath.local_carriers.map(std::num::NonZeroUsize::get),
+    )?;
+    d.set_item("pending_peer_joins", c.multipath.pending_peer_joins.get())?;
+    d.set_item("recovery_burst", c.multipath.recovery_burst.get())?;
+    d.set_item("revision", c.multipath.revision)?;
     d.set_item(
         "stability_hold",
-        c.session_policy.stability.hold_for.as_secs_f64(),
+        c.multipath.stability.hold_for.as_secs_f64(),
     )?;
     Ok(d)
 }
@@ -1029,7 +1058,9 @@ fn limits_dict<'p>(py: Python<'p>, l: &zmux::ListenerLimits) -> PyResult<Bound<'
     d.set_item("max_pending", l.max_pending)?;
     d.set_item("max_pending_per_source", l.max_pending_per_source)?;
     d.set_item("max_suspended", l.max_suspended)?;
+    d.set_item("handshake_timeout", dur(l.handshake_timeout))?;
     d.set_item("first_record_timeout", l.first_record_timeout.as_secs_f64())?;
+    d.set_item("pending_join_timeout", l.pending_join_timeout.as_secs_f64())?;
     d.set_item(
         "session_receive_growth_limit",
         l.session_receive_growth_limit,
@@ -1047,7 +1078,6 @@ fn listener_defaults(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     let l = zmux::ListenerConfig::default();
     let d = limits_dict(py, &l.limits)?;
     d.set_item("memory_budget", l.memory_budget.map(MemoryBudget::wrap))?;
-    d.set_item("handshake_timeout", l.handshake_timeout.as_secs_f64())?;
     d.set_item("max_record_size", l.max_record_size)?;
     d.set_item("accept_sessions", l.accept_sessions)?;
     d.set_item("max_unaccepted", l.max_unaccepted)?;
@@ -1068,151 +1098,213 @@ impl Config {
         for (k, v) in fields.into_iter().flatten() {
             let k: String = k.extract()?;
             let v = &v;
-            match k.as_str() {
-                "handshake_timeout" => c.handshake_timeout = field_opt_secs(&k, v)?,
-                "join_timeout" => c.join_timeout = field_secs(&k, v)?,
-                "max_idle_timeout" => c.max_idle_timeout = field_wire_timeout(&k, v)?,
-                "rtt_evidence_validity" => c.rtt_evidence_validity = field_opt_secs(&k, v)?,
-                "min_rtt_evidence_validity" => c.min_rtt_evidence_validity = field_opt_secs(&k, v)?,
-                "peer_quality" => c.peer_quality = required(&k, v)?.extract()?,
-                "queue_delay_window" => c.queue_delay_window = field_secs(&k, v)?,
-                "peer_quality_max_age" => c.peer_quality_max_age = field_opt_secs(&k, v)?,
-                "liveness" => c.liveness = liveness(required(&k, v)?)?,
-                "initial_stream_receive_window" => {
-                    c.initial_stream_receive_window = field_count(&k, v)?;
-                }
-                "max_stream_receive_window" => c.max_stream_receive_window = field_cap(&k, v)?,
-                "latency_budget" => c.latency_budget = field_secs(&k, v)?,
-                "initial_connection_receive_window" => {
-                    c.initial_connection_receive_window = field_count(&k, v)?;
-                }
-                "max_connection_receive_window" => {
-                    c.max_connection_receive_window = field_cap(&k, v)?;
-                }
-                "memory_budget" => c.memory_budget = memory_budget(v)?,
-                "max_incoming_streams" => c.max_incoming_streams = field_count(&k, v)?,
-                "max_incoming_uni_streams" => {
-                    c.max_incoming_uni_streams = if is_setting(v, "STAGED")? {
-                        zmux::UniCredit::Staged
-                    } else {
-                        zmux::UniCredit::Limit(field_count(&k, v)?)
-                    };
-                }
-                "enable_datagrams" => c.enable_datagrams = required(&k, v)?.extract()?,
-                "datagram_send_queue" => c.datagram_send_queue = field_count(&k, v)?,
-                "datagram_receive_queue" => c.datagram_receive_queue = field_count(&k, v)?,
-                "datagram_stream_queue" => {
-                    c.datagram_stream_queue =
-                        optional(v).map(|v| field_count(&k, v)).transpose()?;
-                }
-                "datagram_receive_bytes" => c.datagram_receive_bytes = field_count(&k, v)?,
-                "datagram_send_bytes" => {
-                    c.datagram_send_bytes = std::num::NonZeroUsize::new(field_count(&k, v)?)
-                        .ok_or_else(|| {
-                            PyValueError::new_err("datagram_send_bytes must be positive")
-                        })?;
-                }
-                "datagram" => {
-                    c.datagram = optional(v).map(datagram::config).transpose()?.map(Arc::new);
-                }
-                "clock_domain" => {
-                    if let Some(v) = optional(v) {
-                        c.clock_domain = v.cast::<host::ClockDomain>()?.get().0.clone();
+            (|| -> PyResult<()> {
+                match k.as_str() {
+                    "timeouts.handshake_timeout" => {
+                        c.timeouts.handshake_timeout = field_opt_secs(&k, v)?;
                     }
-                }
-                "session_policy" => c.session_policy = control::policy_of(required(&k, v)?, &lp)?,
-                "accounting_tickets" => {
-                    if let Some(value) = optional(v) {
-                        accounting_tickets =
-                            Some(value.cast::<host::AccountingTickets>()?.get().0.clone());
+                    "timeouts.join_timeout" => c.timeouts.join_timeout = field_secs(&k, v)?,
+                    "timeouts.max_idle_timeout" => {
+                        c.timeouts.max_idle_timeout = field_wire_timeout(&k, v)?;
                     }
-                }
-                "accounting" => {
-                    let value = required(&k, v)?;
-                    c.accounting.enabled = value.getattr("enabled")?.extract()?;
-                    c.accounting.source_limit =
-                        field_count("source_limit", &value.getattr("source_limit")?)?;
-                    c.accounting.strict = value.getattr("strict")?.extract()?;
-                }
-                "datagram_queue_delay" => c.datagram_queue_delay = field_opt_secs(&k, v)?,
-                "send_buffer" => c.send_buffer = field_count(&k, v)?,
-                "max_send_record" => c.max_send_record = field_count(&k, v)?,
-                "max_lanes" => {
-                    c.max_lanes = std::num::NonZeroU64::new(field_count(&k, v)?)
-                        .ok_or_else(|| PyValueError::new_err("max_lanes is at least 1"))?;
-                }
-                "resume_timeout" => c.resume_timeout = field_wire_timeout(&k, v)?,
-                "join_early_hello" => {
-                    c.join_early_hello = if v.is_none() {
-                        None
-                    } else {
-                        Some(field_count(&k, v)?)
-                    };
-                }
-                "scheduler" => c.scheduler = policy(&required(&k, v)?.str()?.extract::<String>()?)?,
-                "spread_chunk" => c.spread_chunk = field_count(&k, v)?,
-                "probation" => c.probation = probation_of(&k, v)?,
-                "overflow_delay" => c.overflow_delay = field_secs(&k, v)?,
-                "redundancy" => {
-                    c.redundancy = match required(&k, v)?.str()?.extract::<String>()?.as_str() {
-                        "urgent" => zmux::Redundancy::Urgent,
-                        "off" => zmux::Redundancy::Off,
-                        r => {
-                            return Err(PyValueError::new_err(format!(
-                                "redundancy is \"urgent\" or \"off\", not {r:?}"
-                            )));
+                    "scheduling.rtt_evidence_validity" => {
+                        c.scheduling.rtt_evidence_validity = field_opt_secs(&k, v)?;
+                    }
+                    "scheduling.min_rtt_evidence_validity" => {
+                        c.scheduling.min_rtt_evidence_validity = field_opt_secs(&k, v)?;
+                    }
+                    "scheduling.peer_quality" => {
+                        c.scheduling.peer_quality = required(&k, v)?.extract()?;
+                    }
+                    "scheduling.queue_delay_window" => {
+                        c.scheduling.queue_delay_window = field_secs(&k, v)?;
+                    }
+                    "scheduling.peer_quality_max_age" => {
+                        c.scheduling.peer_quality_max_age = field_opt_secs(&k, v)?;
+                    }
+                    "scheduling.liveness" => c.scheduling.liveness = liveness(required(&k, v)?)?,
+                    "windows.initial_stream_receive_window" => {
+                        c.windows.initial_stream_receive_window = field_count(&k, v)?;
+                    }
+                    "windows.max_stream_receive_window" => {
+                        c.windows.max_stream_receive_window = field_cap(&k, v)?;
+                    }
+                    "windows.latency_budget" => c.windows.latency_budget = field_secs(&k, v)?,
+                    "windows.initial_connection_receive_window" => {
+                        c.windows.initial_connection_receive_window = field_count(&k, v)?;
+                    }
+                    "windows.max_connection_receive_window" => {
+                        c.windows.max_connection_receive_window = field_cap(&k, v)?;
+                    }
+                    "memory_budget" => c.memory_budget = memory_budget(v)?,
+                    "max_incoming_streams" => c.max_incoming_streams = field_count(&k, v)?,
+                    "max_incoming_uni_streams" => {
+                        c.max_incoming_uni_streams = if is_setting(v, "STAGED")? {
+                            zmux::UniCredit::Staged
+                        } else {
+                            zmux::UniCredit::Limit(field_count(&k, v)?)
+                        };
+                    }
+                    "enable_datagrams" => c.enable_datagrams = required(&k, v)?.extract()?,
+                    "datagram" => datagram::config(v, &mut c.datagram)?,
+                    "datagram.send_queue" => c.datagram.send_queue = field_count(&k, v)?,
+                    "datagram.receive_queue" => c.datagram.receive_queue = field_count(&k, v)?,
+                    "datagram.stream_queue" => {
+                        c.datagram.stream_queue =
+                            optional(v).map(|v| field_count(&k, v)).transpose()?;
+                    }
+                    "datagram.receive_bytes" => c.datagram.receive_bytes = field_count(&k, v)?,
+                    "datagram.send_bytes" => {
+                        c.datagram.send_bytes = std::num::NonZeroUsize::new(field_count(&k, v)?)
+                            .ok_or_else(|| {
+                                PyValueError::new_err("datagram.send_bytes must be positive")
+                            })?;
+                    }
+
+                    "runtime.clock_domain" => {
+                        if let Some(v) = optional(v) {
+                            c.runtime.clock_domain = v.cast::<host::ClockDomain>()?.get().0.clone();
                         }
-                    };
-                }
-                "session_crypto" => c.session_crypto = seal::session_crypto_of(required(&k, v)?)?,
-                "epoch_policy" => c.epoch_policy = epoch_policy(required(&k, v)?)?,
-                "carrier_early_data" => {
-                    c.early_data.carrier_early_data = required(&k, v)?.extract()?;
-                }
-                "hold_first_flight" => {
-                    c.early_data.hold_first_flight = required(&k, v)?.extract()?;
-                }
-                "shaping_limits" => {
-                    c.shaping_limits = optional(v)
-                        .map(shaping::limits_of)
-                        .transpose()?
-                        .map(Box::new);
-                }
-                "pipe_auth" => {
-                    if let Some(v) = optional(v) {
-                        c.pipe_auth = pipe_auth(v)?;
                     }
+                    "multipath" => {
+                        let p = control::policy_fields(required(&k, v)?, v, &lp)?;
+                        c.multipath.steady_attachments = p.limits.steady_attachments;
+                        c.multipath.join_headroom = p.limits.join_headroom;
+                        c.multipath.local_carriers = p.limits.local_carriers;
+                        c.multipath.pending_peer_joins = p.limits.pending_peer_joins;
+                        c.multipath.recovery_burst = p.limits.recovery_burst;
+                        c.multipath.revision = p.revision;
+                        c.multipath.stability = p.stability;
+                        c.multipath.authorize_join = p.authorize_join;
+                        c.multipath.candidate_exclusions = p.candidate_exclusions;
+                        c.multipath.join_source_routes = p.join_source_routes;
+                    }
+                    "runtime.accounting_tickets" => {
+                        if let Some(value) = optional(v) {
+                            accounting_tickets =
+                                Some(value.cast::<host::AccountingTickets>()?.get().0.clone());
+                        }
+                    }
+                    "runtime.accounting" => {
+                        let value = required(&k, v)?;
+                        c.runtime.accounting.enabled = value.getattr("enabled")?.extract()?;
+                        c.runtime.accounting.source_limit =
+                            field_count("source_limit", &value.getattr("source_limit")?)?;
+                        c.runtime.accounting.strict = value.getattr("strict")?.extract()?;
+                    }
+                    "datagram.queue_delay" => c.datagram.queue_delay = field_opt_secs(&k, v)?,
+                    "windows.send_buffer" => c.windows.send_buffer = field_count(&k, v)?,
+                    "windows.max_send_record" => c.windows.max_send_record = field_count(&k, v)?,
+                    "multipath.max_lanes" => {
+                        c.multipath.max_lanes = std::num::NonZeroU64::new(field_count(&k, v)?)
+                            .ok_or_else(|| PyValueError::new_err("max_lanes is at least 1"))?;
+                    }
+                    "multipath.resume_timeout" => {
+                        c.multipath.resume_timeout = field_wire_timeout(&k, v)?;
+                    }
+                    "multipath.join_early_hello" => {
+                        c.multipath.join_early_hello = if v.is_none() {
+                            None
+                        } else {
+                            Some(field_count(&k, v)?)
+                        };
+                    }
+                    "scheduling.scheduler" => {
+                        c.scheduling.scheduler =
+                            policy(&required(&k, v)?.str()?.extract::<String>()?)?;
+                    }
+                    "scheduling.spread_chunk" => c.scheduling.spread_chunk = field_count(&k, v)?,
+                    "scheduling.probation" => c.scheduling.probation = probation_of(&k, v)?,
+                    "scheduling.overflow_delay" => c.scheduling.overflow_delay = field_secs(&k, v)?,
+                    "scheduling.redundancy" => {
+                        c.scheduling.redundancy =
+                            match required(&k, v)?.str()?.extract::<String>()?.as_str() {
+                                "urgent" => zmux::Redundancy::Urgent,
+                                "off" => zmux::Redundancy::Off,
+                                r => {
+                                    return Err(PyValueError::new_err(format!(
+                                        "redundancy is \"urgent\" or \"off\", not {r:?}"
+                                    )));
+                                }
+                            };
+                    }
+                    "security.session_crypto" => {
+                        c.security.session_crypto = seal::session_crypto_of(required(&k, v)?)?;
+                    }
+                    "security.epoch_policy" => {
+                        c.security.epoch_policy = epoch_policy(required(&k, v)?)?;
+                    }
+                    "security.early_data.carrier_early_data" => {
+                        c.security.early_data.carrier_early_data = required(&k, v)?.extract()?;
+                    }
+                    "security.early_data.hold_first_flight" => {
+                        c.security.early_data.hold_first_flight = required(&k, v)?.extract()?;
+                    }
+                    "shaping.limits" => {
+                        c.shaping.limits = optional(v)
+                            .map(shaping::limits_of)
+                            .transpose()?
+                            .map(Box::new);
+                    }
+                    "multipath.pipe_auth" => {
+                        if let Some(v) = optional(v) {
+                            c.multipath.pipe_auth = pipe_auth(v)?;
+                        }
+                    }
+                    "hooks.logger" => observers.logger = optional(v).map(|v| v.clone().unbind()),
+                    "hooks.tracer" => observers.tracer = optional(v).map(|v| v.clone().unbind()),
+                    "hooks.allow_connection_window_increase" => {
+                        c.hooks.allow_connection_window_increase =
+                            optional(v).map(|v| window_increase(v.clone().unbind(), lp.clone()));
+                    }
+                    "security.record_policy" => {
+                        c.security.record_policy =
+                            optional(v).map(seal::record_policy).transpose()?;
+                    }
+                    "security.allow_record_mode" => {
+                        c.security.allow_record_mode = optional(v)
+                            .map(|v| seal::allow_record_mode(v.clone().unbind(), lp.clone()));
+                    }
+                    "hooks.before_active" => {
+                        c.hooks.before_active = optional(v)
+                            .map(|v| activation::before_active(v.clone().unbind(), lp.clone()));
+                    }
+                    "hooks.before_active_timeout" => {
+                        c.hooks.before_active_timeout = field_opt_secs(&k, v)?;
+                    }
+                    "hooks.inbound_join" => {
+                        c.hooks.inbound_join = optional(v)
+                            .map(|v| activation::inbound_join(v.clone().unbind(), lp.clone()));
+                    }
+                    "runtime.protocols" => c.runtime.protocols = v.extract()?,
+                    "shaping.budget" => shaping.budget = optional(v).cloned(),
+                    "shaping.by_carrier" => shaping.kinds = optional(v).cloned(),
+                    "shaping.handshake_shaper" => shaping.handshake = optional(v).cloned(),
+                    "shaping.bundle" => shaping.bundle = optional(v).cloned(),
+                    "shaping.by_variant" => shaping.variants = optional(v).cloned(),
+                    _ => return Err(PyTypeError::new_err(format!("unknown Config field {k:?}"))),
                 }
-                "logger" => observers.logger = optional(v).map(|v| v.clone().unbind()),
-                "tracer" => observers.tracer = optional(v).map(|v| v.clone().unbind()),
-                "allow_connection_window_increase" => {
-                    c.allow_connection_window_increase =
-                        optional(v).map(|v| window_increase(v.clone().unbind(), lp.clone()));
-                }
-                "record_policy" => {
-                    c.record_policy = optional(v).map(seal::record_policy).transpose()?;
-                }
-                "allow_record_mode" => {
-                    c.allow_record_mode = optional(v)
-                        .map(|v| seal::allow_record_mode(v.clone().unbind(), lp.clone()));
-                }
-                "before_active" => {
-                    c.before_active = optional(v)
-                        .map(|v| activation::before_active(v.clone().unbind(), lp.clone()));
-                }
-                "before_active_timeout" => c.before_active_timeout = field_opt_secs(&k, v)?,
-                "inbound_join" => {
-                    c.inbound_join = optional(v)
-                        .map(|v| activation::inbound_join(v.clone().unbind(), lp.clone()));
-                }
-                "protocols" => c.protocols = v.extract()?,
-                "shaping_budget" => shaping.budget = optional(v).cloned(),
-                "shaping" => shaping.kinds = optional(v).cloned(),
-                "handshake_shaper" => shaping.handshake = optional(v).cloned(),
-                "shaping_bundle" => shaping.bundle = optional(v).cloned(),
-                "shaping_by_variant" => shaping.variants = optional(v).cloned(),
-                _ => return Err(PyTypeError::new_err(format!("unknown Config field {k:?}"))),
-            }
+                Ok(())
+            })()
+            .map_err(|cause| {
+                let detail = cause.value(py).to_string();
+                let path = if detail.starts_with(&k) {
+                    detail
+                } else if matches!(k.as_str(), "multipath" | "datagram") {
+                    format!("{k}.{detail}")
+                } else {
+                    format!("{k}: {detail}")
+                };
+                let err = raise_kind(
+                    "InvalidArgumentError",
+                    format!("invalid {path}"),
+                    "InvalidConfig",
+                    false,
+                    None,
+                );
+                err.set_cause(py, Some(cause));
+                err
+            })?;
         }
         if let Some(tickets) = accounting_tickets {
             c = c.with_accounting_tickets(&tickets);
@@ -1222,15 +1314,15 @@ impl Config {
         } else {
             let events = c.events();
             if observers.logger.is_none() {
-                c.logger = None;
+                c.hooks.logger = None;
             }
             if observers.tracer.is_none() {
-                c.tracer = None;
+                c.hooks.tracer = None;
             }
             Some(events)
         };
         shaping.apply(&mut c)?;
-        c.validate().map_err(value_err)?;
+        c.validate().map_err(config_err)?;
         if let Some(events) = observing {
             lp.observe(events, move |py, e| observers.deliver(py, e))?;
         }
@@ -1538,13 +1630,13 @@ fn exporter_of(
     export: Py<PyAny>,
     lp: rt::LoopRef,
 ) -> impl Fn(
-    zmux::ExportRequest,
+    zmux::adapter::ExportRequest,
 ) -> std::pin::Pin<Box<dyn Future<Output = std::io::Result<Vec<u8>>> + Send>>
 + Send
 + Sync
 + 'static {
     let export = Arc::new(export);
-    move |r: zmux::ExportRequest| {
+    move |r: zmux::adapter::ExportRequest| {
         let length = r.length;
         Box::pin(lp.decide(
             &export,
@@ -1695,7 +1787,7 @@ impl PipeIo {
     fn set_max_record(&self, #[pyo3(from_py_with = ranged)] max: usize) -> PyResult<()> {
         // `with_max_record` consumes the input on an error: check `max`
         // first so that a refused value leaves this one usable.
-        zmux::check_max_record(max).map_err(config_err)?;
+        zmux::adapter::check_max_record(max).map_err(config_err)?;
         self.modify(|io| io.with_max_record(max).expect("checked"))
     }
 
@@ -1949,7 +2041,7 @@ fn pipe_pair(
     exporter: Option<Py<PyAny>>,
 ) -> PyResult<(PipeIo, PipeEnd)> {
     if let Some(size) = max_record {
-        zmux::check_max_record(size).map_err(config_err)?;
+        zmux::adapter::check_max_record(size).map_err(config_err)?;
     }
     let (a, b) = tokio::io::duplex(256 * 1024);
     let (r, w) = tokio::io::split(b);
@@ -2001,6 +2093,7 @@ async fn lookup(addr: &str) -> std::io::Result<SocketAddr> {
 
 #[pyfunction]
 #[pyo3(signature = (host, port, *, carrier_credential=None))]
+/// Dial a TCP carrier, optionally submitting a carrier credential.
 fn dial_tcp<'p>(
     py: Python<'p>,
     host: Host,
@@ -2010,18 +2103,10 @@ fn dial_tcp<'p>(
     let addr = hostport(&host, port);
     let credential = admission::carrier_credential(carrier_credential)?;
     future_into_py(py, async move {
-        let mut tcp = tokio::net::TcpStream::connect(addr).await.map_err(io_err)?;
-        if let Some(c) = credential {
-            let prefix = {
-                let mut info = zmux::CarrierInfo::new();
-                if let Ok(peer) = tcp.peer_addr() {
-                    info = info.with_source(peer).with_peer(peer);
-                }
-                c.prefix(&info).map_err(io_err)?
-            };
-            tcp.write_all(&prefix).await.map_err(io_err)?;
-        }
-        Ok(PipeIo::wrap(zmux::PipeIo::from_tcp(tcp)))
+        zmux::tcp::dial(addr, zmux::DialOptions { credential })
+            .await
+            .map(PipeIo::wrap)
+            .map_err(io_err)
     })
 }
 
@@ -2042,6 +2127,7 @@ fn client_tls(tls: Option<PyRef<'_, TlsConfig>>) -> TlsConfig {
 #[pyfunction]
 #[pyo3(signature = (host, port, *, tls=None, server_name=None, carrier_credential=None,
     timeout=zmux::adapter::DIAL_TIMEOUT.as_secs_f64()))]
+/// Dial a TLS carrier and verify the server identity.
 fn dial_tls<'p>(
     py: Python<'p>,
     host: Host,
@@ -2060,7 +2146,7 @@ fn dial_tls<'p>(
         let mut options = zmux_rustls::Options::new();
         options.timeout = timeout;
         if let Some(c) = credential {
-            options = options.with_carrier_credential(c);
+            options = options.with_credential(c);
         }
         let io = zmux_rustls::dial(addr, &server_name, c, &options).await;
         Ok(PipeIo::wrap(io.map_err(io_err)?))
@@ -2093,7 +2179,7 @@ fn quic_client_config(
     mut opts: zmux_quinn::Options,
 ) -> PyResult<(quinn::ClientConfig, zmux_quinn::Options)> {
     if let Some(c) = admission::carrier_credential(carrier_credential)? {
-        opts = opts.with_carrier_credential(c);
+        opts = opts.with_credential(c);
     }
     let tls = client_tls(tls);
     let qc = zmux_quinn::client_config(tls.client_zmux()?, &opts).map_err(value_err)?;
@@ -2104,19 +2190,30 @@ fn quic_endpoint(
     bind: SocketAddr,
     config: quinn::ClientConfig,
 ) -> std::io::Result<quinn::Endpoint> {
-    let mut endpoint = quinn::Endpoint::client(bind)?;
+    // A dual-stack socket is for the wildcard address: Windows refuses the
+    // IPv4 options quinn sets on one that is bound to a single IPv6 address.
+    let mut endpoint = if bind.ip().is_unspecified() {
+        quinn::Endpoint::client(bind)?
+    } else {
+        quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            None,
+            std::net::UdpSocket::bind(bind)?,
+            Arc::new(quinn::TokioRuntime),
+        )?
+    };
     endpoint.set_default_client_config(config);
     Ok(endpoint)
 }
 
-/// How a QUIC carrier to one server is opened: by `dial_quic`, and by
+/// How a QUIC carrier to one server is opened: by `QuicClient.dial`, and by
 /// every dial of `Candidate.quic`.
 #[derive(Clone)]
 pub(crate) struct QuicDial {
     addr: String,
     server_name: String,
     qc: quinn::ClientConfig,
-    opts: zmux_quinn::Options,
+    pub(crate) opts: zmux_quinn::Options,
 }
 
 impl QuicDial {
@@ -2148,27 +2245,6 @@ impl QuicDial {
         let ep = quic_endpoint(bind_for(&addr), self.qc.clone())?;
         zmux_quinn::dial(&ep, addr, &self.server_name, &self.opts).await
     }
-}
-
-#[pyfunction]
-#[pyo3(signature = (host, port, *, tls=None, server_name=None, lanes=zmux_quinn::LaneWindows::default().lanes,
-    carrier_credential=None, timeout=zmux::adapter::DIAL_TIMEOUT.as_secs_f64()))]
-fn dial_quic<'p>(
-    py: Python<'p>,
-    host: Host,
-    port: u16,
-    tls: Option<PyRef<'_, TlsConfig>>,
-    server_name: Option<String>,
-    #[pyo3(from_py_with = ranged)] lanes: u32,
-    carrier_credential: Option<Bound<'p, PyAny>>,
-    timeout: f64,
-) -> PyResult<Bound<'p, PyAny>> {
-    let addr = hostport(&host, port);
-    let timeout = dial_timeout(timeout)?;
-    let d = QuicDial::new(addr, tls, server_name, lanes, carrier_credential, timeout)?;
-    future_into_py(py, async move {
-        Ok(PipeIo::wrap(d.open().await.map_err(io_err)?))
-    })
 }
 
 /// A configuration or argument error of the core: a `ValueError` of zmux.
@@ -2206,12 +2282,12 @@ impl WebSocketDial {
         };
         let mut options = zmux_websocket::Options::default().with_no_subprotocol(no_subprotocol);
         if let Some(credential) = admission::carrier_credential(carrier_credential)? {
-            options = options.with_carrier_credential(credential);
+            options = options.with_credential(credential);
         }
         Ok(Self { uri, tls, options })
     }
 
-    fn candidate(self, url: &str) -> zmux::Candidate {
+    fn candidate(self, url: &str) -> zmux::control::Candidate {
         if let Some(tls) = self.tls {
             return zmux_websocket::candidate_tls(url, tls, &self.options);
         }
@@ -2272,7 +2348,37 @@ fn dial_websocket<'p>(
 /// An HTTP/2 connection whose exchanges carry pipes: prior knowledge
 /// without `tls`, ALPN `h2` with it.
 #[pyclass(frozen, module = "zmux")]
-struct Http2Connection(zmux_http::Http2Connection);
+struct Http2Connection(StdMutex<Option<zmux_http::Http2Connection>>);
+
+struct Request {
+    dial: zmux::DialRequest,
+    private: bool,
+}
+impl Request {
+    fn parse(value: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let mut dial = zmux::DialRequest::new(direction_of(&value.getattr("direction")?)?);
+        dial.split = value.getattr("split")?.extract()?;
+        let credential = value.getattr("credential")?;
+        if let Ok(inherited) = credential.cast::<admission::RequestCredential>() {
+            dial.default_credential = Some(inherited.get().0.clone());
+        } else {
+            dial.credential = admission::carrier_credential(optional(&credential).cloned())?;
+        }
+        Ok(Self {
+            dial,
+            private: value.getattr("private")?.extract()?,
+        })
+    }
+    fn lease<C: Clone>(&self, slot: &StdMutex<Option<C>>) -> PyResult<C> {
+        let mut current = lock(slot);
+        if self.private {
+            current.take()
+        } else {
+            current.clone()
+        }
+        .ok_or_else(used)
+    }
+}
 
 #[pymethods]
 impl Http2Connection {
@@ -2297,7 +2403,7 @@ impl Http2Connection {
             .map(|c| tokio_rustls::TlsConnector::from(Arc::new(c)));
         future_into_py(py, async move {
             let conn = match tls {
-                None => zmux_http::Http2Connection::connect(&addr, opts).await,
+                None => zmux_http::Http2Connection::dial(&addr, opts).await,
                 Some(c) => {
                     let host = tls_server_name(&addr, server_name);
                     let name =
@@ -2309,47 +2415,33 @@ impl Http2Connection {
                 }
             }
             .map_err(io_err)?;
-            Ok(Http2Connection(conn))
+            Ok(Http2Connection(StdMutex::new(Some(conn))))
         })
     }
 
-    /// A pipe input on a new request of the connection, of `direction`
-    /// (`Direction`; see `dial_streaming`).
-    #[pyo3(signature = (*, direction="bidi"))]
-    fn open_pipe<'p>(&self, py: Python<'p>, direction: &str) -> PyResult<Bound<'p, PyAny>> {
-        let request = dial_request(direction)?;
-        let c = self.0.clone();
-        future_into_py(py, async move {
-            Ok(PipeIo::wrap(
-                c.open_carrier(&request).await.map_err(io_err)?,
-            ))
-        })
-    }
-
-    /// A split bootstrap on two new requests of the connection.
-    fn open_split<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
-        let c = self.0.clone();
-        future_into_py(py, async move {
-            Ok(PipeIo::wrap(c.open_split().await.map_err(io_err)?))
-        })
-    }
-
-    /// Joins a split carrier on two new requests of the connection to
-    /// `session` as two further pipes (see `join_split`).
-    #[pyo3(signature = (session, *, options=None))]
-    fn join_split<'p>(
+    /// Open a request, optionally transferring this connection to the pipe.
+    fn open_pipe<'p>(
         &self,
         py: Python<'p>,
-        session: Bound<'p, Session>,
-        options: Option<Bound<'p, PyAny>>,
+        request: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'p, PyAny>> {
-        let po = pipe_options(options)?;
-        let (c, s) = (self.0.clone(), session.get().0.clone());
-        let owner = session.unbind();
+        let req = Request::parse(request)?;
+        let c = req.lease(&self.0)?;
         future_into_py(py, async move {
-            let pipes = c.join_split(&s, po).await.map_err(io_err)?;
-            Ok(pipes_later(pipes, owner))
+            c.open_pipe(&req.dial)
+                .await
+                .map(PipeIo::wrap)
+                .map_err(io_err)
         })
+    }
+    /// Select a split Join opener for a reserved capacity change.
+    fn split_opener(&self) -> PyResult<choice::Candidate> {
+        let c = lock(&self.0).clone().ok_or_else(used)?;
+        Ok(choice::Candidate(c.candidate_split()))
+    }
+    /// Release the connection after its active requests.
+    fn close(&self) {
+        drop(lock(&self.0).take());
     }
 }
 
@@ -2425,13 +2517,13 @@ fn authority_of(uri: &http::Uri) -> PyResult<String> {
 
 /// How an HTTP/3 carrier is opened: a request to `url` (`https://`) on a
 /// new connection to `addr` when given, else to the URL's host and port;
-/// by `dial_http3`, and by every dial of `Candidate.http3`.
+/// by `Http3Connection.dial`, and by every dial of `Candidate.http3`.
 #[derive(Clone)]
 pub(crate) struct H3Dial {
     uri: http::Uri,
     addr: String,
     qc: quinn::ClientConfig,
-    opts: zmux_h3::Options,
+    pub(crate) opts: zmux_h3::Options,
 }
 
 impl H3Dial {
@@ -2451,7 +2543,7 @@ impl H3Dial {
         let mut opts = zmux_h3::Options::new().with_windows(owned_quic_windows(lanes));
         opts.timeout = timeout;
         if let Some(c) = admission::carrier_credential(carrier_credential)? {
-            opts = opts.with_carrier_credential(c);
+            opts = opts.with_credential(c);
         }
         let qc = zmux_h3::client_config(client_tls(tls).client()?, &opts).map_err(value_err)?;
         Ok(Self {
@@ -2473,35 +2565,19 @@ impl H3Dial {
 /// A host-owned HTTP/3 connection shared by all its request pipes.
 #[pyclass(frozen, module = "zmux")]
 struct Http3Connection {
-    carrier: zmux_h3::Carrier,
-    owner: QuicOwner,
+    carrier: StdMutex<Option<zmux_h3::Carrier>>,
 }
 
-struct QuicOwner(quinn::Connection);
-
-impl QuicOwner {
-    async fn connect(
-        endpoint: &quinn::Endpoint,
-        addr: SocketAddr,
-        server_name: &str,
-    ) -> std::io::Result<Self> {
-        endpoint
-            .connect(addr, server_name)
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?
-            .await
-            .map(Self)
-            .map_err(std::io::Error::other)
-    }
-
-    fn close(&self) {
-        self.0.close(quinn::VarInt::from_u32(0), b"");
-    }
-}
-
-impl Drop for QuicOwner {
-    fn drop(&mut self) {
-        self.close();
-    }
+async fn connect_quic_transport(
+    endpoint: &quinn::Endpoint,
+    addr: SocketAddr,
+    server_name: &str,
+) -> std::io::Result<quinn::Connection> {
+    endpoint
+        .connect(addr, server_name)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?
+        .await
+        .map_err(std::io::Error::other)
 }
 
 #[pymethods]
@@ -2532,20 +2608,34 @@ impl Http3Connection {
                 let addr = lookup(&d.addr).await?;
                 let ep = quic_endpoint(bind_for(&addr), d.qc)?;
                 let host = d.uri.host().ok_or(std::io::ErrorKind::InvalidInput)?;
-                let owner = QuicOwner::connect(&ep, addr, host).await?;
-                let carrier = zmux_h3::Carrier::new(owner.0.clone(), d.uri, &d.opts).await?;
-                Ok(Self { carrier, owner })
+                let owner = connect_quic_transport(&ep, addr, host).await?;
+                let carrier = zmux_h3::__private::own_connection(owner, d.uri, &d.opts).await?;
+                Ok(Self {
+                    carrier: StdMutex::new(Some(carrier)),
+                })
             })
             .await
             .map_err(io_err)
         })
     }
 
-    /// Opens another request on this connection without transferring ownership of it.
-    fn open_pipe<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let carrier = self.carrier.clone();
+    /// Open a request, optionally transferring this connection to the pipe.
+    fn open_pipe<'py>(
+        &self,
+        py: Python<'py>,
+        request: &Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let req = Request::parse(request)?;
+        if req.dial.split || req.dial.direction != zmux::PipeDirection::Bidi {
+            return Err(value_err("this carrier requires a duplex request"));
+        }
+        let carrier = req.lease(&self.carrier)?;
         future_into_py(py, async move {
-            carrier.open_pipe().await.map(PipeIo::wrap).map_err(io_err)
+            carrier
+                .open_pipe(&req.dial)
+                .await
+                .map(PipeIo::wrap)
+                .map_err(io_err)
         })
     }
 
@@ -2553,40 +2643,17 @@ impl Http3Connection {
     /// The request pipes carry zmux datagrams in records.
     #[getter]
     fn http_datagrams(&self) -> bool {
-        self.carrier.http_datagrams()
+        lock(&self.carrier)
+            .as_ref()
+            .is_some_and(zmux_h3::Carrier::http_datagrams)
     }
 
     /// Closes the shared QUIC connection and all requests using it.
     fn close(&self) {
-        self.owner.close();
+        if let Some(c) = lock(&self.carrier).take() {
+            c.connection().close(quinn::VarInt::from_u32(0), b"");
+        }
     }
-}
-
-/// A pipe on a new HTTP/3 connection: a request to `url` (`https://`),
-/// to `addr` when given, else to the URL's host and port.
-#[pyfunction]
-#[pyo3(signature = (url, *, tls=None, addr=None, lanes=zmux_quinn::LaneWindows::default().lanes,
-    carrier_credential=None, timeout=zmux::adapter::DIAL_TIMEOUT.as_secs_f64()))]
-fn dial_http3<'p>(
-    py: Python<'p>,
-    url: String,
-    tls: Option<PyRef<'_, TlsConfig>>,
-    addr: Option<(Host, u16)>,
-    #[pyo3(from_py_with = ranged)] lanes: u32,
-    carrier_credential: Option<Bound<'p, PyAny>>,
-    timeout: f64,
-) -> PyResult<Bound<'p, PyAny>> {
-    let d = H3Dial::new(
-        url,
-        tls,
-        addr,
-        lanes,
-        carrier_credential,
-        dial_timeout(timeout)?,
-    )?;
-    future_into_py(py, async move {
-        Ok(PipeIo::wrap(d.open().await.map_err(io_err)?))
-    })
 }
 
 /// How a WebTransport carrier is opened: a session to `url` (`https://`),
@@ -2599,7 +2666,7 @@ pub(crate) struct WebTransportDial {
     host: String,
     authority: String,
     qc: quinn::ClientConfig,
-    opts: zmux_webtransport::Options,
+    pub(crate) opts: zmux_webtransport::Options,
 }
 
 impl WebTransportDial {
@@ -2626,7 +2693,7 @@ impl WebTransportDial {
             .with_windows(owned_quic_windows(lanes))
             .with_timeout(timeout);
         if let Some(c) = admission::carrier_credential(carrier_credential)? {
-            opts = opts.with_carrier_credential(c);
+            opts = opts.with_credential(c);
         }
         let mut c = client_tls(tls).client()?;
         c.alpn_protocols = vec![zmux_webtransport::ALPN.as_bytes().to_vec()];
@@ -2682,27 +2749,34 @@ fn dial_webtransport<'p>(
 /// An established QUIC connection whose lifetime is controlled by Python.
 #[pyclass(frozen, module = "zmux")]
 struct QuicConnection {
-    owner: QuicOwner,
-    carrier: zmux_quinn::Carrier,
+    carrier: StdMutex<Option<zmux_quinn::Carrier>>,
     options: zmux_quinn::Options,
 }
 
 #[pymethods]
 impl QuicConnection {
     /// Opens a bidirectional zmux pipe on the existing connection.
-    fn open_pipe<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let carrier = self.carrier.clone();
-        let options = self.options.clone();
+    fn open_pipe<'py>(
+        &self,
+        py: Python<'py>,
+        request: &Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let req = Request::parse(request)?;
+        if req.dial.split || req.dial.direction != zmux::PipeDirection::Bidi {
+            return Err(value_err("this carrier requires a duplex request"));
+        }
+        let carrier = req.lease(&self.carrier)?;
+        let credential = req
+            .dial
+            .resolve_credential(self.options.credential.as_ref())
+            .cloned();
+        let timeout = self.options.timeout;
         future_into_py(py, async move {
-            zmux::adapter::within(options.timeout, async {
-                let pipe = if let Some(credential) = &options.carrier_credential {
-                    let conn = carrier.connection();
-                    let info = zmux_quinn::Handshake::of(conn).carrier_info(conn);
-                    let prefix = credential.prefix(&info)?;
-                    carrier.open_pipe_with_prefix(&prefix).await?
-                } else {
-                    carrier.open_pipe().await?
-                };
+            zmux::adapter::within(timeout, async {
+                let mut pipe = carrier.open_pipe(&[]).await?;
+                if let Some(credential) = credential {
+                    zmux::present_pipe(&mut pipe, credential.as_ref()).await?;
+                }
                 Ok(PipeIo::wrap(pipe))
             })
             .await
@@ -2712,7 +2786,9 @@ impl QuicConnection {
 
     /// Closes this connection and any pipes still using it.
     fn close(&self) {
-        self.owner.close();
+        if let Some(c) = lock(&self.carrier).take() {
+            c.connection().close(quinn::VarInt::from_u32(0), b"");
+        }
     }
 }
 
@@ -2838,7 +2914,7 @@ impl QuicService {
 /// A QUIC client endpoint kept across connections, so that TLS sessions
 /// resume; with `zero_rtt` it remembers each server's parameters and
 /// sends a session's first records as 0-RTT data when the session's
-/// `Config(carrier_early_data=True)` allows it.
+/// `config.security.early_data.carrier_early_data` allows it.
 #[pyclass(frozen, module = "zmux")]
 struct QuicClient {
     ep: quinn::Endpoint,
@@ -2875,7 +2951,7 @@ impl QuicClient {
 
     /// Opens a reusable connection with its own close lifetime.
     #[pyo3(signature = (host, port, *, server_name=None))]
-    fn open_connection<'p>(
+    fn dial<'p>(
         &self,
         py: Python<'p>,
         host: Host,
@@ -2887,12 +2963,18 @@ impl QuicClient {
         let (ep, options) = (self.ep.clone(), self.opts.clone());
         future_into_py(py, async move {
             zmux::adapter::within(options.timeout, async {
-                let addr = lookup(&addr).await?;
-                let owner = QuicOwner::connect(&ep, addr, &server_name).await?;
-                let carrier = zmux_quinn::Carrier::borrow(&owner.0, &options).await?;
+                let local = ep.local_addr()?;
+                let addr = tokio::net::lookup_host(addr)
+                    .await
+                    .map_err(zmux::__private::lookup_error)?
+                    .find(|a| a.is_ipv4() == local.is_ipv4())
+                    .ok_or_else(zmux::__private::no_address)?;
+                let owner = connect_quic_transport(&ep, addr, &server_name)
+                    .await
+                    .map_err(|e| zmux::__private::connect_error(addr, e))?;
+                let carrier = zmux_quinn::Carrier::new(owner, &options)?;
                 Ok(QuicConnection {
-                    owner,
-                    carrier,
+                    carrier: StdMutex::new(Some(carrier)),
                     options,
                 })
             })
@@ -2901,30 +2983,7 @@ impl QuicClient {
         })
     }
 
-    /// A pipe on a new connection.
-    #[pyo3(signature = (host, port, *, server_name=None))]
-    fn dial<'p>(
-        &self,
-        py: Python<'p>,
-        host: Host,
-        #[pyo3(from_py_with = ranged)] port: u16,
-        server_name: Option<String>,
-    ) -> PyResult<Bound<'p, PyAny>> {
-        let addr = hostport(&host, port);
-        let server_name = tls_server_name(&addr, server_name);
-        let (ep, opts) = (self.ep.clone(), self.opts.clone());
-        future_into_py(py, async move {
-            let addr = resolve(&addr).await?;
-            Ok(PipeIo::wrap(
-                zmux_quinn::dial(&ep, addr, &server_name, &opts)
-                    .await
-                    .map_err(io_err)?,
-            ))
-        })
-    }
-
-    /// A session on a new connection, with what became of its 0-RTT data:
-    /// `(Session, ZeroRtt)`.
+    /// A private session whose `zero_rtt` property reports early data delivery.
     #[pyo3(signature = (host, port, *, server_name=None, config=None))]
     fn connect<'p>(
         &self,
@@ -2938,8 +2997,7 @@ impl QuicClient {
         let (ep, opts, c) = (self.ep.clone(), self.opts.clone(), cfg(config)?);
         let server_name = tls_server_name(&addr, server_name);
         future_into_py(py, async move {
-            let addr = resolve(&addr).await?;
-            let (s, z) = zmux_quinn::connect_with_report(&ep, addr, &server_name, &opts, c)
+            let (s, z) = zmux_quinn::connect(&ep, addr, &server_name, &opts, c)
                 .await
                 .map_err(connect_err)?;
             Ok(rt::deferred(move |py| {
@@ -2982,6 +3040,7 @@ struct ZeroRtt(zmux_quinn::ZeroRtt);
 #[pymethods]
 impl ZeroRtt {
     #[getter]
+    /// Whether the client sent early data.
     fn sent(&self) -> bool {
         self.0.sent()
     }
@@ -2991,6 +3050,7 @@ impl ZeroRtt {
         self.0.accepted()
     }
     #[getter]
+    /// Whether rejected early data was sent again after the handshake.
     fn rewritten(&self) -> bool {
         self.0.rewritten()
     }
@@ -3018,7 +3078,7 @@ fn http_options(path: Option<&str>, pair_field: Option<String>) -> PyResult<zmux
 async fn tcp_nodelay(
     addr: impl tokio::net::ToSocketAddrs,
 ) -> std::io::Result<tokio::net::TcpStream> {
-    let tcp = tokio::net::TcpStream::connect(addr).await?;
+    let tcp = zmux::__private::connect_tcp(addr).await?;
     let _ = tcp.set_nodelay(true);
     Ok(tcp)
 }
@@ -3032,9 +3092,23 @@ fn http_client_options(
 ) -> PyResult<zmux_http::Options> {
     let mut opts = http_options(path, pair_field)?;
     if let Some(c) = admission::carrier_credential(carrier_credential)? {
-        opts = opts.with_carrier_credential(c);
+        opts = opts.with_credential(c);
     }
     Ok(opts)
+}
+
+/// Installs a newer datagram evidence source and clears the path's evidence.
+#[pyfunction]
+#[pyo3(signature = (pipe, generation, *, native))]
+fn set_datagram_source_generation(
+    pipe: &Pipe,
+    #[pyo3(from_py_with = ranged)] generation: u64,
+    native: bool,
+) -> PyResult<()> {
+    pipe.0
+        .adapter()
+        .set_datagram_source_generation(datagram::channel(native), generation)
+        .map_err(pipe_err)
 }
 
 /// The request of an HTTP carrier of `direction` (a `Direction`): `bidi`
@@ -3048,6 +3122,7 @@ fn dial_request(direction: &str) -> PyResult<zmux::DialRequest> {
 #[pyfunction]
 #[pyo3(signature = (host, port, *, path=None, carrier_credential=None,
     direction="bidi", pair_field=None))]
+/// Dial a streaming HTTP carrier in the requested direction.
 fn dial_streaming<'p>(
     py: Python<'p>,
     host: Host,
@@ -3090,42 +3165,6 @@ fn dial_split<'p>(
                 .await
                 .map_err(io_err)?,
         ))
-    })
-}
-
-/// Joins a split carrier over two HTTP/1.1 connections to `session`: one
-/// join across a `POST` and a `GET` paired by a token, one further pipe of
-/// the two directions, `options` choosing its direction; returns `[pipe]`
-/// as `add_pipe` does (a split bootstrap's carrier joins no session).
-#[pyfunction]
-#[pyo3(signature = (session, host, port, *, path=None, carrier_credential=None, pair_field=None,
-    options=None))]
-#[allow(clippy::too_many_arguments)]
-fn join_split<'p>(
-    py: Python<'p>,
-    session: Bound<'p, Session>,
-    host: Host,
-    port: u16,
-    path: Option<&str>,
-    carrier_credential: Option<Bound<'p, PyAny>>,
-    pair_field: Option<String>,
-    options: Option<Bound<'p, PyAny>>,
-) -> PyResult<Bound<'p, PyAny>> {
-    let addr = hostport(&host, port);
-    let opts = http_client_options(path, carrier_credential, pair_field)?;
-    let po = pipe_options(options)?;
-    let s = session.get().0.clone();
-    let owner = session.unbind();
-    future_into_py(py, async move {
-        let to: Arc<str> = addr.as_str().into();
-        let connect = move || {
-            let to = to.clone();
-            async move { tcp_nodelay(&*to).await }
-        };
-        let pipes = zmux_http::join_http1_split_with(&s, connect, &addr, &opts, po)
-            .await
-            .map_err(io_err)?;
-        Ok(pipes_later(pipes, owner))
     })
 }
 
@@ -3222,6 +3261,7 @@ impl ExchangeOptions {
     }
 
     #[getter]
+    /// Request body encoding.
     fn encoding(&self) -> &'static str {
         match self.0.encoding {
             zmux_http::BodyEncoding::Base64 => "base64",
@@ -3229,10 +3269,12 @@ impl ExchangeOptions {
         }
     }
     #[getter]
+    /// Request path.
     fn path(&self) -> &str {
         &self.0.path
     }
     #[getter]
+    /// Downlink request path or the inherited setting.
     fn down_path<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
         auto_obj(
             py,
@@ -3298,7 +3340,7 @@ fn dial_exchange<'p>(
     let addr = hostport(&host, port);
     let mut opts = options.map_or_else(Default::default, |o| o.0.clone());
     if let Some(c) = admission::carrier_credential(carrier_credential)? {
-        opts = opts.with_carrier_credential(c);
+        opts = opts.with_credential(c);
     }
     let tls = tls
         .map(|t| t.client_alpn(http1))
@@ -3473,14 +3515,33 @@ pub(crate) struct Session(
 type ResultChannel = Arc<Returned<Py<PyAny>>>;
 
 /// What a session's accepts and datagram reads took back.
-#[derive(Default)]
 struct SessionReturned {
+    shaping: PyOnceLock<Py<Shaping>>,
+    tuning: PyOnceLock<Py<Tuning>>,
+    membership: PyOnceLock<Py<Membership>>,
+    observation: PyOnceLock<Py<Observation>>,
+    security: PyOnceLock<Py<Security>>,
     bi: std::sync::OnceLock<ResultChannel>,
     uni: std::sync::OnceLock<ResultChannel>,
     datagrams: std::sync::OnceLock<ResultChannel>,
     events: std::sync::OnceLock<ResultChannel>,
 }
 
+impl Default for SessionReturned {
+    fn default() -> Self {
+        Self {
+            observation: PyOnceLock::new(),
+            security: PyOnceLock::new(),
+            shaping: PyOnceLock::new(),
+            membership: PyOnceLock::new(),
+            tuning: PyOnceLock::new(),
+            bi: std::sync::OnceLock::new(),
+            uni: std::sync::OnceLock::new(),
+            datagrams: std::sync::OnceLock::new(),
+            events: std::sync::OnceLock::new(),
+        }
+    }
+}
 impl Session {
     pub(crate) fn new(s: zmux::Session) -> Self {
         Session(s, None, SessionReturned::default())
@@ -3491,16 +3552,12 @@ fn start<'p>(
     py: Python<'p>,
     pipe: &PipeIo,
     config: Option<Bound<'_, PyAny>>,
-    how: u8,
+    how: zmux::Role,
 ) -> PyResult<Bound<'p, PyAny>> {
     let config = config.map(|config| cfg(Some(config))).transpose()?;
-    let (io, c) = pipe.take_for_session(config, how == 0)?;
+    let (io, c) = pipe.take_for_session(config, how == zmux::Role::Client)?;
     future_into_py(py, async move {
-        let s = match how {
-            0 => zmux::Session::connect(io, c).await,
-            1 => zmux::Session::accept(io, c).await,
-            _ => zmux::Session::peer(io, c).await,
-        };
+        let s = zmux::Session::start(io, how, c).await;
         s.map(Session::new).map_err(connect_err)
     })
 }
@@ -3517,260 +3574,28 @@ fn bi(py: Python<'_>, (s, r): (zmux::SendStream, zmux::RecvStream)) -> PyResult<
         .unbind())
 }
 
+/// Session security view.
+#[pyclass(frozen, module = "zmux")]
+struct Security(zmux::Session);
 #[pymethods]
-impl Session {
-    /// Wait for the driver to return transient carrier buffers before sampling.
-    #[cfg(feature = "footprint")]
-    fn wait_quiescent<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let session = self.0.clone();
-        future_into_py(py, async move {
-            session.wait_quiescent().await;
-            Ok(())
-        })
-    }
-
-    /// Bytes adopted and copied by the core at the write boundary.
-    #[cfg(feature = "test-hooks")]
-    #[pyo3(name = "_test_write_bytes")]
-    fn test_write_bytes(&self) -> (u64, u64) {
-        let work = zmux::test_hooks::driver_work(&self.0);
-        (work.adopted_bytes, work.copied_bytes)
-    }
-
-    #[cfg(feature = "test-hooks")]
-    #[pyo3(name = "_test_revision")]
-    fn test_revision(&self) -> host::TestRevision {
-        host::TestRevision::new(zmux::test_hooks::session_revisions(&self.0))
-    }
-
-    #[cfg(feature = "test-hooks")]
-    #[pyo3(name = "_test_read_loan_slots")]
-    fn test_read_loan_slots(&self, slots: usize) -> PyResult<()> {
-        if !zmux::test_hooks::limit_read_leases(&self.0, slots) {
-            return Err(PyValueError::new_err("the read lease limit is already set"));
-        }
-        Ok(())
-    }
-
-    /// Establishes a session as the dialling side of `pipe`, using the
-    /// configuration given to `establish` when the carrier has one.
-    #[staticmethod]
-    #[pyo3(signature = (pipe, *, config=None))]
-    fn connect<'p>(
-        py: Python<'p>,
-        pipe: &PipeIo,
-        config: Option<Bound<'_, PyAny>>,
-    ) -> PyResult<Bound<'p, PyAny>> {
-        start(py, pipe, config, 0)
-    }
-    /// Establishes a single-pipe session as the accepting side of `pipe`.
-    #[staticmethod]
-    #[pyo3(signature = (pipe, *, config=None))]
-    fn accept<'p>(
-        py: Python<'p>,
-        pipe: &PipeIo,
-        config: Option<Bound<'_, PyAny>>,
-    ) -> PyResult<Bound<'p, PyAny>> {
-        start(py, pipe, config, 1)
-    }
-    /// Establishes a session over a symmetric carrier: the roles are
-    /// negotiated (role auto).
-    #[staticmethod]
-    #[pyo3(signature = (pipe, *, config=None))]
-    fn symmetric<'p>(
-        py: Python<'p>,
-        pipe: &PipeIo,
-        config: Option<Bound<'_, PyAny>>,
-    ) -> PyResult<Bound<'p, PyAny>> {
-        start(py, pipe, config, 2)
-    }
-
-    /// The value the listener's admission gave the carrier that started
-    /// the session (`AdmissionVerdict.accept(value=...)`; a split bootstrap's
-    /// uplink's), for the session's lifetime; `None` without one and on a
-    /// client.
-    #[getter]
-    fn admitted(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        admission::admitted_obj(py, self.0.admitted().as_ref())
-    }
-
-    /// Waits for stream credit with the preamble fixed for the first frame.
-    /// A cancelled opener gives up its place in the credit queue.
-    #[pyo3(signature = (*, info=None, tlvs=None, pipe_carrier=false, priority=None, peer_priority=None))]
-    fn open_bi<'p>(
-        &self,
-        py: Python<'p>,
-        info: Option<Vec<u8>>,
-        tlvs: Option<Vec<(u64, Vec<u8>)>>,
-        pipe_carrier: bool,
-        priority: Option<Prio>,
-        peer_priority: Option<Prio>,
-    ) -> PyResult<Bound<'p, PyAny>> {
-        let s = self.0.clone();
-        let p = preamble(info, tlvs, pipe_carrier);
-        let prios = Prios::new(priority, peer_priority);
-        future_into_py(py, async move {
-            let pair = match p {
-                Some(p) => s.open_bi_with(&p).await,
-                None => s.open_bi().await,
-            }
-            .map_err(open_err)?;
-            prios.apply(&pair)?;
-            Ok(rt::deferred(move |py| bi(py, pair)))
-        })
-    }
-
-    /// Opens a bidirectional stream with the preamble (`info`, `tlvs`) and
-    /// wraps it as a `zmux.helpers.PacketStream`.
-    #[pyo3(signature = (*, info=None, tlvs=None, policy="prefer_datagram",
-        max_packet=zmux::helpers::DEFAULT_MAX_PACKET))]
-    fn open_packet_stream<'p>(
-        &self,
-        py: Python<'p>,
-        info: Option<Vec<u8>>,
-        tlvs: Option<Vec<(u64, Vec<u8>)>>,
-        policy: &str,
-        max_packet: usize,
-    ) -> PyResult<Bound<'p, PyAny>> {
-        let s = self.0.clone();
-        let p = preamble(info, tlvs, false).unwrap_or_default();
-        let opts = packet::options(policy, max_packet)?;
-        future_into_py(py, async move {
-            let ps = s.open_packet_stream(&p, opts).await.map_err(open_err)?;
-            Ok(packet::PacketStream::from(ps))
-        })
-    }
-
-    /// Opens a bidirectional stream as an asyncio-style pair
-    /// `(StreamPairReader, StreamPairWriter)`: the reader offers
-    /// `asyncio.StreamReader`'s reads, the writer `asyncio.StreamWriter`'s
-    /// writes (`high_water` the queued bytes above which `drain` waits,
-    /// `limit` the reader's buffer limit). The other keywords are those of
-    /// `open_bi`.
-    #[pyo3(signature = (*, info=None, tlvs=None, priority=None, peer_priority=None,
-        high_water=65536, limit=65536))]
-    #[allow(clippy::too_many_arguments)]
-    fn open_stream_pair<'p>(
-        &self,
-        py: Python<'p>,
-        info: Option<Vec<u8>>,
-        tlvs: Option<Vec<(u64, Vec<u8>)>>,
-        priority: Option<Prio>,
-        peer_priority: Option<Prio>,
-        high_water: usize,
-        limit: usize,
-    ) -> PyResult<Bound<'p, PyAny>> {
-        let s = self.0.clone();
-        let p = preamble(info, tlvs, false);
-        let prios = Prios::new(priority, peer_priority);
-        future_into_py(py, async move {
-            let pair = match p {
-                Some(p) => s.open_bi_with(&p).await,
-                None => s.open_bi().await,
-            }
-            .map_err(open_err)?;
-            prios.apply(&pair)?;
-            Ok(rt::deferred(move |py| {
-                let (send, recv) = pair;
-                let pair = py
-                    .import("zmux._streams")?
-                    .getattr("_stream_pair")?
-                    .call1((
-                        SendStream::wrap(send),
-                        RecvStream::wrap(recv),
-                        high_water,
-                        limit,
-                    ))?;
-                Ok(pair.unbind())
-            }))
-        })
-    }
-
-    /// Opens a bidirectional stream if stream credit is available now;
-    /// `OpenError` otherwise. Never waits.
-    #[pyo3(signature = (*, info=None, tlvs=None, pipe_carrier=false, priority=None, peer_priority=None))]
-    fn try_open_bi(
-        &self,
-        py: Python<'_>,
-        info: Option<Vec<u8>>,
-        tlvs: Option<Vec<(u64, Vec<u8>)>>,
-        pipe_carrier: bool,
-        priority: Option<Prio>,
-        peer_priority: Option<Prio>,
-    ) -> PyResult<Py<PyAny>> {
-        let prios = Prios::new(priority, peer_priority);
-        let pair = match preamble(info, tlvs, pipe_carrier) {
-            Some(p) => self.0.try_open_bi_with(&p),
-            None => self.0.try_open_bi(),
-        }
-        .map_err(open_err)?;
-        prios.apply(&pair)?;
-        bi(py, pair)
-    }
-
-    /// Opens a carrier stream (`PIPE_CARRIER`) for a nested session, with the
-    /// open info `info` and the application TLVs `tlvs`; returns its
-    /// `PipeIo`.
-    #[pyo3(signature = (*, info=None, tlvs=None))]
-    fn open_pipe_stream<'p>(
-        &self,
-        py: Python<'p>,
-        info: Option<Vec<u8>>,
-        tlvs: Option<Vec<(u64, Vec<u8>)>>,
-    ) -> PyResult<Bound<'p, PyAny>> {
-        let s = self.0.clone();
-        let p = preamble(info, tlvs, false).unwrap_or_default();
-        future_into_py(py, async move {
-            s.open_pipe_stream(&p)
-                .await
-                .map(PipeIo::wrap)
-                .map_err(open_err)
-        })
-    }
-
+impl Security {
     /// Supplies the deferred pre-shared key (`PipeAuth.deferred_psk`), once;
     /// after establishment it derives the join keys and releases the peer's
     /// held joins.
     fn set_join_secret(&self, psk: Vec<u8>) -> PyResult<()> {
-        self.0.set_join_secret(&psk).map_err(pipe_err)
-    }
-
-    /// Whether the joins wait for the deferred pre-shared key.
-    #[getter]
-    fn join_pending(&self) -> bool {
-        self.0.join_pending()
+        self.0.security().set_join_secret(&psk).map_err(pipe_err)
     }
 
     /// States that the host has proven pipe 0 end to end, for a session whose first pipe is
     /// outside the secure carrier: the join keys are derived from then on.
     fn declare_end_to_end(&self) {
-        self.0.declare_end_to_end();
+        self.0.security().declare_end_to_end();
     }
 
     /// The session epoch new local joins use; `None` outside a multipath session.
     #[getter]
     fn epoch(&self) -> Option<u64> {
-        self.0.epoch()
-    }
-
-    /// The weakest record mode among the session's pipes.
-    #[getter]
-    fn weakest_record_mode<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
-        seal::record_mode_obj(py, self.0.weakest_record_mode())
-    }
-
-    /// The shaping limits in effect. Assigning replaces them; invalid ones
-    /// raise `ValueError` and change nothing.
-    #[getter]
-    fn shaping_limits<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
-        shaping::limits_obj(py, &self.0.shaping_limits())
-    }
-
-    #[setter]
-    fn set_shaping_limits(&self, limits: &Bound<'_, PyAny>) -> PyResult<()> {
-        self.0
-            .set_shaping_limits(shaping::limits_of(limits)?)
-            .map_err(value_err)
+        self.0.security().epoch()
     }
 
     /// `length` bytes exported from the innermost end-to-end handshake of
@@ -3785,6 +3610,7 @@ impl Session {
     ) -> PyResult<Bound<'p, PyBytes>> {
         let v = self
             .0
+            .security()
             .export_keying_material(label, &context, length)
             .map_err(export_err)?;
         Ok(PyBytes::new(py, &v))
@@ -3794,42 +3620,150 @@ impl Session {
     /// `None` before establishment and without multipath.
     #[getter]
     fn session_binding<'p>(&self, py: Python<'p>) -> Option<Bound<'p, PyBytes>> {
-        self.0.session_binding().map(|b| PyBytes::new(py, &b))
+        self.0
+            .security()
+            .session_binding()
+            .map(|b| PyBytes::new(py, &b))
     }
 
-    /// The liveness settings in effect, defaults filled in. Assigning a
-    /// `Liveness` replaces them as a whole (a field left at its default is
-    /// the default); invalid ones raise `ValueError` and change nothing.
+    /// Starts a session epoch exchange as soon as this end is Stable.
+    fn advance_epoch(&self) -> PyResult<()> {
+        self.0.security().advance_epoch().map_err(pipe_err)
+    }
+    /// Ends `Config(hold_first_flight=True)`: what is queued goes in one
+    /// carrier write, as far as one batch holds it. Never blocks.
+    fn release_first_flight(&self) {
+        self.0.security().release_first_flight();
+    }
+}
+/// Session info snapshot.
+#[pyclass(frozen, module = "zmux")]
+struct SessionInfo(zmux::SessionInfo);
+#[pymethods]
+impl SessionInfo {
+    /// Whether the joins wait for the deferred pre-shared key.
     #[getter]
-    fn liveness<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
-        liveness_obj(py, &self.0.liveness())
+    fn join_pending(&self) -> bool {
+        self.0.join_pending
     }
 
-    #[setter]
-    fn set_liveness(&self, liveness: &Bound<'_, PyAny>) -> PyResult<()> {
+    /// The weakest record mode among the session's pipes.
+    #[getter]
+    fn weakest_record_mode<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
+        seal::record_mode_obj(py, self.0.weakest_record_mode)
+    }
+
+    /// The session's role: `Role.CLIENT` or `Role.SERVER`, negotiated when
+    /// it was started as auto.
+    #[getter]
+    fn role<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
+        role_obj(py, self.0.role)
+    }
+    #[getter]
+    /// Current round-trip estimate in seconds, when available.
+    fn rtt(&self) -> Option<f64> {
+        self.0.rtt.map(|d| d.as_secs_f64())
+    }
+    #[getter]
+    /// Negotiated application protocol.
+    fn protocol(&self) -> Option<String> {
+        self.0.protocol.clone()
+    }
+    #[getter]
+    /// Whether the peer negotiated plain `QMux`.
+    fn is_plain_qmux_peer(&self) -> bool {
+        self.0.is_plain_qmux_peer
+    }
+    /// Whether establishment has completed.
+    #[getter]
+    fn is_established(&self) -> bool {
+        self.0.is_established
+    }
+    /// The `QMux` version in use (`"draft-02"`, the only one).
+    #[getter]
+    fn qmux_version(&self) -> &'static str {
+        self.0.qmux_version
+    }
+    /// The TLS or QUIC handshake this process ran for the bootstrap carrier
+    /// (`TlsState`), or `None` where TLS ends outside the process or the
+    /// carrier has none.
+    #[getter]
+    fn tls<'p>(&self, py: Python<'p>) -> PyResult<Option<Bound<'p, PyAny>>> {
         self.0
-            .set_liveness(&self::liveness(liveness)?)
-            .map_err(|e| PyValueError::new_err(e.to_string()))
+            .tls
+            .as_ref()
+            .map(|s| tls_state_obj(py, s))
+            .transpose()
     }
-
-    /// Raises the streams the peer may have open and sends the credit; the
-    /// credit only grows, so 0 raises nothing.
-    #[pyo3(signature = (*, bidi=0, uni=0))]
-    fn raise_incoming_streams(&self, bidi: i128, uni: i128) -> PyResult<()> {
-        let count = |n: &str, v: i128| {
-            u64::try_from(v)
-                .map_err(|_| PyValueError::new_err(format!("{n} is a non-negative integer")))
+    /// DATAGRAM support of each side (`Support`).
+    #[getter]
+    fn datagram_support<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
+        support_obj(py, self.0.datagram_support)
+    }
+    /// `RESET_STREAM_AT` support of each side (`Support`).
+    #[getter]
+    fn reset_stream_at_support<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
+        support_obj(py, self.0.reset_stream_at_support)
+    }
+    /// What became of multipath (`Multipath`).
+    #[getter]
+    fn multipath<'p>(&self, py: Python<'p>) -> Bound<'p, PyAny> {
+        let v = match self.0.multipath {
+            zmux::Multipath::InUse => "in_use",
+            zmux::Multipath::PeerDeclined => "peer_declined",
+            zmux::Multipath::JoinSecurityUnavailable => "join_security_unavailable",
+            _ => "off",
         };
-        self.0
-            .raise_incoming_streams(count("bidi", bidi)?, count("uni", uni)?)
-            .map_err(value_err)
+        typed(py, "Multipath", v.to_owned())
     }
-
+    /// Whether pipe acknowledgements are in use.
+    #[getter]
+    fn pipe_ack_in_use(&self) -> bool {
+        self.0.pipe_ack_in_use
+    }
+    /// Whether resume is in use.
+    #[getter]
+    fn resume_in_use(&self) -> bool {
+        self.0.resume_in_use
+    }
+    /// The watermarks of the latest GOAWAY received (`GoAwayReceived`), or
+    /// `None`.
+    #[getter]
+    fn goaway(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        let Some(g) = self.0.goaway.as_ref() else {
+            return Ok(None);
+        };
+        let d = PyDict::new(py);
+        goaway_fields(&d, g)?;
+        Ok(Some(
+            types(py)?
+                .getattr("_event")?
+                .call1(("GoAwayReceived", d))?
+                .unbind(),
+        ))
+    }
+    #[getter]
+    /// Session lifecycle state at the snapshot.
+    fn state<'p>(&self, py: Python<'p>) -> Bound<'p, PyAny> {
+        typed(py, "SessionState", kind_of(&self.0.state))
+    }
+    /// What became of the session's early data.
+    #[getter]
+    fn early_data<'p>(&self, py: Python<'p>) -> Bound<'p, PyAny> {
+        typed(py, "EarlyDataState", kind_of(&self.0.early_data))
+    }
+}
+/// Session observation view.
+#[pyclass(frozen, module = "zmux")]
+struct Observation(zmux::Session);
+#[pymethods]
+impl Observation {
     /// The default quality band of the session's pipes (`None`: no
     /// reports).
     #[getter]
     fn quality_band<'p>(&self, py: Python<'p>) -> PyResult<Option<Bound<'p, PyAny>>> {
         self.0
+            .observation()
             .quality_band()
             .map(|b| quality_band_obj(py, b))
             .transpose()
@@ -3837,13 +3771,17 @@ impl Session {
     #[setter]
     fn set_quality_band(&self, band: Option<Bound<'_, PyAny>>) -> PyResult<()> {
         let native = band.as_ref().map(quality_band).transpose()?;
-        self.0.set_quality_band(native).map_err(pipe_err)
+        self.0
+            .observation()
+            .set_quality_band(native)
+            .map_err(pipe_err)
     }
 
     /// The floor under the session's outbound capacity (`None`: none).
     #[getter]
     fn capacity_floor<'p>(&self, py: Python<'p>) -> PyResult<Option<Bound<'p, PyAny>>> {
         self.0
+            .observation()
             .capacity_floor()
             .map(|f| capacity_floor_obj(py, f))
             .transpose()
@@ -3851,117 +3789,15 @@ impl Session {
     #[setter]
     fn set_capacity_floor(&self, floor: Option<Bound<'_, PyAny>>) -> PyResult<()> {
         let native = floor.as_ref().map(capacity_floor).transpose()?;
-        self.0.set_capacity_floor(native).map_err(pipe_err)
-    }
-
-    /// The default scheduling policy of new stream data.
-    #[getter]
-    fn scheduler<'p>(&self, py: Python<'p>) -> Bound<'p, PyAny> {
-        typed(py, "Scheduler", policy_name(&self.0.scheduler()).to_owned())
-    }
-    #[setter]
-    fn set_scheduler(&self, scheduler: &Bound<'_, PyAny>) -> PyResult<()> {
-        let p = scheduler_of(Some(scheduler))?
-            .ok_or_else(|| PyValueError::new_err("scheduler has no off setting"))?;
-        self.0.set_scheduler(p);
-        Ok(())
-    }
-
-    /// Waits for unidirectional stream credit with the preamble fixed for
-    /// the first frame. A cancelled opener gives up its place.
-    #[pyo3(signature = (*, info=None, tlvs=None, priority=None))]
-    fn open_uni<'p>(
-        &self,
-        py: Python<'p>,
-        info: Option<Vec<u8>>,
-        tlvs: Option<Vec<(u64, Vec<u8>)>>,
-        priority: Option<Prio>,
-    ) -> PyResult<Bound<'p, PyAny>> {
-        let s = self.0.clone();
-        let p = preamble(info, tlvs, false);
-        let prio = priority.map(|p| p.0);
-        future_into_py(py, async move {
-            let send = match p {
-                Some(p) => s.open_uni_with(&p).await,
-                None => s.open_uni().await,
-            }
-            .map_err(open_err)?;
-            if let Some(pr) = prio {
-                send.set_priority(pr).map_err(stream_err)?;
-            }
-            Ok(SendStream::wrap(send))
-        })
-    }
-
-    /// Opens a unidirectional stream if stream credit is available now;
-    /// `OpenError` otherwise. Never waits.
-    #[pyo3(signature = (*, info=None, tlvs=None, priority=None))]
-    fn try_open_uni(
-        &self,
-        info: Option<Vec<u8>>,
-        tlvs: Option<Vec<(u64, Vec<u8>)>>,
-        priority: Option<Prio>,
-    ) -> PyResult<SendStream> {
-        let prio = priority.map(|p| p.0);
-        let send = match preamble(info, tlvs, false) {
-            Some(p) => self.0.try_open_uni_with(&p),
-            None => self.0.try_open_uni(),
-        }
-        .map_err(open_err)?;
-        if let Some(pr) = prio {
-            send.set_priority(pr).map_err(stream_err)?;
-        }
-        Ok(SendStream::wrap(send))
-    }
-
-    fn accept_bi<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
-        let s = self.0.clone();
-        returned_first(py, self.2.bi.get_or_init(Arc::default), async move {
-            let pair = s.accept_bi().await.map_err(session_err)?;
-            Ok(rt::deferred(move |py| bi(py, pair)))
-        })
-    }
-
-    fn accept_uni<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
-        let s = self.0.clone();
-        returned_first(py, self.2.uni.get_or_init(Arc::default), async move {
-            Ok(RecvStream::wrap(s.accept_uni().await.map_err(session_err)?))
-        })
-    }
-
-    /// Queues an unreliable datagram. At capacity an older queued original
-    /// makes room. If carrier outcomes hold every slot, raises `DatagramDroppedError`.
-    fn send_datagram(&self, data: &Bound<'_, PyAny>) -> PyResult<()> {
-        datagram::send(
-            data,
-            |view| self.0.try_reserve_datagram_chunk(view),
-            |len| self.0.try_reserve_datagram(len),
-        )
-    }
-
-    /// Admits a datagram with local send options.
-    #[pyo3(signature = (data, *, options))]
-    fn send_datagram_with(
-        &self,
-        data: Bound<'_, PyAny>,
-        options: &Bound<'_, PyAny>,
-    ) -> PyResult<()> {
-        let options = datagram::options(Some(options))?;
-        datagram::send(
-            &data,
-            |view| self.0.try_reserve_datagram_chunk_with(view, options),
-            |len| self.0.try_reserve_datagram_with(len, options),
-        )
-    }
-
-    /// Reads the currently eligible original-copy and native payload limits.
-    fn datagram_path<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        datagram::path_obj(py, self.0.datagram_path())
+        self.0
+            .observation()
+            .set_capacity_floor(native)
+            .map_err(pipe_err)
     }
 
     /// Reads the Rust scheduler's additional datagram outcome counters.
     fn datagram_stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        datagram::stats(py, &self.0.datagram_stats())
+        datagram::stats(py, &self.0.observation().datagram_stats())
     }
 
     /// Reads independent `DATAGRAM_ACK` evidence for one pipe and carrier mode.
@@ -3974,6 +3810,7 @@ impl Session {
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
         let channel = datagram::channel(native);
         self.0
+            .observation()
             .datagram_feedback(zmux::PipeId::new(pipe), channel)
             .map(|value| datagram::feedback(py, value))
             .transpose()
@@ -3988,124 +3825,196 @@ impl Session {
         native: bool,
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
         self.0
+            .observation()
             .datagram_arrivals(zmux::PipeId::new(pipe), datagram::channel(native))
             .map(|value| datagram::arrivals(py, value))
             .transpose()
     }
 
-    /// Queues a datagram, waiting for a free slot. A cancelled send may
-    /// already have admitted the datagram.
-    fn send_datagram_wait<'p>(&self, data: &Bound<'p, PyAny>) -> PyResult<Bound<'p, PyAny>> {
-        datagram::wait(self.0.clone(), data)
-    }
-
-    fn read_datagram<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
+    /// Measure a round trip in seconds.
+    fn ping<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
         let s = self.0.clone();
-        returned_first(py, self.2.datagrams.get_or_init(Arc::default), async move {
-            s.read_datagram().await.map(rt::Bin).map_err(session_err)
+        future_into_py(py, async move {
+            s.observation()
+                .ping()
+                .await
+                .map(|d| d.as_secs_f64())
+                .map_err(session_err)
         })
     }
 
-    #[getter]
-    fn max_datagram_size(&self) -> Option<usize> {
-        self.0.max_datagram_size()
+    /// Starts buffering directional health events before reading the first event.
+    fn subscribe_pipe_health(&self) {
+        self.0.observation().subscribe_pipe_health();
     }
 
-    #[getter]
-    fn path_datagram_size(&self) -> Option<usize> {
-        self.0.path_datagram_size()
+    /// Snapshot statistics for all session pipes.
+    fn pipe_stats<'p>(&self, py: Python<'p>) -> PyResult<Vec<Bound<'p, PyAny>>> {
+        self.0
+            .observation()
+            .pipe_stats()
+            .iter()
+            .map(|s| stats_dict(py, s))
+            .collect()
+    }
+}
+/// Session membership view.
+#[pyclass(frozen, module = "zmux")]
+struct Membership(zmux::Session);
+#[pymethods]
+impl Membership {
+    /// Reads the local occupancy and directional coverage in one snapshot.
+    fn capacity<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        control::capacity_obj(py, self.0.membership().capacity())
     }
 
-    /// Starts the graceful close with the application error `code` and
-    /// `reason` (0 and empty: a close without error) and returns without
-    /// blocking: the data the streams wrote is sent first, so that the peer
-    /// reads it ahead of the code, then `CONNECTION_CLOSE` is handed to every
-    /// usable carrier, all within 1 s; streams still open are not waited
-    /// for and fail with the session's error. `wait_closed` waits for the
-    /// end. Idempotent with `abort`: the first call of either decides what
-    /// is sent, code and reason included; an `abort` while the close is
-    /// still flushing ends it at once.
-    #[pyo3(signature = (code=0, reason=b"".to_vec()))]
-    fn close(&self, #[pyo3(from_py_with = ranged)] code: u64, reason: Vec<u8>) -> PyResult<()> {
-        // The close starts with the call; its future only waits.
-        drop(self.0.close_with_error(varint(code)?, &reason));
-        Ok(())
-    }
-
-    /// Ends the session at once with the application error `code` and
-    /// `reason`, draining nothing: data not yet sent is discarded and
-    /// `CONNECTION_CLOSE` goes in the background. Returns at once. An abort
-    /// while a close is still flushing discards what remains unsent.
-    #[pyo3(signature = (code, reason=b"".to_vec()))]
-    fn abort(&self, #[pyo3(from_py_with = ranged)] code: u64, reason: Vec<u8>) -> PyResult<()> {
-        self.0.abort(varint(code)?, &reason);
-        Ok(())
-    }
-
-    /// Graceful shutdown: GOAWAY, then close once the streams ended.
-    #[pyo3(signature = (code=0, reason=b"".to_vec()))]
-    fn shutdown<'p>(
+    /// Waits for capacity to change after the given observation watermark.
+    fn capacity_changed<'py>(
         &self,
-        py: Python<'p>,
-        #[pyo3(from_py_with = ranged)] code: u64,
-        reason: Vec<u8>,
-    ) -> PyResult<Bound<'p, PyAny>> {
-        let s = self.0.clone();
-        let code = varint(code)?;
+        py: Python<'py>,
+        #[pyo3(from_py_with = ranged)] observed: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let session = self.0.clone();
         future_into_py(py, async move {
-            s.shutdown(code, &reason).await.map_err(session_err)
-        })
-    }
-
-    /// Waits for the session's whole end and returns the
-    /// `SessionClosedError` that describes it (it is not raised). It
-    /// returns once every pipe's inbound side has ended (the peer read the
-    /// close and ended its side) or the linger timeout has passed, so a
-    /// return before the linger confirms that the peer read the close.
-    /// "Delivered, or given up after d" is `async with asyncio.timeout(d):
-    /// await s.wait_closed()`; a timeout changes nothing in the session.
-    fn wait_closed<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
-        let s = self.0.clone();
-        future_into_py(py, async move {
-            let e = s.closed().await;
+            let capacity = session.membership().capacity_changed(observed).await;
             Ok(rt::deferred(move |py| {
-                Ok(session_err(e).into_value(py).into_any())
+                Ok(control::capacity_obj(py, capacity)?.unbind())
             }))
         })
     }
 
-    fn ping<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
-        let s = self.0.clone();
+    /// Looks up the member currently owning an attachment.
+    fn member_of(&self, #[pyo3(from_py_with = ranged)] pipe: u64) -> Option<u64> {
+        self.0
+            .membership()
+            .member_of(zmux::PipeId::new(pipe))
+            .map(|id| id.0)
+    }
+
+    /// Installs a newer local capacity and authorization policy.
+    /// Set `policy.revoke_join_authorization` to advance the authorization
+    /// generation and revoke previously authorized inbound attachments.
+    #[setter]
+    fn set_session_policy(&self, py: Python<'_>, policy: Bound<'_, PyAny>) -> PyResult<()> {
+        let lp = rt::LoopRef::running(py, "set_session_policy")?;
+        let policy = control::policy_of(&policy, &lp)?;
+        self.0
+            .membership()
+            .set_session_policy(policy)
+            .map_err(|e| raise("SessionPolicyError", &e, false, None))
+    }
+
+    /// Reserves a batch immediately.
+    fn begin_change(&self, request: Bound<'_, PyAny>) -> PyResult<control::CapacityChange> {
+        self.0
+            .membership()
+            .begin_change(control::change_request(&request)?)
+            .map(control::CapacityChange)
+            .map_err(change_error)
+    }
+
+    /// Waits for admission. Cancelling this wait withdraws its place in the queue.
+    fn queue_change<'py>(
+        &self,
+        py: Python<'py>,
+        request: Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let request = control::change_request(&request)?;
+        let session = self.0.clone();
         future_into_py(py, async move {
-            s.ping().await.map(|d| d.as_secs_f64()).map_err(session_err)
+            session
+                .membership()
+                .queue_change(request)
+                .map_err(change_error)?
+                .wait()
+                .await
+                .map(control::CapacityChange)
+                .map_err(change_error)
         })
     }
 
-    /// The next session event, or `None` once the session ended.
-    fn next_event<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
-        let s = self.0.clone();
-        returned_first(py, self.2.events.get_or_init(Arc::default), async move {
-            match s.next_event().await {
-                Some(e) => Ok(Some(rt::deferred(move |py| event_obj(py, &e)))),
-                None => Ok(None),
-            }
-        })
+    /// Revalidates every live outbound pipe after a network change.
+    fn revalidate_pipes(&self) -> PyResult<()> {
+        self.0.membership().revalidate_pipes().map_err(pipe_err)
+    }
+    /// Current policy, including the authorizer and automatic limit intent.
+    #[getter]
+    fn session_policy<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        control::policy_obj(py, self.0.membership().session_policy())
+    }
+}
+/// Session tuning view.
+#[pyclass(frozen, module = "zmux")]
+struct Tuning(zmux::Session);
+#[pymethods]
+impl Tuning {
+    /// The liveness settings in effect, defaults filled in. Assigning a
+    /// `Liveness` replaces them as a whole (a field left at its default is
+    /// the default); invalid ones raise `ValueError` and change nothing.
+    #[getter]
+    fn liveness<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
+        liveness_obj(py, &self.0.tuning().liveness())
     }
 
-    /// Session events as an async iterator.
-    fn events(&self) -> EventStream {
-        EventStream(
-            self.0.clone(),
-            self.2.events.get_or_init(Arc::default).clone(),
-        )
+    #[setter]
+    fn set_liveness(&self, liveness: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.0
+            .tuning()
+            .set_liveness(&self::liveness(liveness)?)
+            .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
-    /// Received datagrams as an async iterator.
-    fn datagrams(&self) -> DatagramStream {
-        DatagramStream(
-            self.0.clone(),
-            self.2.datagrams.get_or_init(Arc::default).clone(),
-        )
+    /// Raises the streams the peer may have open and sends the credit; the
+    /// credit only grows, so 0 raises nothing.
+    #[pyo3(signature = (*, bidi=0, uni=0))]
+    fn raise_incoming_streams(&self, bidi: i128, uni: i128) -> PyResult<()> {
+        let count = |n: &str, v: i128| {
+            u64::try_from(v)
+                .map_err(|_| PyValueError::new_err(format!("{n} is a non-negative integer")))
+        };
+        self.0
+            .tuning()
+            .raise_incoming_streams(count("bidi", bidi)?, count("uni", uni)?)
+            .map_err(value_err)
+    }
+
+    /// The default scheduling policy of new stream data.
+    fn scheduler<'p>(&self, py: Python<'p>, direction: &str) -> PyResult<Bound<'p, PyAny>> {
+        Ok(typed(
+            py,
+            "Scheduler",
+            policy_name(&self.0.tuning().scheduler(schedule_direction(direction)?)).to_owned(),
+        ))
+    }
+
+    /// Set the scheduling policy for one direction.
+    fn set_scheduler(&self, direction: &str, scheduler: &Bound<'_, PyAny>) -> PyResult<()> {
+        let p = scheduler_of(Some(scheduler))?
+            .ok_or_else(|| PyValueError::new_err("scheduler has no off setting"))?;
+        self.0
+            .tuning()
+            .set_scheduler(schedule_direction(direction)?, p);
+        Ok(())
+    }
+}
+/// Session shaping view.
+#[pyclass(frozen, module = "zmux")]
+struct Shaping(zmux::Session);
+#[pymethods]
+impl Shaping {
+    /// The shaping limits in effect. Assigning replaces them; invalid ones
+    /// raise `ValueError` and change nothing.
+    #[getter]
+    fn limits<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
+        shaping::limits_obj(py, &self.0.shaping().limits())
+    }
+
+    #[setter]
+    fn set_limits(&self, limits: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.0
+            .shaping()
+            .set_limits(shaping::limits_of(limits)?)
+            .map_err(value_err)
     }
 
     /// The shaper in force on every outbound pipe, as an opaque
@@ -4113,7 +4022,7 @@ impl Session {
     /// `None` for no shaping.
     #[getter]
     fn shaper(&self) -> Option<shaping::InstalledShaper> {
-        self.0.shaper().map(shaping::InstalledShaper)
+        self.0.shaping().shaper().map(shaping::InstalledShaper)
     }
     #[setter]
     fn set_shaper(&self, shaper: Option<Bound<'_, PyAny>>) -> PyResult<()> {
@@ -4121,9 +4030,9 @@ impl Session {
     }
 
     /// The session's shaping readings.
-    fn shaping_meters<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
-        let m = self.0.shaping_meters();
-        let accounts = match self.0.shaping_budget() {
+    fn meters<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
+        let m = self.0.shaping().meters();
+        let accounts = match self.0.shaping().budget() {
             Some(budget) => shaping::account_meters(py, &m, &budget)?,
             None => PyDict::new(py),
         };
@@ -4141,16 +4050,17 @@ impl Session {
     /// configured one, the built-in one before any is installed, or `None`
     /// while shaping is disabled.
     #[getter]
-    fn shaping_budget<'p>(&self, py: Python<'p>) -> PyResult<Option<Bound<'p, PyAny>>> {
+    fn budget<'p>(&self, py: Python<'p>) -> PyResult<Option<Bound<'p, PyAny>>> {
         self.0
-            .shaping_budget()
+            .shaping()
+            .budget()
             .map(|budget| shaping::budget_obj(py, &budget))
             .transpose()
     }
 
     /// The shaping counters of the session.
-    fn shaping_stats<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
-        let st = self.0.shaping_stats();
+    fn stats<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
+        let st = self.0.shaping().stats();
         let d = PyDict::new(py);
         d.set_item("generation", st.generation)?;
         d.set_item("boundary", helpers::snake(&kind_of(&st.boundary)))?;
@@ -4208,6 +4118,398 @@ impl Session {
         d.set_item("faults", st.faults)?;
         d.set_item("handshake_unplanned", st.handshake_unplanned)?;
         Ok(d.into_any())
+    }
+}
+#[pymethods]
+impl Session {
+    /// Wait for the driver to return transient carrier buffers before sampling.
+    #[cfg(feature = "footprint")]
+    fn wait_quiescent<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let session = self.0.clone();
+        future_into_py(py, async move {
+            session.wait_quiescent().await;
+            Ok(())
+        })
+    }
+
+    /// Bytes adopted and copied by the core at the write boundary.
+    #[cfg(feature = "test-hooks")]
+    #[pyo3(name = "_test_write_bytes")]
+    fn test_write_bytes(&self) -> (u64, u64) {
+        let work = zmux::__private::test_hooks::driver_work(&self.0);
+        (work.adopted_bytes, work.copied_bytes)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[pyo3(name = "_test_revision")]
+    fn test_revision(&self) -> host::TestRevision {
+        host::TestRevision::new(zmux::__private::test_hooks::session_revisions(&self.0))
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[pyo3(name = "_test_read_loan_slots")]
+    fn test_read_loan_slots(&self, slots: usize) -> PyResult<()> {
+        if !zmux::__private::test_hooks::limit_read_leases(&self.0, slots) {
+            return Err(PyValueError::new_err("the read lease limit is already set"));
+        }
+        Ok(())
+    }
+
+    /// Establish a session over this carrier with the required role.
+    #[staticmethod]
+    #[pyo3(signature=(pipe,*,role,config=None))]
+    fn start<'p>(
+        py: Python<'p>,
+        pipe: &PipeIo,
+        role: &Bound<'_, PyAny>,
+        config: Option<Bound<'p, PyAny>>,
+    ) -> PyResult<Bound<'p, PyAny>> {
+        start(py, pipe, config, role_of(role)?)
+    }
+
+    /// The value the listener's admission gave the carrier that started
+    /// the session (`AdmissionVerdict.accept(value=...)`; a split bootstrap's
+    /// uplink's), for the session's lifetime; `None` without one and on a
+    /// client.
+    #[getter]
+    fn admitted(&self, py: Python<'_>) -> Option<Py<PyAny>> {
+        admission::admitted_obj(py, self.0.admitted().as_ref())
+    }
+
+    /// Waits for stream credit with the preamble fixed for the first frame.
+    /// A cancelled opener gives up its place in the credit queue.
+    #[pyo3(signature = (*, info=None, tlvs=None, pipe_carrier=false, priority=None, peer_priority=None))]
+    fn open_bi<'p>(
+        &self,
+        py: Python<'p>,
+        info: Option<Vec<u8>>,
+        tlvs: Option<Vec<(u64, Vec<u8>)>>,
+        pipe_carrier: bool,
+        priority: Option<Prio>,
+        peer_priority: Option<Prio>,
+    ) -> PyResult<Bound<'p, PyAny>> {
+        let s = self.0.clone();
+        let p = preamble(info, tlvs, pipe_carrier);
+        let prios = Prios::new(priority, peer_priority);
+        future_into_py(py, async move {
+            let pair = s.open_bi(p.as_ref()).await.map_err(open_err)?;
+            prios.apply(&pair)?;
+            Ok(rt::deferred(move |py| bi(py, pair)))
+        })
+    }
+
+    /// Opens a bidirectional stream with the preamble (`info`, `tlvs`) and
+    /// wraps it as a `zmux.helpers.PacketStream`.
+    #[pyo3(signature = (*, info=None, tlvs=None, policy="prefer_datagram",
+        max_packet=zmux::helpers::DEFAULT_MAX_PACKET))]
+    fn open_packet_stream<'p>(
+        &self,
+        py: Python<'p>,
+        info: Option<Vec<u8>>,
+        tlvs: Option<Vec<(u64, Vec<u8>)>>,
+        policy: &str,
+        max_packet: usize,
+    ) -> PyResult<Bound<'p, PyAny>> {
+        let s = self.0.clone();
+        let p = preamble(info, tlvs, false).unwrap_or_default();
+        let opts = packet::options(policy, max_packet)?;
+        future_into_py(py, async move {
+            let (tx, rx) = s.open_bi(Some(&p)).await.map_err(open_err)?;
+            let ps = zmux::helpers::PacketStream::wrap(tx, rx, opts);
+            Ok(packet::PacketStream::from(ps))
+        })
+    }
+
+    /// Opens a bidirectional stream as an asyncio-style pair
+    /// `(StreamPairReader, StreamPairWriter)`: the reader offers
+    /// `asyncio.StreamReader`'s reads, the writer `asyncio.StreamWriter`'s
+    /// writes (`high_water` the queued bytes above which `drain` waits,
+    /// `limit` the reader's buffer limit). The other keywords are those of
+    /// `open_bi`.
+    #[pyo3(signature = (*, info=None, tlvs=None, priority=None, peer_priority=None,
+        high_water=65536, limit=65536))]
+    #[allow(clippy::too_many_arguments)]
+    fn open_stream_pair<'p>(
+        &self,
+        py: Python<'p>,
+        info: Option<Vec<u8>>,
+        tlvs: Option<Vec<(u64, Vec<u8>)>>,
+        priority: Option<Prio>,
+        peer_priority: Option<Prio>,
+        high_water: usize,
+        limit: usize,
+    ) -> PyResult<Bound<'p, PyAny>> {
+        let s = self.0.clone();
+        let p = preamble(info, tlvs, false);
+        let prios = Prios::new(priority, peer_priority);
+        future_into_py(py, async move {
+            let pair = s.open_bi(p.as_ref()).await.map_err(open_err)?;
+            prios.apply(&pair)?;
+            Ok(rt::deferred(move |py| {
+                let (send, recv) = pair;
+                let pair = py
+                    .import("zmux._streams")?
+                    .getattr("_stream_pair")?
+                    .call1((
+                        SendStream::wrap(send),
+                        RecvStream::wrap(recv),
+                        high_water,
+                        limit,
+                    ))?;
+                Ok(pair.unbind())
+            }))
+        })
+    }
+
+    /// Opens a bidirectional stream if stream credit is available now;
+    /// `OpenError` otherwise. Never waits.
+    #[pyo3(signature = (*, info=None, tlvs=None, pipe_carrier=false, priority=None, peer_priority=None))]
+    fn try_open_bi(
+        &self,
+        py: Python<'_>,
+        info: Option<Vec<u8>>,
+        tlvs: Option<Vec<(u64, Vec<u8>)>>,
+        pipe_carrier: bool,
+        priority: Option<Prio>,
+        peer_priority: Option<Prio>,
+    ) -> PyResult<Py<PyAny>> {
+        let prios = Prios::new(priority, peer_priority);
+        let pair = self
+            .0
+            .try_open_bi(preamble(info, tlvs, pipe_carrier).as_ref())
+            .map_err(open_err)?;
+        prios.apply(&pair)?;
+        bi(py, pair)
+    }
+
+    /// Opens a carrier stream (`PIPE_CARRIER`) for a nested session, with the
+    /// open info `info` and the application TLVs `tlvs`; returns its
+    /// `PipeIo`.
+    #[pyo3(signature = (*, info=None, tlvs=None))]
+    fn open_pipe_stream<'p>(
+        &self,
+        py: Python<'p>,
+        info: Option<Vec<u8>>,
+        tlvs: Option<Vec<(u64, Vec<u8>)>>,
+    ) -> PyResult<Bound<'p, PyAny>> {
+        let s = self.0.clone();
+        let p = preamble(info, tlvs, false).unwrap_or_default();
+        future_into_py(py, async move {
+            s.open_pipe_stream(&p)
+                .await
+                .map(PipeIo::wrap)
+                .map_err(open_err)
+        })
+    }
+
+    /// Waits for unidirectional stream credit with the preamble fixed for
+    /// the first frame. A cancelled opener gives up its place.
+    #[pyo3(signature = (*, info=None, tlvs=None, priority=None))]
+    fn open_uni<'p>(
+        &self,
+        py: Python<'p>,
+        info: Option<Vec<u8>>,
+        tlvs: Option<Vec<(u64, Vec<u8>)>>,
+        priority: Option<Prio>,
+    ) -> PyResult<Bound<'p, PyAny>> {
+        let s = self.0.clone();
+        let p = preamble(info, tlvs, false);
+        let prio = priority.map(|p| p.0);
+        future_into_py(py, async move {
+            let send = s.open_uni(p.as_ref()).await.map_err(open_err)?;
+            if let Some(pr) = prio {
+                send.set_priority(pr).map_err(stream_err)?;
+            }
+            Ok(SendStream::wrap(send))
+        })
+    }
+
+    /// Opens a unidirectional stream if stream credit is available now;
+    /// `OpenError` otherwise. Never waits.
+    #[pyo3(signature = (*, info=None, tlvs=None, priority=None))]
+    fn try_open_uni(
+        &self,
+        info: Option<Vec<u8>>,
+        tlvs: Option<Vec<(u64, Vec<u8>)>>,
+        priority: Option<Prio>,
+    ) -> PyResult<SendStream> {
+        let prio = priority.map(|p| p.0);
+        let send = self
+            .0
+            .try_open_uni(preamble(info, tlvs, false).as_ref())
+            .map_err(open_err)?;
+        if let Some(pr) = prio {
+            send.set_priority(pr).map_err(stream_err)?;
+        }
+        Ok(SendStream::wrap(send))
+    }
+
+    /// Accept the next bidirectional stream.
+    fn accept_bi<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
+        let s = self.0.clone();
+        returned_first(py, self.2.bi.get_or_init(Arc::default), async move {
+            let pair = s.accept_bi().await.map_err(session_err)?;
+            Ok(rt::deferred(move |py| bi(py, pair)))
+        })
+    }
+
+    /// Accept the next unidirectional stream.
+    fn accept_uni<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
+        let s = self.0.clone();
+        returned_first(py, self.2.uni.get_or_init(Arc::default), async move {
+            Ok(RecvStream::wrap(s.accept_uni().await.map_err(session_err)?))
+        })
+    }
+
+    /// Admits a datagram with local send options.
+    #[pyo3(signature = (data, *, options=None))]
+    fn try_send_datagram(
+        &self,
+        data: Bound<'_, PyAny>,
+        options: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        let options = datagram::options(options)?;
+        datagram::send(
+            &data,
+            |view| self.0.try_reserve_datagram_chunk(view, options),
+            |len| self.0.try_reserve_datagram(len, options),
+        )
+    }
+
+    /// Reads the currently eligible original-copy and native payload limits.
+    fn datagram_path<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        datagram::path_obj(py, self.0.datagram_path())
+    }
+
+    /// Queues a datagram, waiting for a free slot. A cancelled send may
+    /// already have admitted the datagram.
+    #[pyo3(signature=(data,*,options=None))]
+    fn send_datagram_wait<'p>(
+        &self,
+        data: &Bound<'p, PyAny>,
+        options: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Bound<'p, PyAny>> {
+        datagram::wait(
+            datagram::Flow::Session(self.0.clone()),
+            data,
+            datagram::options(options)?,
+            zmux::DatagramWait::QueueAndMemory,
+        )
+    }
+
+    /// Wait only for memory, applying immediate queue admission.
+    #[pyo3(signature=(data,*,options=None))]
+    fn send_datagram_wait_memory<'p>(
+        &self,
+        data: &Bound<'p, PyAny>,
+        options: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Bound<'p, PyAny>> {
+        datagram::wait(
+            datagram::Flow::Session(self.0.clone()),
+            data,
+            datagram::options(options)?,
+            zmux::DatagramWait::MemoryOnly,
+        )
+    }
+    /// Receive the next session datagram.
+    fn receive_datagram<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
+        let s = self.0.clone();
+        returned_first(py, self.2.datagrams.get_or_init(Arc::default), async move {
+            s.receive_datagram().await.map(rt::Bin).map_err(session_err)
+        })
+    }
+
+    #[getter]
+    /// Structural datagram payload ceiling, independent of current path availability.
+    fn max_datagram_payload(&self) -> Option<usize> {
+        self.0.max_datagram_payload()
+    }
+
+    /// Starts the graceful close with the application error `code` and
+    /// `reason` (0 and empty: a close without error) and returns without
+    /// blocking: the data the streams wrote is sent first, so that the peer
+    /// reads it ahead of the code, then `CONNECTION_CLOSE` is handed to every
+    /// usable carrier, all within 1 s; streams still open are not waited
+    /// for and fail with the session's error. `wait_closed` waits for the
+    /// end. Idempotent with `abort`: the first call of either decides what
+    /// is sent, code and reason included; an `abort` while the close is
+    /// still flushing ends it at once.
+    #[pyo3(signature = (code=0, reason=b"".to_vec()))]
+    fn close(&self, #[pyo3(from_py_with = ranged)] code: u64, reason: Vec<u8>) -> PyResult<()> {
+        // The close starts with the call; its future only waits.
+        drop(self.0.close(varint(code)?, &reason));
+        Ok(())
+    }
+
+    /// Ends the session at once with the application error `code` and
+    /// `reason`, draining nothing: data not yet sent is discarded and
+    /// `CONNECTION_CLOSE` goes in the background. Returns at once. An abort
+    /// while a close is still flushing discards what remains unsent.
+    #[pyo3(signature = (code, reason=b"".to_vec()))]
+    fn abort(&self, #[pyo3(from_py_with = ranged)] code: u64, reason: Vec<u8>) -> PyResult<()> {
+        self.0.abort(varint(code)?, &reason);
+        Ok(())
+    }
+
+    /// Send GOAWAY and wait for all reliable output to reach a carrier.
+    /// Abandoned output raises `DrainIncompleteError`. A concurrent terminal
+    /// failure keeps its own type with the drain failure as its cause.
+    #[pyo3(signature = (code=0, reason=b"".to_vec()))]
+    fn shutdown<'p>(
+        &self,
+        py: Python<'p>,
+        #[pyo3(from_py_with = ranged)] code: u64,
+        reason: Vec<u8>,
+    ) -> PyResult<Bound<'p, PyAny>> {
+        let s = self.0.clone();
+        let code = varint(code)?;
+        future_into_py(py, async move {
+            s.shutdown(code, &reason).await.map_err(session_err)
+        })
+    }
+
+    /// Waits for the session's whole end and returns the
+    /// `SessionClosedError` that describes it (it is not raised). It
+    /// returns once every pipe's inbound side has ended (the peer read the
+    /// close and ended its side) or the linger timeout has passed, so a
+    /// return before the linger confirms that the peer read the close.
+    /// "Delivered, or given up after d" is `async with asyncio.timeout(d):
+    /// await s.wait_closed()`; a timeout changes nothing in the session.
+    fn wait_closed<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
+        let s = self.0.clone();
+        future_into_py(py, async move {
+            let e = s.closed().await;
+            Ok(rt::deferred(move |py| {
+                Ok(session_err(e).into_value(py).into_any())
+            }))
+        })
+    }
+
+    /// The next session event, or `None` once the session ended.
+    fn next_event<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
+        let s = self.0.clone();
+        returned_first(py, self.2.events.get_or_init(Arc::default), async move {
+            match s.next_event().await {
+                Some(e) => Ok(Some(rt::deferred(move |py| event_obj(py, &e)))),
+                None => Ok(None),
+            }
+        })
+    }
+
+    /// Session events as an async iterator.
+    fn events(&self) -> EventStream {
+        EventStream(
+            self.0.clone(),
+            self.2.events.get_or_init(Arc::default).clone(),
+        )
+    }
+
+    /// Received datagrams as an async iterator.
+    fn datagrams(&self) -> DatagramStream {
+        DatagramStream(
+            self.0.clone(),
+            self.2.datagrams.get_or_init(Arc::default).clone(),
+        )
     }
 
     /// A statistics snapshot.
@@ -4284,6 +4586,7 @@ impl Session {
         d.set_item("min_rtt", dur(st.min_rtt))?;
         d.set_item("latest_rtt", dur(st.latest_rtt))?;
         d.set_item("mean_deviation", dur(st.mean_deviation))?;
+        d.set_item("drain_outcome", helpers::snake(&kind_of(&st.drain_outcome)))?;
         d.set_item("suspended_time", st.suspended_time.as_secs_f64())?;
         d.set_item("carrier", st.carrier.map(zmux::CarrierKind::name))?;
         let tries = st
@@ -4310,8 +4613,8 @@ impl Session {
         pipe: &PipeIo,
         options: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'p, PyAny>> {
-        let io = pipe.take()?;
         let options = pipe_options(options)?;
+        let io = pipe.take()?;
         let owner = slf.clone().unbind();
         let session = slf.get().0.clone();
         future_into_py(slf.py(), async move {
@@ -4320,91 +4623,7 @@ impl Session {
         })
     }
 
-    /// Reads the local occupancy and directional coverage in one snapshot.
-    fn capacity<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        control::capacity_obj(py, self.0.capacity())
-    }
-
-    /// Waits for capacity to change after the given observation watermark.
-    fn capacity_changed<'py>(
-        &self,
-        py: Python<'py>,
-        #[pyo3(from_py_with = ranged)] observed: u64,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let session = self.0.clone();
-        future_into_py(py, async move {
-            let capacity = session.capacity_changed(observed).await;
-            Ok(rt::deferred(move |py| {
-                Ok(control::capacity_obj(py, capacity)?.unbind())
-            }))
-        })
-    }
-
-    /// Returns the members currently indexed by the session.
-    fn members<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        control::members_obj(py, &self.0.members())
-    }
-
-    /// Looks up the member currently owning an attachment.
-    fn member_for_pipe(&self, #[pyo3(from_py_with = ranged)] pipe: u64) -> Option<u64> {
-        self.0
-            .member_for_pipe(zmux::PipeId::new(pipe))
-            .map(|id| id.0)
-    }
-
-    /// Installs a newer local capacity and authorization policy.
-    /// Set `policy.revoke_join_authorization` to advance the authorization
-    /// generation and revoke previously authorized inbound attachments.
-    fn set_session_policy(&self, py: Python<'_>, policy: Bound<'_, PyAny>) -> PyResult<()> {
-        let lp = rt::LoopRef::running(py, "set_session_policy")?;
-        let policy = control::policy_of(&policy, &lp)?;
-        self.0
-            .set_session_policy(policy)
-            .map_err(|e| raise("SessionPolicyError", &e, false, None))
-    }
-
-    /// Reserves a batch immediately.
-    fn begin_change(&self, request: Bound<'_, PyAny>) -> PyResult<control::CapacityChange> {
-        self.0
-            .begin_change(control::change_request(&request)?)
-            .map(control::CapacityChange)
-            .map_err(change_error)
-    }
-
-    /// Waits for admission. Cancelling this wait withdraws its place in the queue.
-    fn queue_change<'py>(
-        &self,
-        py: Python<'py>,
-        request: Bound<'_, PyAny>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let request = control::change_request(&request)?;
-        let session = self.0.clone();
-        future_into_py(py, async move {
-            session
-                .queue_change(request)
-                .map_err(change_error)?
-                .wait()
-                .await
-                .map(control::CapacityChange)
-                .map_err(change_error)
-        })
-    }
-
-    /// Starts buffering directional health events before reading the first event.
-    fn subscribe_pipe_health(&self) {
-        self.0.subscribe_pipe_health();
-    }
-
-    /// Revalidates every live outbound pipe after a network change.
-    fn revalidate_pipes(&self) -> PyResult<()> {
-        self.0.revalidate_pipes().map_err(pipe_err)
-    }
-
-    /// Starts a session epoch exchange as soon as this end is Stable.
-    fn advance_epoch(&self) -> PyResult<()> {
-        self.0.advance_epoch().map_err(pipe_err)
-    }
-
+    /// List the currently attached pipes.
     fn pipes(slf: &Bound<'_, Self>) -> Vec<Pipe> {
         let owner = slf.clone().unbind();
         pipes_of(slf.py(), slf.get().0.pipes(), &owner)
@@ -4425,116 +4644,62 @@ impl Session {
         .pop()
     }
 
-    fn pipe_stats<'p>(&self, py: Python<'p>) -> PyResult<Vec<Bound<'p, PyAny>>> {
-        self.0
-            .pipe_stats()
-            .iter()
-            .map(|s| stats_dict(py, s))
-            .collect()
-    }
-
-    /// The session's role: `Role.CLIENT` or `Role.SERVER`, negotiated when
-    /// it was started as auto.
-    #[getter]
-    fn role<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
-        role_obj(py, self.0.role())
-    }
     /// The session's identifier in this process, the one its tracer is told.
     #[getter]
     fn id(&self) -> u64 {
         self.0.id().get()
     }
-    #[getter]
-    fn rtt(&self) -> Option<f64> {
-        self.0.rtt().map(|d| d.as_secs_f64())
-    }
-    #[getter]
-    fn protocol(&self) -> Option<String> {
-        self.0.protocol()
-    }
-    #[getter]
-    fn is_plain_qmux_peer(&self) -> bool {
-        self.0.is_plain_qmux_peer()
-    }
-    /// Whether establishment has completed.
-    #[getter]
-    fn is_established(&self) -> bool {
-        self.0.is_established()
-    }
-    /// The `QMux` version in use (`"draft-02"`, the only one).
-    #[getter]
-    fn qmux_version(&self) -> &'static str {
-        self.0.qmux_version()
-    }
-    /// The TLS or QUIC handshake this process ran for the bootstrap carrier
-    /// (`TlsState`), or `None` where TLS ends outside the process or the
-    /// carrier has none.
-    #[getter]
-    fn tls<'p>(&self, py: Python<'p>) -> PyResult<Option<Bound<'p, PyAny>>> {
-        self.0.tls().map(|s| tls_state_obj(py, &s)).transpose()
-    }
-    /// DATAGRAM support of each side (`Support`).
-    #[getter]
-    fn datagram_support<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
-        support_obj(py, self.0.datagram_support())
-    }
-    /// `RESET_STREAM_AT` support of each side (`Support`).
-    #[getter]
-    fn reset_stream_at_support<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
-        support_obj(py, self.0.reset_stream_at_support())
-    }
-    /// What became of multipath (`Multipath`).
-    #[getter]
-    fn multipath<'p>(&self, py: Python<'p>) -> Bound<'p, PyAny> {
-        let v = match self.0.multipath() {
-            zmux::Multipath::InUse => "in_use",
-            zmux::Multipath::PeerDeclined => "peer_declined",
-            zmux::Multipath::JoinSecurityUnavailable => "join_security_unavailable",
-            _ => "off",
-        };
-        typed(py, "Multipath", v.to_owned())
-    }
-    /// Whether pipe acknowledgements are in use.
-    #[getter]
-    fn pipe_ack_in_use(&self) -> bool {
-        self.0.pipe_ack_in_use()
-    }
-    /// Whether resume is in use.
-    #[getter]
-    fn resume_in_use(&self) -> bool {
-        self.0.resume_in_use()
-    }
-    /// The watermarks of the latest GOAWAY received (`GoAwayReceived`), or
-    /// `None`.
-    #[getter]
-    fn goaway(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        let Some(g) = self.0.goaway() else {
-            return Ok(None);
-        };
-        let d = PyDict::new(py);
-        goaway_fields(&d, &g)?;
-        Ok(Some(
-            types(py)?
-                .getattr("_event")?
-                .call1(("GoAwayReceived", d))?
-                .unbind(),
-        ))
-    }
-    #[getter]
-    fn state<'p>(&self, py: Python<'p>) -> Bound<'p, PyAny> {
-        typed(py, "SessionState", kind_of(&self.0.state()))
-    }
-    /// Ends `Config(hold_first_flight=True)`: what is queued goes in one
-    /// carrier write, as far as one batch holds it. Never blocks.
-    fn release_first_flight(&self) {
-        self.0.release_first_flight();
-    }
-    /// What became of the session's early data.
-    #[getter]
-    fn early_data<'p>(&self, py: Python<'p>) -> Bound<'p, PyAny> {
-        typed(py, "EarlyDataState", kind_of(&self.0.early_data()))
-    }
 
+    /// Read session security.
+    #[getter]
+    fn security(&self, py: Python<'_>) -> PyResult<Py<Security>> {
+        Ok(self
+            .2
+            .security
+            .get_or_try_init(py, || Py::new(py, Security(self.0.clone())))?
+            .clone_ref(py))
+    }
+    /// Read session info.
+    #[getter]
+    fn info(&self) -> SessionInfo {
+        SessionInfo(self.0.info())
+    }
+    /// Read session observation.
+    #[getter]
+    fn observation(&self, py: Python<'_>) -> PyResult<Py<Observation>> {
+        Ok(self
+            .2
+            .observation
+            .get_or_try_init(py, || Py::new(py, Observation(self.0.clone())))?
+            .clone_ref(py))
+    }
+    /// Read session membership.
+    #[getter]
+    fn membership(&self, py: Python<'_>) -> PyResult<Py<Membership>> {
+        Ok(self
+            .2
+            .membership
+            .get_or_try_init(py, || Py::new(py, Membership(self.0.clone())))?
+            .clone_ref(py))
+    }
+    /// Read session tuning.
+    #[getter]
+    fn tuning(&self, py: Python<'_>) -> PyResult<Py<Tuning>> {
+        Ok(self
+            .2
+            .tuning
+            .get_or_try_init(py, || Py::new(py, Tuning(self.0.clone())))?
+            .clone_ref(py))
+    }
+    /// Read session shaping.
+    #[getter]
+    fn shaping(&self, py: Python<'_>) -> PyResult<Py<Shaping>> {
+        Ok(self
+            .2
+            .shaping
+            .get_or_try_init(py, || Py::new(py, Shaping(self.0.clone())))?
+            .clone_ref(py))
+    }
     fn __aenter__(slf: Bound<'_, Self>) -> rt::Ready {
         rt::ready(slf.into_any().unbind())
     }
@@ -4552,11 +4717,11 @@ impl Session {
         let s = self.0.clone();
         if !exc_type.is_none() {
             // The close starts with the call; its future only waits.
-            drop(s.close_with_error(zmux::VarInt::from_u32(ZMUX_CANCELLED), b""));
+            drop(s.close(zmux::VarInt::from_u32(ZMUX_CANCELLED), b""));
             return future_into_py(py, async move { Ok(false) });
         }
         future_into_py(py, async move {
-            s.close().await;
+            s.close(0u32.into(), b"").await;
             s.closed().await;
             Ok(false)
         })
@@ -4606,8 +4771,8 @@ fn goaway_fields(d: &Bound<'_, PyDict>, g: &zmux::GoAway) -> PyResult<()> {
     d.set_item("code", g.code)
 }
 
-fn affinity_cause(cause: zmux::AffinityCause) -> String {
-    use zmux::AffinityCause as C;
+fn affinity_cause(cause: zmux::control::AffinityCause) -> String {
+    use zmux::control::AffinityCause as C;
     match cause {
         C::Adopted => "adopted".into(),
         C::Initial => "initial".into(),
@@ -4736,7 +4901,7 @@ fn event_obj(py: Python<'_>, e: &zmux::SessionEvent) -> PyResult<Py<PyAny>> {
             d.set_item("from_", from.as_ref().map(|id| id.0.as_ref()))?;
             d.set_item("to", to.as_ref().map(|id| id.0.as_ref()))?;
             d.set_item("cause", affinity_cause(*cause))?;
-            d.set_item("blocker", blocker.map(zmux::ControllerBlock::name))?;
+            d.set_item("blocker", blocker.map(zmux::control::ControllerBlock::name))?;
             "QuotaCarrierChanged"
         }
         E::PipePriorityChanged {
@@ -4888,7 +5053,7 @@ impl DatagramStream {
     fn __anext__<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
         let s = self.0.clone();
         returned_first(py, &self.1, async move {
-            match s.read_datagram().await {
+            match s.receive_datagram().await {
                 Ok(b) => Ok(rt::Bin(b)),
                 Err(e) => Err(iteration_end(e)),
             }
@@ -4899,8 +5064,9 @@ impl DatagramStream {
 /// A duration in seconds from Python: finite and non-negative, else
 /// `ValueError`.
 pub(crate) fn seconds(name: &str, v: f64) -> PyResult<Duration> {
-    Duration::try_from_secs_f64(v)
-        .map_err(|_| PyValueError::new_err(format!("{name} is a non-negative number of seconds")))
+    Duration::try_from_secs_f64(v).map_err(|_| {
+        PyValueError::new_err(format!("{name}={v}: set a non-negative number of seconds"))
+    })
 }
 
 /// A pipe direction of a `zmux.Direction` or its name.
@@ -5041,6 +5207,7 @@ macro_rules! pipe_fields {
             for (k, v) in kw.into_iter().flatten() {
                 let k: String = k.extract()?;
                 match k.as_str() {
+                    "hold"=>u.hold=PipeFields::Update.parse(&k,&v,pipe_bool)?,
                     $(stringify!($field) => {
                         u.$field = PipeFields::Update.parse(&k, &v, $read)?;
                     })*
@@ -5087,6 +5254,7 @@ pipe_fields! {
             |py, l: &Option<Arc<str>>| pipe_value(py, l.as_deref());
         fate_group: field_count, |_, n: &u64| Ok::<_, PyErr>(*n);
         hold: |name, v| pipe_bool(name, v), |_, h: &bool| Ok::<_, PyErr>(*h);
+        return_on_reply: |name, v| pipe_bool(name, v), |_, h: &bool| Ok::<_, PyErr>(*h);
     }
     updatable {
         send_priority: field_count, pipe_value;
@@ -5361,6 +5529,7 @@ fn stats_dict<'p>(py: Python<'p>, s: &zmux::PipeStats) -> PyResult<Bound<'p, PyA
         types(py)?.getattr("AckDelivery")?.call1((
             monotonic(py, sample.start)?,
             monotonic(py, sample.end)?,
+            sample.interval.as_secs_f64(),
             sample.delivered,
             sample.bytes_per_second,
             kind_of(&sample.load),
@@ -5408,9 +5577,6 @@ fn pipes_of(py: Python<'_>, pipes: Vec<zmux::Pipe>, owner: &Py<Session>) -> Vec<
 }
 
 /// [`pipes_of`], made on the loop's thread.
-fn pipes_later(pipes: Vec<zmux::Pipe>, owner: Py<Session>) -> rt::Deferred {
-    rt::deferred(move |py| pipes_of(py, pipes, &owner).into_py_any(py))
-}
 
 #[pymethods]
 impl Pipe {
@@ -5443,20 +5609,9 @@ impl Pipe {
         admission::admitted_obj(py, self.0.admitted().as_ref())
     }
     /// Waits until the join is confirmed.
-    fn joined<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
+    fn wait_joined<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
         let p = self.0.clone();
-        future_into_py(py, async move { p.joined().await.map_err(pipe_err) })
-    }
-    /// Installs a newer datagram evidence source and clears the path's evidence.
-    #[pyo3(signature = (generation, *, native))]
-    fn set_datagram_source_generation(
-        &self,
-        #[pyo3(from_py_with = ranged)] generation: u64,
-        native: bool,
-    ) -> PyResult<()> {
-        self.0
-            .set_datagram_source_generation(datagram::channel(native), generation)
-            .map_err(pipe_err)
+        future_into_py(py, async move { p.wait_joined().await.map_err(pipe_err) })
     }
 
     /// Waits for the first protocol RTT sample of the send direction.
@@ -5471,7 +5626,7 @@ impl Pipe {
     /// Waits until the peer attached the pipe.
     fn wait_attached<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
         let p = self.0.clone();
-        future_into_py(py, async move { p.attached().await.map_err(pipe_err) })
+        future_into_py(py, async move { p.wait_attached().await.map_err(pipe_err) })
     }
     /// Waits until this end's hold of the pipe settled (`set_hold`).
     fn wait_held<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
@@ -5501,17 +5656,7 @@ impl Pipe {
         let u = pipe_update(fields)?;
         self.0.update(&u).map_err(pipe_err)
     }
-    /// Holds (`True`) or releases (`False`) the attachment for this end: a
-    /// held attachment stays joined and is probed, and carries no traffic
-    /// in either direction. Only the peer releases its own hold, and the
-    /// attachment is held while either end holds it (`PipeStats.held_by`).
-    /// Repeating the current value does nothing. Holding the last
-    /// attachment that serves suspends the session (when it can resume) or
-    /// closes it with `NO_VIABLE_PATH`. `NotNegotiatedError` when the peer
-    /// did not negotiate hold; nothing changes then.
-    fn set_hold(&self, hold: bool) -> PyResult<()> {
-        self.0.set_hold(hold).map_err(pipe_err)
-    }
+
     /// Every option as the pipe holds it: those it was added with, the
     /// fields `update` set, and for a pipe the peer added what the join
     /// made. A field that follows the session (or is unset) reads as
@@ -5551,12 +5696,15 @@ impl Pipe {
         };
         future_into_py(py, async move { Ok(false) })
     }
+    /// Retire the pipe gracefully.
     fn close(&self) -> PyResult<()> {
         self.0.close().map_err(pipe_err)
     }
+    /// Abort the pipe immediately.
     fn abort(&self) -> PyResult<()> {
         self.0.abort().map_err(pipe_err)
     }
+    /// Read the counters of this pipe while it is attached.
     fn stats<'p>(&self, py: Python<'p>) -> PyResult<Option<Bound<'p, PyAny>>> {
         self.0.stats().map(|s| stats_dict(py, &s)).transpose()
     }
@@ -5780,7 +5928,10 @@ impl SendStream {
     /// Writes a prefix of the buffers in order, waiting
     /// until some can be written; how many bytes it took. Strictly
     /// cancel-safe, as `write_some`.
-    fn writev<'p>(slf: &Bound<'p, Self>, buffers: &Bound<'p, PyAny>) -> PyResult<Bound<'p, PyAny>> {
+    fn write_vectored<'p>(
+        slf: &Bound<'p, Self>,
+        buffers: &Bound<'p, PyAny>,
+    ) -> PyResult<Bound<'p, PyAny>> {
         streams_fn(slf.py(), "_writev")?.call1((slf, buffers))
     }
     /// Writes as much of `data` as the part takes now
@@ -5791,7 +5942,7 @@ impl SendStream {
         write::one(&mut stream, data).map(|(n, _)| n)
     }
     /// `try_write` over several buffers in order: the bytes taken.
-    fn try_writev(&self, buffers: &Bound<'_, PyAny>) -> PyResult<usize> {
+    fn try_write_vectored(&self, buffers: &Bound<'_, PyAny>) -> PyResult<usize> {
         let mut stream = self.0.now()?;
         write::vector(&mut stream, buffers)
     }
@@ -5801,8 +5952,13 @@ impl SendStream {
     fn flush(slf: Py<Self>, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
         future_into_py(py, async move {
             {
-                use tokio::io::AsyncWriteExt;
-                slf.get().0.acquire().await?.flush().await.map_err(io_err)
+                slf.get()
+                    .0
+                    .acquire()
+                    .await?
+                    .flush()
+                    .await
+                    .map_err(stream_err)
             }
         })
     }
@@ -5842,10 +5998,10 @@ impl SendStream {
     }
     /// Quote the funded ordinary copy prefix without reserving it.
     /// A write sharing a funded root can progress independently.
-    fn writable(slf: Py<Self>, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+    fn wait_writable(slf: Py<Self>, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
         // Waits for an operation that holds the part, then on the handle:
         // the part stays free for `try_write` meanwhile.
-        let w = slf.get().1.writable();
+        let w = slf.get().1.wait_writable();
         future_into_py(py, async move {
             drop(slf.get().0.acquire().await?);
             w.await.map_err(stream_err)
@@ -5910,60 +6066,70 @@ impl SendStream {
     /// The largest datagram payload the peer accepts on this stream with
     /// the context ID `context`, or `None` without datagram flows.
     #[pyo3(signature = (context=0))]
-    fn max_datagram_size(
+    fn max_datagram_payload(
         &self,
         #[pyo3(from_py_with = ranged)] context: u64,
     ) -> PyResult<Option<usize>> {
-        Ok(self.1.max_datagram_size(context))
+        Ok(self.1.max_datagram_payload(context))
     }
-    /// The largest datagram payload on this stream with the context ID
-    /// `context` that leaves as one carrier datagram, or `None` without
-    /// datagram flows.
-    #[pyo3(signature = (context=0))]
-    fn path_datagram_size(
-        &self,
-        #[pyo3(from_py_with = ranged)] context: u64,
-    ) -> PyResult<Option<usize>> {
-        Ok(self.1.path_datagram_size(context))
-    }
-    /// Sends a datagram of the stream with the context ID `context`.
-    #[pyo3(signature = (payload, context=0))]
-    fn send_datagram(
-        &self,
-        payload: &Bound<'_, PyAny>,
-        #[pyo3(from_py_with = ranged)] context: u64,
-    ) -> PyResult<()> {
-        datagram::send(
-            payload,
-            |view| self.1.try_reserve_datagram_chunk(context, view),
-            |len| self.1.try_reserve_datagram(context, len),
-        )
-    }
+
     /// A snapshot of the stream's statistics.
     fn stats<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
         stream_stats(py, &self.1.stats())
     }
     /// Admits one datagram on this flow with local send options.
-    #[pyo3(signature = (payload, *, options, context=0))]
-    fn send_datagram_with(
+    #[pyo3(signature = (payload, *, options=None, context=0))]
+    fn try_send_datagram(
         &self,
         payload: Bound<'_, PyAny>,
-        options: &Bound<'_, PyAny>,
+        options: Option<&Bound<'_, PyAny>>,
         #[pyo3(from_py_with = ranged)] context: u64,
     ) -> PyResult<()> {
-        let options = datagram::options(Some(options))?;
+        let options = datagram::options(options)?;
         datagram::send(
             &payload,
-            |view| {
-                self.1
-                    .try_reserve_datagram_chunk_with(context, view, options)
-            },
-            |len| self.1.try_reserve_datagram_with(context, len, options),
+            |view| self.1.try_reserve_datagram_chunk(context, view, options),
+            |len| self.1.try_reserve_datagram(context, len, options),
         )
     }
 
+    /// Admit a whole datagram. Cancellation may race admission.
+    #[pyo3(signature=(data,*,context=0,options=None))]
+    fn send_datagram_wait_memory<'p>(
+        &self,
+        data: &Bound<'p, PyAny>,
+        #[pyo3(from_py_with=ranged)] context: u64,
+        options: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Bound<'p, PyAny>> {
+        datagram::wait(
+            datagram::Flow::Stream(self.1.clone(), context),
+            data,
+            datagram::options(options)?,
+            zmux::DatagramWait::MemoryOnly,
+        )
+    }
+    /// Admit a whole datagram. Cancellation may race admission.
+    #[pyo3(signature=(data,*,context=0,options=None))]
+    fn send_datagram_wait<'p>(
+        &self,
+        data: &Bound<'p, PyAny>,
+        #[pyo3(from_py_with=ranged)] context: u64,
+        options: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Bound<'p, PyAny>> {
+        datagram::wait(
+            datagram::Flow::Stream(self.1.clone(), context),
+            data,
+            datagram::options(options)?,
+            zmux::DatagramWait::QueueAndMemory,
+        )
+    }
     /// Sets the outgoing flow's inherited datagram options.
-    fn set_datagram_options(&self, options: &Bound<'_, PyAny>) -> PyResult<()> {
+    #[getter]
+    fn datagram_defaults<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
+        datagram::options_obj(py, zmux::__private::datagram_defaults(&self.1))
+    }
+    #[setter]
+    fn set_datagram_defaults(&self, options: &Bound<'_, PyAny>) -> PyResult<()> {
         self.1
             .set_datagram_options(datagram::options(Some(options))?)
             .map_err(datagram_err)
@@ -6023,6 +6189,7 @@ impl SendStream {
         })
     }
     #[getter]
+    /// Stream ID once the opening frame has been assigned.
     fn id(&self) -> PyResult<Option<u64>> {
         Ok(self.1.id().map(zmux::StreamId::into_inner))
     }
@@ -6417,7 +6584,7 @@ impl RecvStream {
     /// no part, and a cancelled call has no effect; it fails only with the
     /// caller's own bound (`asyncio.timeout`).
     fn wait_readable<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
-        let r = self.2.readable();
+        let r = self.2.wait_readable();
         rt::unit_future_into_py(py, r)
     }
     /// Up to `n` bytes that are there now, without waiting: `bytes`,
@@ -6507,10 +6674,10 @@ impl RecvStream {
         self.2.set_peer_priority(priority.0).map_err(stream_err)
     }
     /// The next datagram of the stream: `(context, payload)`.
-    fn read_datagram(slf: Py<Self>, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+    fn receive_datagram(slf: Py<Self>, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
         future_into_py(py, async move {
             // Holds nothing of the part: a read goes on while this waits.
-            let fut = slf.get().0.acquire().await?.read_datagram_owned();
+            let fut = slf.get().0.acquire().await?.receive_datagram_owned();
             let d = fut.await.map_err(stream_err)?;
             Ok(rt::deferred(move |py| {
                 Ok(types(py)?
@@ -6560,6 +6727,7 @@ impl RecvStream {
         })
     }
     #[getter]
+    /// Whether the stream originated in replayable early data.
     fn is_replayable(&self) -> PyResult<bool> {
         Ok(self.3.replayable)
     }
@@ -6578,6 +6746,7 @@ impl RecvStream {
             .transpose()
     }
     #[getter]
+    /// Stream ID once assigned.
     fn id(&self) -> PyResult<Option<u64>> {
         Ok(self.2.id().map(zmux::StreamId::into_inner))
     }
@@ -6585,37 +6754,138 @@ impl RecvStream {
 
 // ---- listener -------------------------------------------------------------------------
 
+/// The Python `CarrierIdentity` of a carrier's setup: the one view the
+/// listener's hooks share.
+fn identity_obj<'p>(py: Python<'p>, carrier: &zmux::CarrierIdentity) -> PyResult<Bound<'p, PyAny>> {
+    let info = Py::new(py, admission::CarrierInfo(carrier.info.clone()))?;
+    types(py)?.getattr("CarrierIdentity")?.call1((
+        info,
+        admission::admitted_obj(py, carrier.entry.as_ref()),
+        admission::admitted_obj(py, carrier.admitted.as_ref()),
+    ))
+}
+
+/// What the loop made of a `session_config` call.
+type Chosen = Result<Option<zmux::Config>, zmux::RefusalError>;
+
+/// The configuration a hook returned, `None` for the one in force without it.
+fn chosen(v: &Bound<'_, PyAny>) -> PyResult<Option<zmux::Config>> {
+    if v.is_none() {
+        return Ok(None);
+    }
+    Ok(Some((*cfg(Some(v.clone()))?).clone()))
+}
+
+/// The copy of a `zmux.Config` that `SessionRequest.offered` shows.
+fn offered_copy(config: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+    let copy = types(config.py())?.getattr("_offered_copy")?;
+    Ok(copy.call1((config,))?.unbind())
+}
+
 /// A listener's choice of a session's configuration written in Python:
-/// `f(carrier)` returning a `zmux.Config` or `None`, or a coroutine
-/// resolving to one, on `lp`'s loop. An exception or another value is
-/// reported as unraisable and closes the carrier.
-fn session_config_fn(f: Py<PyAny>, lp: rt::LoopRef) -> zmux::SessionConfigFn {
-    let f = Arc::new(f);
-    zmux::SessionConfigFn::new_async(move |c| {
-        lp.decide(
-            &f,
-            move |f| {
-                let py = f.py();
-                let addr = |a: Option<SocketAddr>| a.map(host_port);
-                let carrier = types(py)?.getattr("SessionCarrier")?.call1((
-                    addr(c.source),
-                    addr(c.peer),
-                    c.tls.as_ref().map(|s| tls_state_obj(py, s)).transpose()?,
-                    admission::admitted_obj(py, c.admitted.as_ref()),
-                    c.psk_identity.as_deref().map(|h| PyBytes::new(py, h)),
-                ))?;
-                f.call1((carrier,))
+/// `f(request)` returning a `zmux.Config` or `None`, or a coroutine
+/// resolving to one, on `lp`'s loop. `own` is the listener's `Config`, the
+/// offered one where `offer_config` gave none. An exception refuses the
+/// session ([`seal::host_refusal`]), as another value does.
+fn session_config_fn(f: Py<PyAny>, own: Py<PyAny>, lp: rt::LoopRef) -> zmux::SessionConfigFn {
+    let (f, own) = (Arc::new(f), Arc::new(own));
+    zmux::SessionConfigFn::new_async(move |r| {
+        let (hook, reported, own) = (f.clone(), f.clone(), own.clone());
+        lp.settled(
+            move |py| {
+                let offered = match r.offer_value.as_ref() {
+                    _ if r.offered.is_none() => None,
+                    Some(v) => v.downcast_ref::<Py<PyAny>>().map(|v| v.clone_ref(py)),
+                    None => Some(offered_copy(own.bind(py))?),
+                };
+                let request = types(py)?
+                    .getattr("SessionRequest")?
+                    .call1((identity_obj(py, &r.carrier)?, offered))?;
+                hook.bind(py).call1((request,))
             },
-            |v| {
-                if v.is_none() {
-                    return Ok(Ok(None));
-                }
-                let chosen = (*cfg(Some(v.clone()))?).clone();
-                Ok(Ok(Some(chosen)))
+            move |py, r| -> Chosen {
+                r.and_then(|v| chosen(&v))
+                    .map_err(|e| seal::host_refusal(py, e, Some(reported.bind(py))))
             },
-            || Err("session_config gave no configuration".to_owned()),
+            seal::loop_gone,
         )
     })
+}
+
+/// A listener's parameter offer written in Python: `f(request)` returning
+/// a `zmux.Config` or `None`. It runs where the listener asks, on a thread
+/// of the library, and answers at once. A copy of the returned object goes
+/// along with its configuration, for `SessionRequest.offered`. An exception refuses the
+/// carrier ([`seal::host_refusal`]), as another value does.
+fn offer_config_fn(f: Py<PyAny>) -> zmux::OfferConfigFn {
+    zmux::OfferConfigFn::with_value(move |r| {
+        rt::hook(|py| {
+            let asked = (|| {
+                let layer = r
+                    .layer
+                    .as_ref()
+                    .map(|l| {
+                        types(py)?.getattr("SecureLayer")?.call1((
+                            PyBytes::new(py, &l.handle),
+                            l.profile,
+                            seal::record_mode_obj(py, l.record_mode)?,
+                            PyBytes::new(py, &l.server_key_id),
+                        ))
+                    })
+                    .transpose()?;
+                let request = types(py)?
+                    .getattr("OfferRequest")?
+                    .call1((identity_obj(py, &r.carrier)?, layer))?;
+                let v = f.bind(py).call1((request,))?;
+                let config = chosen(&v)?;
+                config
+                    .map(|c| Ok((c, Arc::new(offered_copy(&v)?) as zmux::AdmittedValue)))
+                    .transpose()
+            })();
+            asked.map_err(|e| seal::host_refusal(py, e, Some(f.bind(py))))
+        })
+        .unwrap_or_else(|| Err(zmux::RefusalError::failed("the interpreter is exiting")))
+    })
+}
+
+/// A listener's `on_abandon` written in Python: `f(carrier, reason)` once
+/// for each new session that never reaches `accept`, a plain call on `lp`'s
+/// loop, including new sessions refused during drain. An exception is
+/// reported as unraisable.
+fn abandon_fn(f: Py<PyAny>, lp: rt::LoopRef) -> zmux::AbandonFn {
+    let f = Arc::new(f);
+    zmux::AbandonFn::new(move |carrier, why| {
+        let (f, carrier, reason) = (f.clone(), carrier.clone(), abandon_reason(why));
+        lp.post_in_context(move |py| {
+            let called = (|| {
+                let reason = typed(py, "AbandonReason", reason.to_owned());
+                f.bind(py)
+                    .call1((identity_obj(py, &carrier)?, reason))
+                    .map(drop)
+            })();
+            if let Err(e) = called {
+                e.write_unraisable(py, Some(f.bind(py)));
+            }
+        });
+    })
+}
+
+/// The name of an `AbandonReason`.
+fn abandon_reason(why: &zmux::HandleError) -> &'static str {
+    use zmux::HandleError as E;
+    match why {
+        E::Fallback(_) => "fallback",
+        E::Refused => "refused",
+        E::TimedOut => "timed_out",
+        E::SetupFailed => "setup_failed",
+        E::NotAdmitted => "not_admitted",
+        E::HostRefused(refusal) => match **refusal {
+            zmux::RefusalError::Failed(_) => "host_failed",
+            _ => "host_refused",
+        },
+        // `Rejected`, and any reason the core adds that has no name here.
+        _ => "rejected",
+    }
 }
 
 /// A time-windowed single-use filter: each key is accepted once while its
@@ -6810,9 +7080,18 @@ fn listener_limits(o: &Bound<'_, PyAny>) -> PyResult<zmux::ListenerLimits> {
     l.max_pending = o.getattr("max_pending")?.extract()?;
     l.max_pending_per_source = o.getattr("max_pending_per_source")?.extract()?;
     l.max_suspended = o.getattr("max_suspended")?.extract()?;
+    l.handshake_timeout = o
+        .getattr("handshake_timeout")?
+        .extract::<Option<f64>>()?
+        .map(|v| seconds("handshake_timeout", v))
+        .transpose()?;
     l.first_record_timeout = required_seconds(
         "first_record_timeout",
         o.getattr("first_record_timeout")?.extract()?,
+    )?;
+    l.pending_join_timeout = required_seconds(
+        "pending_join_timeout",
+        o.getattr("pending_join_timeout")?.extract()?,
     )?;
     l.session_receive_growth_limit = o.getattr("session_receive_growth_limit")?.extract()?;
     l.source_prefix_v4 = prefix_bits(
@@ -6833,7 +7112,7 @@ impl Listener {
     #[cfg(feature = "test-hooks")]
     #[pyo3(name = "_test_revision")]
     fn test_revision(&self) -> host::TestRevision {
-        host::TestRevision::new(zmux::test_hooks::listener_revisions(&self.inner))
+        host::TestRevision::new(zmux::__private::test_hooks::listener_revisions(&self.inner))
     }
 
     #[new]
@@ -6849,7 +7128,6 @@ impl Listener {
         };
         let get = |n: &str| lc.getattr(n);
         let limits = listener_limits(&get("limits")?)?;
-        let handshake_timeout: Option<f64> = get("handshake_timeout")?.extract()?;
         let max_record_size: u64 = get("max_record_size")?.extract()?;
         let accept_sessions: bool = get("accept_sessions")?.extract()?;
         let max_unaccepted: Option<usize> = get("max_unaccepted")?
@@ -6875,6 +7153,8 @@ impl Listener {
         let session_config = Some(get("session_config")?)
             .filter(|f| !f.is_none())
             .map(Bound::unbind);
+        let offer_config = Some(get("offer_config")?).filter(|f| !f.is_none());
+        let on_abandon = Some(get("on_abandon")?).filter(|f| !f.is_none());
         let observers = Observers {
             logger: Some(get("logger")?)
                 .filter(|f| !f.is_none())
@@ -6899,7 +7179,6 @@ impl Listener {
         }
         l.trusted_proxies = trusted;
         l.limits = limits;
-        l.handshake_timeout = required_seconds("handshake_timeout", handshake_timeout)?;
         l.max_record_size = max_record_size;
         l.accept_sessions = accept_sessions;
         l.max_unaccepted = max_unaccepted;
@@ -6926,6 +7205,14 @@ impl Listener {
         if let Some(f) = inbound_transform {
             l.inbound_transform = Some(layer::transform(f, lp.clone()));
         }
+        // Use the same snapshot for the listener and the selection request.
+        let config = match config {
+            None if session_config.is_some() => Some(types(py)?.getattr("Config")?.call0()?),
+            config => config,
+        };
+        l.session_config = session_config
+            .zip(config.as_ref())
+            .map(|(f, own)| session_config_fn(f, own.clone().unbind(), lp.clone()));
         let config = cfg(config)?;
         if let Some(server) = secure_server {
             if l.inbound_transform.is_some() {
@@ -6941,8 +7228,21 @@ impl Listener {
         if let Some(f) = on_reject {
             l.on_reject = Some(seal::on_reject(f, lp.clone()));
         }
-        if let Some(f) = session_config {
-            l.session_config = Some(session_config_fn(f, lp.clone()));
+        if let Some(f) = offer_config {
+            if !f.is_callable() || is_coroutine_function(&f)? {
+                return Err(PyTypeError::new_err(
+                    "offer_config is a plain callable taking the request",
+                ));
+            }
+            l.offer_config = Some(offer_config_fn(f.unbind()));
+        }
+        if let Some(f) = on_abandon {
+            if !f.is_callable() || is_coroutine_function(&f)? {
+                return Err(PyTypeError::new_err(
+                    "on_abandon is a plain callable taking the carrier and the reason",
+                ));
+            }
+            l.on_abandon = Some(abandon_fn(f.unbind(), lp.clone()));
         }
         let _g = rt::runtime()?.enter();
         Ok(Listener {
@@ -6966,6 +7266,7 @@ impl Listener {
         self.serve(py, hostport(&host, port), zmux::Listener::serve)
     }
     #[pyo3(signature = (host, port, *, tls))]
+    /// Serve TLS connections and return the bound address.
     fn serve_tls<'p>(
         &self,
         py: Python<'p>,
@@ -7120,7 +7421,7 @@ impl Listener {
         })
     }
     /// QUIC; with `zero_rtt`, 0-RTT data is accepted when the listener's
-    /// `Config(carrier_early_data=True)` allows it. With
+    /// `config.security.early_data.carrier_early_data` allows it. With
     /// `plain_qmux_resumption` as well, the 0-RTT data accepted is bound to a
     /// plain-qmux resumption context (the host's assertion: set it only for a
     /// context shared with plain-qmux peers alone), so such a peer's
@@ -7258,11 +7559,11 @@ impl Listener {
         })
     }
 
-    /// Closes gracefully: new sessions are refused at once while the joins
-    /// and resumptions of the live sessions are taken; every session is
-    /// shut down with `code` and `reason`, and once they all ended the
-    /// listener closes. Cancelled (a timeout at a deadline), it closes at
-    /// once.
+    /// Starts an irreversible drain and closes `accept`. New and queued
+    /// sessions receive `ConnectionRefusedError` with `reason`. Accepted
+    /// sessions shut down with `code` and `reason` while joins and
+    /// resumptions remain available. The listener closes when they finish
+    /// or when this call is cancelled.
     #[pyo3(signature = (code=0, reason=b"".to_vec()))]
     fn shutdown<'p>(
         &self,
@@ -7274,13 +7575,20 @@ impl Listener {
         let code = zmux::VarInt::from_u64(code).map_err(value_err)?;
         let tasks = self.tasks.clone();
         future_into_py(py, async move {
-            l.shutdown(code, &reason).await;
-            Listener::stop_servers(&tasks);
-            Ok(())
+            struct StopServers<'a>(&'a StdMutex<Option<Vec<tokio::task::JoinHandle<()>>>>);
+            impl Drop for StopServers<'_> {
+                fn drop(&mut self) {
+                    Listener::stop_servers(self.0);
+                }
+            }
+            let _stop = StopServers(&tasks);
+            l.shutdown(code, &reason).await.map_err(session_err)
         })
     }
 
-    /// Refuses subsequent bootstrap carriers after their handshake.
+    /// Refuses new sessions after authentication and recognition. Dialers
+    /// receive `ConnectionRefusedError` with these bytes. Joins and
+    /// resumptions continue, and this call does not wait.
     fn drain(&self, reason: &[u8]) {
         self.inner.drain(reason);
     }
@@ -7311,13 +7619,14 @@ impl Listener {
     }
 
     /// The limits in effect, as a `zmux.ListenerLimits`.
+    #[getter]
     fn limits<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
         let d = limits_dict(py, &self.inner.limits())?;
         types(py)?.getattr("ListenerLimits")?.call((), Some(&d))
     }
 
     /// Replaces the limits of a `zmux.ListenerLimits`.
-    #[pyo3(signature = (limits, /))]
+    #[setter]
     fn set_limits(&self, limits: &Bound<'_, PyAny>) -> PyResult<()> {
         self.inner
             .set_limits(listener_limits(limits)?)
@@ -7424,6 +7733,12 @@ fn init_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PipeIo>()?;
     m.add_class::<UnsentCount>()?;
     m.add_class::<PipeEnd>()?;
+    m.add_class::<Security>()?;
+    m.add_class::<SessionInfo>()?;
+    m.add_class::<Observation>()?;
+    m.add_class::<Membership>()?;
+    m.add_class::<Tuning>()?;
+    m.add_class::<Shaping>()?;
     m.add_class::<Session>()?;
     m.add_class::<Pipe>()?;
     m.add_class::<SendStream>()?;
@@ -7457,17 +7772,18 @@ fn init_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ZeroRtt>()?;
     m.add_class::<EventStream>()?;
     m.add_class::<DatagramStream>()?;
-    m.add_function(wrap_pyfunction!(dial_http3, m)?)?;
+
     m.add_function(wrap_pyfunction!(dial_webtransport, m)?)?;
     m.add_function(wrap_pyfunction!(pipe_pair, m)?)?;
+    m.add_function(wrap_pyfunction!(set_datagram_source_generation, m)?)?;
     m.add_function(wrap_pyfunction!(dial_tcp, m)?)?;
     m.add_function(wrap_pyfunction!(dial_tls, m)?)?;
-    m.add_function(wrap_pyfunction!(dial_quic, m)?)?;
+
     m.add_function(wrap_pyfunction!(next_protos, m)?)?;
     m.add_function(wrap_pyfunction!(dial_websocket, m)?)?;
     m.add_function(wrap_pyfunction!(dial_streaming, m)?)?;
     m.add_function(wrap_pyfunction!(dial_split, m)?)?;
-    m.add_function(wrap_pyfunction!(join_split, m)?)?;
+
     choice::register(m)?;
     activation::register(m)?;
     seal::register(m)?;
@@ -7478,7 +7794,7 @@ fn init_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 /// The library defaults, durations in seconds.
 fn defaults(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    use zmux::proto::session as s;
+    use zmux::__private::session as s;
     m.add(
         "DEFAULT_KEEP_ALIVE_PERIOD",
         s::DEFAULT_KEEP_ALIVE_PERIOD.as_secs_f64(),
@@ -7495,7 +7811,7 @@ fn defaults(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     m.add(
         "DEFAULT_MAX_RECORD_SIZE",
-        zmux::proto::params::DEFAULT_MAX_RECORD_SIZE,
+        zmux::__private::params::DEFAULT_MAX_RECORD_SIZE,
     )?;
     m.add("MAX_ADMISSION_MESSAGE", zmux::MAX_ADMISSION_MESSAGE)?;
     m.add(
@@ -7504,15 +7820,15 @@ fn defaults(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     m.add(
         "DEFAULT_CARRIER_CACHE_ENTRIES",
-        zmux::DEFAULT_CARRIER_CACHE_ENTRIES.get(),
+        zmux::control::DEFAULT_CARRIER_CACHE_ENTRIES.get(),
     )?;
     m.add(
         "DEFAULT_CARRIER_CACHE_IMPORT_BYTES",
-        zmux::DEFAULT_CARRIER_CACHE_IMPORT_BYTES,
+        zmux::control::DEFAULT_CARRIER_CACHE_IMPORT_BYTES,
     )?;
     m.add(
         "DEFAULT_CARRIER_CACHE_IMPORT_ENTRIES",
-        zmux::DEFAULT_CARRIER_CACHE_IMPORT_ENTRIES,
+        zmux::control::DEFAULT_CARRIER_CACHE_IMPORT_ENTRIES,
     )?;
     m.add(
         "DEFAULT_MAX_BACKOFF",
@@ -7522,6 +7838,7 @@ fn defaults(m: &Bound<'_, PyModule>) -> PyResult<()> {
         "DEFAULT_JOIN_TIMEOUT",
         zmux::DEFAULT_JOIN_TIMEOUT.as_secs_f64(),
     )?;
+    m.add("MAX_JOIN_TIMEOUT", zmux::MAX_JOIN_TIMEOUT.as_secs_f64())?;
     m.add(
         "DEFAULT_FIRST_RECORD_TIMEOUT",
         zmux::DEFAULT_FIRST_RECORD_TIMEOUT.as_secs_f64(),
@@ -7559,4 +7876,11 @@ fn defaults(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(shaping::check_sources, m)?)?;
     m.add_function(wrap_pyfunction!(shaping::shaping_limits_from_json, m)?)?;
     Ok(())
+}
+fn schedule_direction(name: &str) -> PyResult<zmux::Direction> {
+    match name {
+        "send" | "out" => Ok(zmux::Direction::Send),
+        "receive" | "in" => Ok(zmux::Direction::Receive),
+        _ => Err(PyValueError::new_err("expected send or receive")),
+    }
 }

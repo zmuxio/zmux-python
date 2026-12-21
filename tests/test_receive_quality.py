@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any, NamedTuple
@@ -28,6 +29,7 @@ from support import (
     QUIET_LIVENESS,
     TEST_HOOKS,
     WATCHDOG,
+    connected_carriers,
     manual_clock,
     tcp_pair,
     until,
@@ -55,11 +57,15 @@ async def scripted(
     pipe acknowledgements, ACK Time and peer quality."""
     clock = manual_clock()
     config = zmux.Config(
-        clock_domain=clock.domain, max_idle_timeout=None, liveness=QUIET, **options
+        runtime=zmux.RuntimeConfig(clock_domain=clock.domain),
+        timeouts=zmux.Timeouts(max_idle_timeout=None),
+        scheduling=zmux.Scheduling(liveness=QUIET, **options),
     )
     pipe_io, end = zmux.adapter.pipe_pair()
     peer = ScriptedPeer(end)
-    connect = asyncio.ensure_future(zmux.Session.connect(pipe_io, config=config))
+    connect = asyncio.ensure_future(
+        zmux.Session.start(pipe_io, role=zmux.Role.CLIENT, config=config)
+    )
     async with asyncio.timeout(WATCHDOG):
         session, ping = await peer.bootstrap(
             transport_parameters(
@@ -143,7 +149,7 @@ async def test_receive_quality_fields_map_from_rust() -> None:
         zmux.QualitySource.PEER,
         end,
         valid_until,
-        zmux.PeerDelivery(start, 3000, 12_000),
+        zmux.PeerDelivery(start, 0.5, 3000, 12_000),
     )
     assert quality.load == zmux.QualityObservation(
         zmux.QualitySource.PEER, end, valid_until, "CreditLimited"
@@ -157,27 +163,34 @@ async def test_receive_quality_fields_map_from_rust() -> None:
     )
     assert isinstance(loss.value.connection, int)
     assert (loss.value.batch_sequence, loss.value.sent, loss.value.lost) == (7, 100, 3)
+    # The loss interval is its own: it starts and lasts apart from the delivery's.
+    assert (loss.value.start, loss.value.interval) == (start, 0.75)
     assert loss.value.rate == pytest.approx(0.03)
     assert quality.accepted_delivered == (1 << 70) + 5
     assert quality.last_accepted_batch_sequence == 7
-    assert zmux.PeerPhysicalLoss(1, 2, 0, 0).rate is None
+    assert zmux.PeerPhysicalLoss(1, 2, 0.0, 1.0, 0, 0).rate is None
 
 
 def test_receive_quality_configuration() -> None:
     config = zmux.Config()
-    assert config.peer_quality is False
-    assert config.queue_delay_window == 0
-    assert config.peer_quality_max_age is None
+    assert config.scheduling.peer_quality is False
+    assert config.scheduling.queue_delay_window == 0
+    assert config.scheduling.peer_quality_max_age is None
     tuned = zmux.Config(
-        peer_quality=True, queue_delay_window=2.5, peer_quality_max_age=4
+        scheduling=zmux.Scheduling(
+            peer_quality=True, queue_delay_window=2.5, peer_quality_max_age=4
+        )
     )
-    assert (tuned.peer_quality, tuned.queue_delay_window) == (True, 2.5)
-    assert tuned.peer_quality_max_age == 4
+    assert (tuned.scheduling.peer_quality, tuned.scheduling.queue_delay_window) == (
+        True,
+        2.5,
+    )
+    assert tuned.scheduling.peer_quality_max_age == 4
     for invalid in (-1.0, float("nan"), float("inf")):
         with pytest.raises(ValueError, match="queue_delay_window"):
-            zmux.Config(queue_delay_window=invalid)
+            zmux.Config(scheduling=zmux.Scheduling(queue_delay_window=invalid))
     with pytest.raises(ValueError, match="peer_quality_max_age"):
-        zmux.Config(peer_quality_max_age=-1)
+        zmux.Config(scheduling=zmux.Scheduling(peer_quality_max_age=-1))
 
 
 async def test_the_receive_direction_has_no_queue_delay_unless_enabled() -> None:
@@ -237,6 +250,7 @@ async def test_queue_delay_and_the_peer_report_project_the_receive_direction() -
         assert delivery.at == load.at == pytest.approx(ended)
         assert delivery.valid_until == load.valid_until == pytest.approx(ended + 60)
         assert delivery.value.start == pytest.approx(ended - 0.1)
+        assert delivery.value.interval == pytest.approx(0.1)
         assert (delivery.value.bytes, delivery.value.bytes_per_second) == (
             50_000,
             500_000,
@@ -248,6 +262,38 @@ async def test_queue_delay_and_the_peer_report_project_the_receive_direction() -
             1,
         )
         assert quality.queue_delay == (queue,)
+
+
+async def test_a_loss_is_reported_apart_from_the_delivery_interval() -> None:
+    """A loss has an interval and delay of its own: the report is accepted
+    with a loss interval unlike the delivery's. A carrier with unknown
+    connection identity reports the loss scoped to its pipe."""
+    async with scripted(peer_quality=True) as s:
+        await measured(s)
+        await until(s.session, lambda: bool(receive(s.pipe).queue_delay))
+        await s.peer.send(
+            pipe_quality(
+                1,
+                interval=100_000,
+                report_delay=10_000,
+                delivered=50_000,
+                load=LOAD_BACKLOGGED,
+                loss=(1_000_000, 50_000, 100, 3),
+            )
+        )
+        await until(s.session, lambda: receive(s.pipe).delivery is not None)
+        quality = receive(s.pipe)
+        assert quality.delivery is not None
+        assert quality.delivery.value.interval == pytest.approx(0.1)
+        assert (quality.accepted_delivered, quality.last_accepted_batch_sequence) == (
+            50_000,
+            1,
+        )
+        loss = quality.physical_loss
+        assert loss is not None
+        assert loss.value.connection is None
+        assert loss.value.interval == pytest.approx(1)
+        assert (loss.value.sent, loss.value.lost) == (100, 3)
 
 
 @pytest.mark.parametrize(("window", "effective"), [(0, 30.0), (2.0, 2.0)])
@@ -373,10 +419,10 @@ async def test_the_end_of_the_send_direction_fails_every_first_rtt_wait() -> Non
 
 async def test_a_receive_only_pipe_fails_the_first_rtt_wait_at_once() -> None:
     config = zmux.Config(
-        session_policy=zmux.SessionPolicy(
-            limits=zmux.CapacityLimits(steady_attachments=3)
-        ),
-        pipe_auth=zmux.PipeAuth.psk(bytes(32)).with_end_to_end(),
+        multipath=zmux.MultipathConfig(
+            steady_attachments=3,
+            pipe_auth=zmux.PipeAuth(psk=bytes(32), end_to_end=True),
+        )
     )
     async with tcp_pair(config, config) as (client, _, listener):
         address = await listener.serve_tcp("127.0.0.1", 0)
@@ -394,52 +440,91 @@ async def test_a_receive_only_pipe_fails_the_first_rtt_wait_at_once() -> None:
         assert inbound.state is not None
 
 
-def multipath(**options: Any) -> zmux.Config:
+def multipath() -> zmux.Config:
     return zmux.Config(
-        session_policy=zmux.SessionPolicy(
-            limits=zmux.CapacityLimits(steady_attachments=4)
+        multipath=zmux.MultipathConfig(
+            steady_attachments=4,
+            pipe_auth=zmux.PipeAuth(psk=bytes(32), end_to_end=True),
         ),
-        pipe_auth=zmux.PipeAuth.psk(bytes(32)).with_end_to_end(),
-        probation=None,
-        **options,
+        scheduling=zmux.Scheduling(probation=None),
     )
+
+
+@asynccontextmanager
+async def running(clock: _zmux._TestClock) -> AsyncIterator[None]:
+    """Has the clock follow the time that passes: a transfer waits on timers
+    of its sessions that a still clock would never end."""
+
+    async def run() -> None:
+        last = time.monotonic()
+        while True:
+            await asyncio.sleep(0.001)
+            now = time.monotonic()
+            clock.advance(now - last)
+            last = now
+
+    task = asyncio.create_task(run())
+    try:
+        yield
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def test_receive_observations_are_referenced_by_a_replacement() -> None:
     clock = manual_clock()
-    config = multipath(
-        clock_domain=clock.domain,
-        liveness=QUIET,
-        max_idle_timeout=None,
-        peer_quality=True,
-        queue_delay_window=10,
+    config = multipath().replace(
+        runtime=zmux.RuntimeConfig(clock_domain=clock.domain),
+        scheduling=dataclasses.replace(
+            multipath().scheduling,
+            liveness=QUIET,
+            peer_quality=True,
+            queue_delay_window=10,
+        ),
+        timeouts=zmux.Timeouts(max_idle_timeout=None),
+        windows=zmux.Windows(
+            initial_stream_receive_window=1 << 24,
+            initial_connection_receive_window=1 << 24,
+        ),
     )
-    async with tcp_pair(config, config) as (client, server, _):
-        # Rounds on the shared clock until both ends have measured and the
-        # peer's report arrived; each round has distinct ACK Times.
-        for _ in range(8):
-            clock.advance(0.5)
-            send, _recv = await client.open_bi()
-            await send.write(b"x")
-            _, incoming = await server.accept_bi()
-            await incoming.read_exact(1)
-            await client.ping()
-            quality = receive(client.pipes()[0])
-            if quality.queue_delay and quality.delivery:
-                break
-        else:
-            pytest.fail("the receive direction was not measured")
-        controller = zmux.SessionController(
+    async with running(clock), tcp_pair(config, config) as (client, server, _):
+        # A continuous transfer to the client: the server's delivery windows
+        # close with data in flight, and its records carry the report of them.
+        async def transfer() -> None:
+            outgoing = await server.open_uni()
+            # Keep more than the send buffer in one pending write. Returning
+            # to Python between smaller writes can let a fast pipe go idle,
+            # which discards its delivery window before the next ACK.
+            block = bytes(config.windows.initial_stream_receive_window)
+            while True:
+                await outgoing.write(block)
+
+        writing = asyncio.create_task(transfer())
+        try:
+            async with asyncio.timeout(WATCHDOG):
+                incoming = await client.accept_uni()
+                while True:
+                    assert await incoming.read(1 << 20)
+                    # Advance the peer ACK timestamp past the delivery sampling
+                    # floor even when a loopback transfer takes microseconds.
+                    clock.advance(0.05)
+                    quality = receive(client.pipes()[0])
+                    if quality.queue_delay and quality.delivery:
+                        break
+        finally:
+            writing.cancel()
+            await asyncio.gather(writing, return_exceptions=True)
+        controller = zmux.control.SessionController(
             "receive-observations", candidates=[], clock_domain=clock.domain
         )
         try:
-            control = controller.manage(client, target=zmux.SessionTarget(1))
+            control = controller.manage(client, target=zmux.control.SessionTarget(1))
             revision = 1
 
-            async def read_path() -> zmux.ControllerPath:
+            async def read_path() -> zmux.control.ControllerPath:
                 nonlocal revision
                 revision += 1
-                control.set_target(zmux.SessionTarget(revision))
+                control.set_target(zmux.control.SessionTarget(revision))
                 while True:
                     current = control.snapshot()
                     if current.revision == revision and current.paths:
@@ -487,17 +572,17 @@ async def test_receive_observations_are_referenced_by_a_replacement() -> None:
             with pytest.raises(ValueError, match="only queue_delay"):
                 path.quality_reference("delivery", direction=INBOUND, lane=0)
             with pytest.raises(ValueError, match="no evidence"):
-                path.quality_reference("peer_loss", direction=INBOUND)
-            with pytest.raises(ValueError, match="no evidence"):
                 path.quality_reference("baseline_rtt", direction=INBOUND)
             with pytest.raises(ValueError, match="no evidence"):
                 path.quality_reference("load")
 
             # The references fit the revision they were read at.
-            intent = zmux.ReplaceIntent(
+            intent = zmux.control.ReplaceIntent(
                 "receive", members=(member,), observations=references
             )
-            control.set_target(zmux.SessionTarget(revision + 1, replace=(intent,)))
+            control.set_target(
+                zmux.control.SessionTarget(revision + 1, replace=(intent,))
+            )
             revision += 1
 
             # Observations read now stop supporting a decision once the
@@ -509,12 +594,14 @@ async def test_receive_observations_are_referenced_by_a_replacement() -> None:
             )
             expires = min(r.valid_until for r in fresh if r.valid_until is not None)
             clock.advance(expires - fresh[0].sampled_at)
-            with pytest.raises(zmux.SessionControllerError, match="StaleDecision"):
+            with pytest.raises(
+                zmux.control.SessionControllerError, match="StaleDecision"
+            ):
                 control.set_target(
-                    zmux.SessionTarget(
+                    zmux.control.SessionTarget(
                         revision + 1,
                         replace=(
-                            zmux.ReplaceIntent(
+                            zmux.control.ReplaceIntent(
                                 "stale", members=(member,), observations=fresh
                             ),
                         ),
@@ -525,6 +612,45 @@ async def test_receive_observations_are_referenced_by_a_replacement() -> None:
         finally:
             controller.close()
             await controller.done()
+
+
+async def test_peer_loss_has_no_evidence_on_pipes_without_native_counters() -> None:
+    clock = manual_clock()
+    config = multipath().replace(
+        runtime=zmux.RuntimeConfig(clock_domain=clock.domain),
+        scheduling=dataclasses.replace(
+            multipath().scheduling, liveness=QUIET, peer_quality=True
+        ),
+        timeouts=zmux.Timeouts(max_idle_timeout=None),
+    )
+    near, far = await connected_carriers()
+    async with asyncio.timeout(WATCHDOG), zmux.Listener(config=config) as listener:
+        client, _ = await asyncio.gather(
+            zmux.Session.start(near, role=zmux.Role.CLIENT, config=config),
+            listener.handle_pipe(far),
+        )
+        server = await listener.accept()
+        await client.observation.ping()
+        controller = zmux.control.SessionController(
+            "peer-loss", candidates=[], clock_domain=clock.domain
+        )
+        try:
+            control = controller.manage(client, target=zmux.control.SessionTarget(1))
+            await until(control, lambda: control.snapshot().paths)
+            (path,) = control.snapshot().paths
+            observed = path.stats.receive_quality
+            assert observed is not None and observed.rtt is not None
+            assert observed.physical_loss is None
+            path.quality_reference("current_rtt", direction=INBOUND)
+            with pytest.raises(ValueError, match="no evidence"):
+                path.quality_reference("peer_loss", direction=INBOUND)
+            control.release()
+            await control.done()
+        finally:
+            controller.close()
+            await controller.done()
+            client.abort(0)
+            server.abort(0)
 
 
 async def test_first_rtt_without_pipe_ack_fails_while_pipe_is_live() -> None:

@@ -182,14 +182,16 @@ def live() -> Iterator[tuple[asyncio.Runner, zmux.Session, zmux.SendStream]]:
 
     async def setup() -> tuple[zmux.Listener, zmux.Session, zmux.Session, Any]:
         config = zmux.Config(
-            session_policy=zmux.SessionPolicy(
-                limits=zmux.CapacityLimits(steady_attachments=2)
-            ),
-            pipe_auth=zmux.PipeAuth.psk(bytes(32)).with_end_to_end(),
+            multipath=zmux.MultipathConfig(
+                steady_attachments=2,
+                pipe_auth=zmux.PipeAuth(psk=bytes(32), end_to_end=True),
+            )
         )
         local_listener = zmux.Listener(config=config)
         host, port = await local_listener.serve_tcp(LOOPBACK, 0)
-        dialer = await zmux.connect_tcp(host, port, config=config)
+        dialer = await zmux.Session.start(
+            await zmux.dial_tcp(host, port), role=zmux.Role.CLIENT, config=config
+        )
         accepted = await local_listener.accept()
         sender, _recv = await dialer.open_bi()
         return local_listener, dialer, accepted, sender
@@ -242,8 +244,8 @@ def test_a_valid_quality_band_is_taken_and_read_back(
         )
     except ValueError:
         return
-    session.quality_band = band
-    got = session.quality_band
+    session.observation.quality_band = band
+    got = session.observation.quality_band
     assert got is not None
     # The core holds durations in nanoseconds.
     for name in ("rtt", "min_interval"):
@@ -252,8 +254,8 @@ def test_a_valid_quality_band_is_taken_and_read_back(
         if want is not None:
             assert getattr(got, name) == pytest.approx(want, rel=1e-12, abs=1e-9)
     assert got.rate_ratio == band.rate_ratio
-    session.quality_band = None
-    assert session.quality_band is None
+    session.observation.quality_band = None
+    assert session.observation.quality_band is None
 
 
 @NATIVE
@@ -269,8 +271,8 @@ def test_a_valid_capacity_floor_is_taken_and_read_back(
     if rate >= 2**64:
         # Beyond the native rate type; the conversion refuses it.
         with pytest.raises(ValueError):
-            session.capacity_floor = floor
+            session.observation.capacity_floor = floor
         return
-    session.capacity_floor = floor
-    assert session.capacity_floor == floor
-    session.capacity_floor = None
+    session.observation.capacity_floor = floor
+    assert session.observation.capacity_floor == floor
+    session.observation.capacity_floor = None

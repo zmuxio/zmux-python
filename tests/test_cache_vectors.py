@@ -35,7 +35,7 @@ def test_next_batch_h_cache_snapshot_clock_rollback(case: dict[str, Any]) -> Non
 
 
 def test_next_batch_h_cache_report_replay_and_snapshot_order() -> None:
-    cache = zmux.CarrierCache()
+    cache = zmux.control.CarrierCache()
     for key, kind, variant in (
         ("z", "quic", "v"),
         ("a", "streaming", "z"),
@@ -43,8 +43,12 @@ def test_next_batch_h_cache_report_replay_and_snapshot_order() -> None:
         ("a", "quic", ""),
     ):
         source = cache.register_report_source(key, kind=kind, variant=variant)
-        assert cache.report(source, sequence=1, outcome=zmux.CacheOutcome.FAILED)
-        assert not cache.report(source, sequence=1, outcome=zmux.CacheOutcome.USABLE)
+        assert cache.report(
+            source, sequence=1, outcome=zmux.control.CacheOutcome.FAILED
+        )
+        assert not cache.report(
+            source, sequence=1, outcome=zmux.control.CacheOutcome.USABLE
+        )
         score = cache.score(key, kind=kind, variant=variant)
         assert score.attempts == 1 and score.cooldown is not None
     exported = cache.export()
@@ -53,7 +57,7 @@ def test_next_batch_h_cache_report_replay_and_snapshot_order() -> None:
     entries = snapshot["entries"]
     keys = [(row["key"], row["kind"], row["variant"]) for row in entries]
     assert keys == sorted(keys)
-    restored = zmux.CarrierCache()
+    restored = zmux.control.CarrierCache()
     restored.import_snapshot(exported)
     retry = restored.score("z", kind="quic", variant="v").cooldown
     assert retry is not None
@@ -89,7 +93,7 @@ def test_cache_exposes_each_measurement_and_its_original_validity() -> None:
     run = CacheVector(VECTORS["clock_start"], default_key=KEY)
     key, kind, variant = KEY
 
-    def score() -> zmux.CarrierScore:
+    def score() -> zmux.control.CarrierScore:
         return run.cache.score(key, kind=kind, variant=variant)
 
     empty = score()
@@ -100,38 +104,38 @@ def test_cache_exposes_each_measurement_and_its_original_validity() -> None:
     assert run.cache.report(
         source,
         sequence=1,
-        outcome=zmux.CacheOutcome.PERFORMANCE,
-        observation=zmux.CarrierObservation(rtt=0.0, valid_for=5),
+        outcome=zmux.control.CacheOutcome.PERFORMANCE,
+        observation=zmux.control.CarrierObservation(rtt=0.0, valid_for=5),
     )
     run.clock.advance(2)
     assert run.cache.report(
         source,
         sequence=2,
-        outcome=zmux.CacheOutcome.PERFORMANCE,
-        observation=zmux.CarrierObservation(rate=2_500_000),
+        outcome=zmux.control.CacheOutcome.PERFORMANCE,
+        observation=zmux.control.CarrierObservation(rate=2_500_000),
     )
     reported = score()
     assert reported.age is None
-    host = zmux.CarrierMeasurementSource.HOST_REPORT
-    assert reported.rtt == zmux.CarrierMeasurement(0.0, 2, 5, host)
-    assert reported.rate == zmux.CarrierMeasurement(2_500_000, 0, 60, host)
+    host = zmux.control.CarrierMeasurementSource.HOST_REPORT
+    assert reported.rtt == zmux.control.CarrierMeasurement(0.0, 2, 5, host)
+    assert reported.rate == zmux.control.CarrierMeasurement(2_500_000, 0, 60, host)
     snapshot = run.cache.export()
     run.restart()
     run.cache.import_snapshot(snapshot)
     imported = score()
-    assert imported.rtt == zmux.CarrierMeasurement(0.0, 2, 5, None)
-    assert imported.rate == zmux.CarrierMeasurement(2_500_000, 0, 60, None)
+    assert imported.rtt == zmux.control.CarrierMeasurement(0.0, 2, 5, None)
+    assert imported.rate == zmux.control.CarrierMeasurement(2_500_000, 0, 60, None)
     run.clock.advance(3)
     expired = score()
     assert expired.rtt is None
-    assert expired.rate == zmux.CarrierMeasurement(2_500_000, 3, 60, None)
+    assert expired.rate == zmux.control.CarrierMeasurement(2_500_000, 3, 60, None)
     assert expired.score < reported.score
     assert expired.post_window_seconds == 0
     source = run.cache.register_report_source(key, kind=kind, variant=variant)
     assert run.cache.report(
         source,
         sequence=1,
-        outcome=zmux.CacheOutcome.LIFETIME,
-        observation=zmux.CarrierObservation(duration=10),
+        outcome=zmux.control.CacheOutcome.LIFETIME,
+        observation=zmux.control.CarrierObservation(duration=10),
     )
     assert score().post_window_seconds == pytest.approx(9.9983956643, rel=1e-8)

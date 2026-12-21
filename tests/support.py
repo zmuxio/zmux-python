@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import native_hooks
 import asyncio
 import dataclasses
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
@@ -120,7 +121,7 @@ async def tcp_pair(
         pipe = await zmux.dial_tcp(*addr)
         if max_record:
             pipe.set_max_record(max_record)
-        c = await zmux.Session.connect(pipe, config=client)
+        c = await zmux.Session.start(pipe, role=zmux.Role.CLIENT, config=client)
         s: zmux.Session | None = None
         try:
             s = await listener.accept()
@@ -140,6 +141,30 @@ async def session_pair(
 ) -> AsyncIterator[tuple[zmux.Session, zmux.Session]]:
     async with tcp_pair(config, config) as (client, server, _):
         yield client, server
+
+
+async def quiesce(a: zmux.Session, b: zmux.Session) -> None:
+    """Waits until neither end of one carrier holds a read or write buffer and
+    nothing is between them. `wait_quiescent` covers a single session: what the
+    peer sends after it fills a read buffer again, which a session on a manual
+    clock then keeps, until the memory budget comes under pressure."""
+
+    def carried() -> tuple[int, ...]:
+        x, y = a.observation.pipe_stats()[0], b.observation.pipe_stats()[0]
+        return x.bytes_sent, y.bytes_received, y.bytes_sent, x.bytes_received
+
+    async with asyncio.timeout(WATCHDOG):
+        before = None
+        while True:
+            await asyncio.gather(
+                native_hooks.session(a).wait_quiescent(),
+                native_hooks.session(b).wait_quiescent(),
+            )
+            after = carried()
+            # Everything had arrived before this round, and it moved nothing.
+            if after == before and after[0] == after[1] and after[2] == after[3]:
+                return
+            before = after
 
 
 class CallbackSignal:
@@ -168,7 +193,7 @@ class CallbackSignal:
 
 
 async def until(
-    source: zmux.Session | zmux.Listener | zmux.SessionControl | CallbackSignal,
+    source: zmux.Session | zmux.Listener | zmux.control.SessionControl | CallbackSignal,
     cond: Callable[[], object],
 ) -> None:
     """Check a predicate after each observed callback or native publication.
@@ -183,7 +208,7 @@ async def until(
     else:
         if not TEST_HOOKS:
             pytest.skip("requires the test-hooks build")
-        observation = nullcontext(source._test_revision().changed)
+        observation = nullcontext(native_hooks.revision(source).changed)
     with observation as changed:
         async with asyncio.timeout(WATCHDOG):
             while not cond():

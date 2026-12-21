@@ -26,9 +26,11 @@ async def test_quic_accepts_host_alpn() -> None:
         AsyncExitStack() as sessions,
     ):
         address = await listener.serve_quic(LOOPBACK, 0, tls=server_tls)
-        connection = await zmux.QuicClient(client_tls).open_connection(*address)
+        connection = await zmux.QuicClient(client_tls).dial(*address)
         sessions.callback(connection.close)
-        pipe = await connection.open_pipe()
-        client = await sessions.enter_async_context(await zmux.Session.connect(pipe))
+        pipe = await connection.open_pipe(zmux.OpenRequest())
+        client = await sessions.enter_async_context(
+            await zmux.Session.start(pipe, role=zmux.Role.CLIENT)
+        )
         await sessions.enter_async_context(await listener.accept())
-        await client.ping()
+        await client.observation.ping()

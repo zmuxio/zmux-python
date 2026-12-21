@@ -34,32 +34,74 @@ pub(crate) fn send(
     }
 }
 
+pub(crate) enum Flow {
+    Session(zmux::Session),
+    Stream(zmux::StreamHandle, u64),
+}
 pub(crate) fn wait<'py>(
-    session: zmux::Session,
+    flow: Flow,
     data: &Bound<'py, PyAny>,
+    options: zmux::DatagramSendOptions,
+    mode: zmux::DatagramWait,
 ) -> PyResult<Bound<'py, PyAny>> {
     let input = Input::new(data)?;
     crate::rt::future_on_loop(data.py(), async move {
-        match input {
-            Input::Shared(view) => {
-                let grant = session
-                    .reserve_datagram_chunk(&view)
-                    .await
-                    .map_err(crate::packet::datagram_err)?;
-                grant
-                    .commit_chunk(view)
-                    .map_err(crate::packet::datagram_err)?;
+        let grant = match (&flow, &input) {
+            (Flow::Session(s), Input::Shared(v)) => {
+                s.reserve_datagram_chunk(v, options, mode).await
             }
-            Input::Copy(export) => {
-                let grant = session
-                    .reserve_datagram(export.len)
-                    .await
-                    .map_err(crate::packet::datagram_err)?;
-                grant.commit_with(|out| Python::attach(|py| export.fill(py, 0, out)))?;
+            (Flow::Session(s), Input::Copy(e)) => s.reserve_datagram(e.len, options, mode).await,
+            (Flow::Stream(s, c), Input::Shared(v)) => {
+                zmux::__private::reserve_flow(s, *c, v.len(), options, mode, Some(v)).await
+            }
+            (Flow::Stream(s, c), Input::Copy(e)) => {
+                zmux::__private::reserve_flow(s, *c, e.len, options, mode, None).await
+            }
+        }
+        .map_err(crate::packet::datagram_err)?;
+        match input {
+            Input::Shared(v) => grant.commit_chunk(v).map_err(crate::packet::datagram_err)?,
+            Input::Copy(e) => {
+                grant.commit_with(|out| Python::attach(|py| e.fill(py, 0, out)))?;
             }
         }
         Ok(crate::rt::deferred(|py| Ok(py.None())))
     })
+}
+
+pub(crate) fn options_obj(
+    py: Python<'_>,
+    o: zmux::DatagramSendOptions,
+) -> PyResult<Bound<'_, PyAny>> {
+    use zmux::{DatagramCopyPolicy as Copies, DatagramDeadline as Deadline};
+    let d = PyDict::new(py);
+    d.set_item("urgent", o.urgent)?;
+    d.set_item("independent_fate", o.independent_fate)?;
+    if let Some(carrier) = o.carrier {
+        d.set_item("carrier", crate::helpers::snake(&crate::kind_of(&carrier)))?;
+    }
+    match o.copies {
+        Some(Copies::Duplicate(n)) => d.set_item(
+            "copies",
+            types(py)?.getattr("Duplicate")?.call1((n.get(),))?,
+        )?,
+        Some(c) => d.set_item("copies", crate::helpers::snake(&crate::kind_of(&c)))?,
+        None => (),
+    }
+    match o.deadline {
+        Some(Deadline::At(t)) => d.set_item(
+            "deadline",
+            types(py)?
+                .getattr("DatagramDeadline")?
+                .call1((crate::monotonic(py, t)?,))?,
+        )?,
+        Some(Deadline::After(t)) => d.set_item("deadline", t.as_secs_f64())?,
+        Some(Deadline::Never) => d.set_item("deadline", py.None())?,
+        None => (),
+    }
+    types(py)?
+        .getattr("DatagramSendOptions")?
+        .call((), Some(&d))
 }
 
 pub(crate) fn options(value: Option<&Bound<'_, PyAny>>) -> PyResult<zmux::DatagramSendOptions> {
@@ -111,15 +153,14 @@ pub(crate) fn options(value: Option<&Bound<'_, PyAny>>) -> PyResult<zmux::Datagr
     })
 }
 
-pub(crate) fn config(value: &Bound<'_, PyAny>) -> PyResult<zmux::DatagramConfig> {
-    let mut config = zmux::DatagramConfig::default();
+pub(crate) fn config(value: &Bound<'_, PyAny>, config: &mut zmux::DatagramConfig) -> PyResult<()> {
     macro_rules! counts {
         ($($name:ident),* $(,)?) => {$(config.$name = field_count(stringify!($name), &value.getattr(stringify!($name))?)?;)*};
     }
-    counts!(dedup_window, replica_percent);
+    counts!(dedup_window, copy_budget_percent);
     let copy_limit = field_count("copy_limit", &value.getattr("copy_limit")?)?;
     config.copy_limit = NonZeroU8::new(copy_limit)
-        .ok_or_else(|| PyValueError::new_err("copy_limit must be positive"))?;
+        .ok_or_else(|| PyValueError::new_err("copy_limit=0: set a value in 1..=255"))?;
     let stream_receive_bytes = value.getattr("stream_receive_bytes")?;
     config.stream_receive_bytes = (!stream_receive_bytes.is_none())
         .then(|| field_count("stream_receive_bytes", &stream_receive_bytes))
@@ -131,7 +172,7 @@ pub(crate) fn config(value: &Bound<'_, PyAny>) -> PyResult<zmux::DatagramConfig>
     config.hold_time = field_opt_secs("hold_time", &value.getattr("hold_time")?)?;
     config.replica_standby = value.getattr("replica_standby")?.extract()?;
     config.defaults = options(Some(&value.getattr("defaults")?))?;
-    Ok(config)
+    Ok(())
 }
 
 pub(crate) fn defaults(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
@@ -142,7 +183,7 @@ pub(crate) fn defaults(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     }
     fields!(
         dedup_window,
-        replica_percent,
+        copy_budget_percent,
         stream_receive_bytes,
         hold_packets,
         replica_standby
@@ -153,9 +194,11 @@ pub(crate) fn defaults(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
 }
 
 pub(crate) fn path_obj(py: Python<'_>, path: zmux::DatagramPath) -> PyResult<Bound<'_, PyAny>> {
-    types(py)?
-        .getattr("DatagramPath")?
-        .call1((path.payload, path.native_payload, path.native_room))
+    types(py)?.getattr("DatagramPath")?.call1((
+        path.path_payload,
+        path.native_payload,
+        path.native_room,
+    ))
 }
 
 pub(crate) fn channel(native: bool) -> zmux::DatagramChannelKind {

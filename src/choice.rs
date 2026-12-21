@@ -48,20 +48,27 @@ pub(crate) fn connect(
 
 /// One carrier kind a carrier choice may use; each constructor is named
 /// after the `dial_*` function that opens the same carrier.
-#[pyclass(frozen, module = "zmux")]
-pub(crate) struct Candidate(pub(crate) zmux::Candidate);
+#[pyclass(frozen, module = "zmux.control")]
+pub(crate) struct Candidate(pub(crate) zmux::control::Candidate);
 
 impl Candidate {
     fn from_dial<D, F>(
         kind: zmux::CarrierKind,
         dial: D,
-        open: impl Fn(D) -> F + Send + Sync + 'static,
+        open: impl Fn(D, zmux::DialRequest) -> F + Send + Sync + 'static,
     ) -> Self
     where
         D: Clone + Send + Sync + 'static,
         F: Future<Output = std::io::Result<zmux::PipeIo>> + Send + 'static,
     {
-        Self(zmux::Candidate::new(kind, move || open(dial.clone())))
+        Self(zmux::control::Candidate::new(
+            crate::kind_of(&kind).as_str(),
+            kind,
+            zmux::CarrierOpener::new(move |request| {
+                let f = open(dial.clone(), zmux::DialRequest::from(&request));
+                async move { Ok(vec![f.await?]) }
+            }),
+        ))
     }
 }
 
@@ -134,7 +141,7 @@ impl Candidate {
     }
 
     /// A QUIC connection to `addr`, where the client reaches the server
-    /// directly (kind `quic`, as `dial_quic`).
+    /// directly (kind `quic`, as `QuicClient.dial`).
     #[staticmethod]
     #[pyo3(signature = (host, port, *, tls=None, server_name=None, lanes=zmux_quinn::LaneWindows::default().lanes, carrier_credential=None))]
     fn quic(
@@ -157,12 +164,17 @@ impl Candidate {
         Ok(Self::from_dial(
             zmux::CarrierKind::Quic,
             d,
-            |d| async move { d.open().await },
+            |mut d, request| async move {
+                d.opts.credential = request
+                    .resolve_credential(d.opts.credential.as_ref())
+                    .cloned();
+                d.open().await
+            },
         ))
     }
 
     /// An HTTP/3 request to `url` (`https://`), sent to `addr` when given
-    /// (kind `http3`, as `dial_http3`).
+    /// (kind `http3`, as `Http3Connection.dial`).
     #[staticmethod]
     #[pyo3(signature = (url, *, tls=None, addr=None, lanes=zmux_quinn::LaneWindows::default().lanes, carrier_credential=None))]
     fn http3(
@@ -183,7 +195,12 @@ impl Candidate {
         Ok(Self::from_dial(
             zmux::CarrierKind::Http3,
             d,
-            |d| async move { d.open().await },
+            |mut d, request| async move {
+                d.opts.credential = request
+                    .resolve_credential(d.opts.credential.as_ref())
+                    .cloned();
+                d.open().await
+            },
         ))
     }
 
@@ -207,7 +224,12 @@ impl Candidate {
         Ok(Self::from_dial(
             zmux::CarrierKind::WebTransport,
             d,
-            |d| async move { d.open().await },
+            |mut d, request| async move {
+                d.opts.credential = request
+                    .resolve_credential(d.opts.credential.as_ref())
+                    .cloned();
+                d.open().await
+            },
         ))
     }
 
@@ -224,18 +246,16 @@ impl Candidate {
         let layout = crate::control::layout(layout)?;
         let lp = crate::rt::LoopRef::running(py, "Candidate.custom")?;
         let opener = crate::control::opener(open, lp);
-        let candidate = zmux::Candidate::new(kind, || async {
-            Err(std::io::Error::other(
-                "candidate requires an opener request",
-            ))
-        });
-        Ok(Self(candidate.with_opener(layout, opener)))
+        let candidate = zmux::control::Candidate::new(crate::kind_of(&kind).as_str(), kind, opener);
+        Ok(Self(candidate.with_layout(layout)))
     }
 
     /// Registers this candidate's identity and the host's cache key.
     #[pyo3(signature = (id, *, cache_key))]
     fn with_identity(&self, id: String, cache_key: &str) -> Self {
-        Self(self.0.clone().with_identity(id.as_str(), cache_key))
+        let mut c = self.0.clone().with_cache_key(cache_key);
+        c.id = id.as_str().into();
+        Self(c)
     }
 
     /// Makes this candidate available for Join only.
@@ -277,8 +297,8 @@ impl Candidate {
 }
 
 /// Authority to report sequenced observations for one cache key.
-#[pyclass(frozen, module = "zmux")]
-struct CarrierReportSource(zmux::CarrierReportSource);
+#[pyclass(frozen, module = "zmux.control")]
+struct CarrierReportSource(zmux::control::CarrierReportSource);
 
 /// An application-controlled UTC clock for anchoring carrier snapshots.
 #[pyclass(frozen, module = "zmux")]
@@ -314,11 +334,11 @@ fn wall_time(nanos: i64) -> SystemTime {
 }
 
 /// Shared scoring history and retry admission for carrier candidates.
-#[pyclass(frozen, module = "zmux")]
-pub(crate) struct CarrierCache(pub(crate) zmux::CarrierCache);
+#[pyclass(frozen, module = "zmux.control")]
+pub(crate) struct CarrierCache(pub(crate) zmux::control::CarrierCache);
 
-fn cache_error(error: zmux::CarrierCacheError) -> PyErr {
-    use zmux::CarrierCacheError as E;
+fn cache_error(error: zmux::control::CarrierCacheError) -> PyErr {
+    use zmux::control::CarrierCacheError as E;
     let name = match error {
         E::Format => "CarrierCacheFormatError",
         E::Limit => "CarrierCacheLimitError",
@@ -333,9 +353,9 @@ impl CarrierCache {
     #[new]
     #[pyo3(signature = (*, half_life=None, drop_window=None, performance_window=None,
         health_reset=None, backoff=None, retry_profile=None, kind_priors=None,
-        import_limit=Some(zmux::DEFAULT_CARRIER_CACHE_IMPORT_ENTRIES),
-        import_byte_limit=Some(zmux::DEFAULT_CARRIER_CACHE_IMPORT_BYTES),
-        max_entries=Some(zmux::DEFAULT_CARRIER_CACHE_ENTRIES.get()),
+        import_limit=Some(zmux::control::DEFAULT_CARRIER_CACHE_IMPORT_ENTRIES),
+        import_byte_limit=Some(zmux::control::DEFAULT_CARRIER_CACHE_IMPORT_BYTES),
+        max_entries=Some(zmux::control::DEFAULT_CARRIER_CACHE_ENTRIES.get()),
         clock_domain=None, wall_clock=None,
         rtt_quantizer=None))]
     fn new(
@@ -353,7 +373,7 @@ impl CarrierCache {
         wall_clock: Option<&WallClock>,
         rtt_quantizer: Option<Py<PyAny>>,
     ) -> PyResult<Self> {
-        let mut config = zmux::CarrierCacheConfig::default();
+        let mut config = zmux::control::CarrierCacheConfig::default();
         if let Some(map) = rtt_quantizer {
             if !Python::attach(|py| map.bind(py).is_callable()) {
                 return Err(pyo3::exceptions::PyTypeError::new_err(
@@ -425,7 +445,7 @@ impl CarrierCache {
             })
             .transpose()?;
         Ok(Self(
-            zmux::CarrierCache::new(config).map_err(crate::config_err)?,
+            zmux::control::CarrierCache::new(config).map_err(crate::config_err)?,
         ))
     }
 
@@ -533,7 +553,7 @@ impl CarrierCache {
         outcome: &str,
         observation: Option<Bound<'_, PyAny>>,
     ) -> PyResult<bool> {
-        use zmux::CacheOutcome as O;
+        use zmux::control::CacheOutcome as O;
         let outcome = match outcome {
             "usable" => O::Usable,
             "failed" => O::Failed,
@@ -550,7 +570,7 @@ impl CarrierCache {
                 )));
             }
         };
-        let mut sample = zmux::CarrierObservation::default();
+        let mut sample = zmux::control::CarrierObservation::default();
         if let Some(value) = observation {
             sample.at = value
                 .getattr("at")?
@@ -587,14 +607,14 @@ impl CarrierCache {
 
 fn measurement(
     py: Python<'_>,
-    value: Option<zmux::CarrierMeasurement>,
+    value: Option<zmux::control::CarrierMeasurement>,
 ) -> PyResult<Option<Bound<'_, PyAny>>> {
     let Some(value) = value else {
         return Ok(None);
     };
     let source = match value.source {
-        Some(zmux::CarrierMeasurementSource::Protocol) => Some("protocol"),
-        Some(zmux::CarrierMeasurementSource::HostReport) => Some("host_report"),
+        Some(zmux::control::CarrierMeasurementSource::Protocol) => Some("protocol"),
+        Some(zmux::control::CarrierMeasurementSource::HostReport) => Some("host_report"),
         _ => None,
     };
     let types = crate::types(py)?;

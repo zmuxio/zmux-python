@@ -207,9 +207,12 @@ async def test_stream_getters_read_what_the_part_holds() -> None:
         assert send.scheduler is None and send.redundant is None
         assert recv.peer_priority is None
         # A value copied from the configuration reads as the value it holds.
-        assert send.send_buffer == zmux.Config().send_buffer
+        assert send.send_buffer == zmux.Config().windows.send_buffer
         # The session's initial window, and 0 for the automatic cap.
-        assert recv.receive_window == (zmux.Config().initial_stream_receive_window, 0)
+        assert recv.receive_window == (
+            zmux.Config().windows.initial_stream_receive_window,
+            0,
+        )
         send.scheduler = zmux.sched.Scheduler.SPREAD_ETA
         send.redundant = False
         assert send.scheduler is zmux.sched.Scheduler.SPREAD_ETA
@@ -231,15 +234,15 @@ async def test_getters_answer_after_the_session_ended_with_the_last_value() -> N
         recv.peer_priority = (1, True)
         window, _ = recv.receive_window
         recv.receive_window = (window + 4096, window + 8192)
-        c.scheduler = zmux.sched.Scheduler.SESSION_AFFINITY
+        c.tuning.set_scheduler("send", zmux.sched.Scheduler.SESSION_AFFINITY)
         band = zmux.QualityBand(rtt=0.05)
-        c.quality_band = band
+        c.observation.quality_band = band
         floor = zmux.CapacityFloor(rate=1000)
-        c.capacity_floor = floor
+        c.observation.capacity_floor = floor
         live = zmux.Liveness(probe_interval=3)
-        c.liveness = live
+        c.tuning.liveness = live
         limits = zmux.shaping.ShapingLimits()
-        c.shaping_limits = limits
+        c.shaping.limits = limits
         c.abort(0)
         await asyncio.gather(c.wait_closed(), s.wait_closed())
         # A getter never fails and never waits: it answers on an ended object.
@@ -249,14 +252,18 @@ async def test_getters_answer_after_the_session_ended_with_the_last_value() -> N
         assert send.redundant is True
         assert recv.peer_priority == zmux.Priority(1, True)
         assert recv.receive_window == (window + 4096, window + 8192)
-        assert c.scheduler is zmux.sched.Scheduler.SESSION_AFFINITY
-        assert c.quality_band == band and c.capacity_floor == floor
-        assert c.liveness == live and c.shaping_limits == limits
+        assert c.tuning.scheduler("send") is zmux.sched.Scheduler.SESSION_AFFINITY
+        assert (
+            c.observation.quality_band == band and c.observation.capacity_floor == floor
+        )
+        assert c.tuning.liveness == live and c.shaping.limits == limits
 
 
 async def test_receive_window_assignment_rules() -> None:
     config = zmux.Config(
-        initial_stream_receive_window=32 << 10, max_stream_receive_window=64 << 10
+        windows=zmux.Windows(
+            initial_stream_receive_window=32 << 10, max_stream_receive_window=64 << 10
+        )
     )
     async with pair(config) as (c, s):
         send, _ = await c.open_bi()
@@ -292,20 +299,25 @@ async def test_receive_window_assignment_rules() -> None:
 
 async def test_session_getters_read_unset_as_none() -> None:
     async with pair() as (c, _s):
-        assert c.quality_band is None and c.capacity_floor is None
-        assert c.scheduler is zmux.sched.Scheduler.SPREAD_ETA or c.scheduler
-        assert isinstance(c.liveness, zmux.Liveness)
-        assert isinstance(c.shaping_limits, zmux.shaping.ShapingLimits)
-        c.quality_band = zmux.QualityBand(rate_ratio=2)
-        c.quality_band = None
-        assert c.quality_band is None
+        assert (
+            c.observation.quality_band is None and c.observation.capacity_floor is None
+        )
+        assert c.tuning.scheduler(
+            "send"
+        ) is zmux.sched.Scheduler.SPREAD_ETA or c.tuning.scheduler("send")
+        assert isinstance(c.tuning.liveness, zmux.Liveness)
+        assert isinstance(c.shaping.limits, zmux.shaping.ShapingLimits)
+        c.observation.quality_band = zmux.QualityBand(rate_ratio=2)
+        c.observation.quality_band = None
+        assert c.observation.quality_band is None
 
 
 # ---- pipes ---------------------------------------------------------------------------------
 
 POOL_CONFIG = zmux.Config(
-    session_policy=zmux.SessionPolicy(limits=zmux.CapacityLimits(steady_attachments=8)),
-    pipe_auth=zmux.PipeAuth.psk(b"k" * 32).with_end_to_end(),
+    multipath=zmux.MultipathConfig(
+        steady_attachments=8, pipe_auth=zmux.PipeAuth(psk=b"k" * 32, end_to_end=True)
+    )
 )
 LISTENER = zmux.ListenerConfig(
     instance_id=b"instance", limits=zmux.ListenerLimits(max_suspended=16)
@@ -316,7 +328,9 @@ LISTENER = zmux.ListenerConfig(
 async def multipath() -> AsyncIterator[tuple[zmux.Session, zmux.Session, Any]]:
     async with zmux.Listener(config=POOL_CONFIG, listener_config=LISTENER) as listener:
         addr = await listener.serve_tcp("127.0.0.1", 0)
-        async with await zmux.connect_tcp(*addr, config=POOL_CONFIG) as client:
+        async with await zmux.Session.start(
+            await zmux.dial_tcp(*addr), role=zmux.Role.CLIENT, config=POOL_CONFIG
+        ) as client:
             server = await listener.accept()
             yield client, server, addr
 
@@ -578,16 +592,17 @@ async def test_a_blocked_loop_costs_a_session_its_newest_events_and_never_the_en
             notifications.notify()
 
     config = zmux.Config(
-        session_policy=zmux.SessionPolicy(
-            limits=zmux.CapacityLimits(steady_attachments=8)
+        multipath=zmux.MultipathConfig(
+            steady_attachments=8,
+            pipe_auth=zmux.PipeAuth(psk=b"k" * 32, end_to_end=True),
         ),
-        pipe_auth=zmux.PipeAuth.psk(b"k" * 32).with_end_to_end(),
-        tracer=Trace(),
-        logger=Log(__name__),
+        hooks=zmux.Hooks(tracer=Trace(), logger=Log(__name__)),
     )
     async with zmux.Listener(config=POOL_CONFIG, listener_config=LISTENER) as listener:
         addr = await listener.serve_tcp("127.0.0.1", 0)
-        client = await zmux.connect_tcp(*addr, config=config)
+        client = await zmux.Session.start(
+            await zmux.dial_tcp(*addr), role=zmux.Role.CLIENT, config=config
+        )
         server = await listener.accept()
         pipe = await client.add_pipe(await zmux.dial_tcp(*addr))
         await pipe.wait_attached()
@@ -654,9 +669,9 @@ async def test_an_out_of_range_integer_argument_is_value_error() -> None:
 @pytest.mark.parametrize(
     "bind",
     [
-        lambda lanes: zmux.Candidate.http3(f"https://{LOOPBACK}", lanes=lanes),
-        lambda lanes: zmux.dial_quic(LOOPBACK, 0, lanes=lanes),
-        lambda lanes: zmux.dial_http3(f"https://{LOOPBACK}", lanes=lanes),
+        lambda lanes: zmux.control.Candidate.http3(f"https://{LOOPBACK}", lanes=lanes),
+        lambda lanes: zmux.QuicClient(lanes=lanes),
+        lambda lanes: zmux.Http3Connection.dial(f"https://{LOOPBACK}", lanes=lanes),
         lambda lanes: zmux.dial_webtransport(f"https://{LOOPBACK}", lanes=lanes),
     ],
     ids=["http3_candidate", "quic_dial", "http3_dial", "webtransport_dial"],
@@ -680,7 +695,7 @@ async def test_a_stream_datagram_takes_any_buffer() -> None:
     async with pair(zmux.Config(enable_datagrams=True)) as (c, _s):
         send, _recv = await c.open_bi()
         for payload in (b"abc", bytearray(b"abc"), memoryview(b"abc")):
-            send.send_datagram(payload)
+            send.try_send_datagram(payload)
 
 
 async def test_log_lines_dropped_is_a_session_statistic() -> None:

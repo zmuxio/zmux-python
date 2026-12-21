@@ -392,7 +392,7 @@ async def test_listener_close_before_accept_reports_application_zero() -> None:
         server, peer = await socket_pair()
         _, client = await asyncio.gather(
             listener.handle_pipe(zmux.pipe_from_streams(*server)),
-            zmux.Session.connect(zmux.pipe_from_streams(*peer)),
+            zmux.Session.start(zmux.pipe_from_streams(*peer), role=zmux.Role.CLIENT),
         )
         listener.close()
         end = await asyncio.wait_for(client.wait_closed(), 10)
@@ -527,7 +527,8 @@ async def test_longer_prefix_timeout_replays_or_stalls(has_target: bool) -> None
     async with (
         asyncio.timeout(WATCHDOG),
         zmux.Listener(
-            config=zmux.Config(clock_domain=clock.domain), listener_config=cfg
+            config=zmux.Config(runtime=zmux.RuntimeConfig(clock_domain=clock.domain)),
+            listener_config=cfg,
         ) as listener,
         asyncio.TaskGroup() as tasks,
     ):

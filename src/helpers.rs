@@ -65,7 +65,7 @@ pub(crate) fn splice_pairs(a: &Handles<'_>, b: &Handles<'_>) -> PyResult<(Halves
 #[pyfunction]
 fn stream_pipe(send: &Bound<'_, SendStream>, recv: &Bound<'_, RecvStream>) -> PyResult<PipeIo> {
     let (s, r) = pair(send, recv)?;
-    Ok(PipeIo::wrap(zmux::PipeIo::from_stream(s, r)))
+    Ok(PipeIo::wrap(zmux::stream_pipe(s, r)))
 }
 
 /// Resolves two sessions between the same endpoints that raced (both
@@ -106,7 +106,7 @@ fn resolve_duplicate<'p>(
     let d = PyDict::new(py);
     // The caller's own objects (with their returned-result queues and
     // 0-RTT state), not new wrappers.
-    let (first, second) = if r.survivor.stable_id() == s1.get().0.stable_id() {
+    let (first, second) = if r.survivor.id() == s1.get().0.id() {
         (s1, s2)
     } else {
         (s2, s1)

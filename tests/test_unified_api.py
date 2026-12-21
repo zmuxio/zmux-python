@@ -29,9 +29,9 @@ async def test_streams_unpack_and_name_their_parts() -> None:
         await send.write(b"abc")
         await send.write(memoryview(b"de"))
         assert await send.write_some(bytearray(b"fg")) == 2
-        assert await send.writev([b"h", memoryview(b"xijx")[1:3], b""]) == 3
+        assert await send.write_vectored([b"h", memoryview(b"xijx")[1:3], b""]) == 3
         assert await send.write_some(b"") == 0
-        assert await send.writev([]) == 0
+        assert await send.write_vectored([]) == 0
         await send.finish()
         accepted = await s.accept_bi()
         assert await accepted.recv.read_to_end() == b"abcdefghij"
@@ -53,7 +53,9 @@ async def test_a_session_exit_by_an_exception_closes_with_cancelled() -> None:
     async with zmux.Listener() as listener:
         host, port = await listener.serve_tcp("127.0.0.1", 0)
         with pytest.raises(RuntimeError):
-            async with await zmux.connect_tcp(host, port):
+            async with await zmux.Session.start(
+                await zmux.dial_tcp(host, port), role=zmux.Role.CLIENT
+            ):
                 server = await listener.accept()
                 raise RuntimeError("boom")
         end = await asyncio.wait_for(server.wait_closed(), 5)
@@ -153,7 +155,7 @@ async def test_read_exact_raises_the_one_incomplete_read_error() -> None:
 
 async def test_errors_are_classified_by_what_happened() -> None:
     async with pair() as (c, _s):
-        await c.ping()
+        await c.observation.ping()
         send, recv = await c.open_bi()
         await send.finish()
         with pytest.raises(zmux.StreamClosedError):
@@ -190,42 +192,48 @@ async def test_the_join_bound_is_a_deadline_not_a_session_end() -> None:
 
 
 async def test_session_settings_are_readable_properties() -> None:
-    async with pair(zmux.Config(scheduler=zmux.sched.Scheduler.SPREAD_ETA)) as (c, s):
-        assert c.scheduler is zmux.sched.Scheduler.SPREAD_ETA
-        c.scheduler = "session-affinity"
-        assert c.scheduler is zmux.sched.Scheduler.SESSION_AFFINITY
+    async with pair(
+        zmux.Config(
+            scheduling=zmux.Scheduling(scheduler=zmux.sched.Scheduler.SPREAD_ETA)
+        )
+    ) as (c, s):
+        assert c.tuning.scheduler("send") is zmux.sched.Scheduler.SPREAD_ETA
+        c.tuning.set_scheduler("send", "session-affinity")
+        assert c.tuning.scheduler("send") is zmux.sched.Scheduler.SESSION_AFFINITY
         with pytest.raises(ValueError):
-            c.scheduler = "fastest"
-        assert c.scheduler is zmux.sched.Scheduler.SESSION_AFFINITY
-        assert c.quality_band is None and c.capacity_floor is None
+            c.tuning.set_scheduler("send", "fastest")
+        assert c.tuning.scheduler("send") is zmux.sched.Scheduler.SESSION_AFFINITY
+        assert (
+            c.observation.quality_band is None and c.observation.capacity_floor is None
+        )
         band = zmux.QualityBand(rtt=0.05)
-        c.quality_band = band
-        assert c.quality_band == band
+        c.observation.quality_band = band
+        assert c.observation.quality_band == band
         with pytest.raises(ValueError):
-            c.quality_band = zmux.QualityBand(rtt=-1)
-        assert c.quality_band == band
-        c.quality_band = None
-        assert c.quality_band is None
+            c.observation.quality_band = zmux.QualityBand(rtt=-1)
+        assert c.observation.quality_band == band
+        c.observation.quality_band = None
+        assert c.observation.quality_band is None
         floor = zmux.CapacityFloor(rate=1000)
-        c.capacity_floor = floor
-        assert c.capacity_floor == floor
-        assert c.shaper is None
+        c.observation.capacity_floor = floor
+        assert c.observation.capacity_floor == floor
+        assert c.shaping.shaper is None
         shaper = zmux.shaping.Shaper(
             definition='{"machines":[{"start":0,"states":[{"record":{"pad_to":1000}}]}]}'
         )
         with pytest.raises(ValueError):
-            c.shaper = zmux.shaping.Shaper(definition="not json")
-        assert c.shaper is None
-        c.shaper = shaper
-        installed = c.shaper
+            c.shaping.shaper = zmux.shaping.Shaper(definition="not json")
+        assert c.shaping.shaper is None
+        c.shaping.shaper = shaper
+        installed = c.shaping.shaper
         assert isinstance(installed, zmux.shaping.InstalledShaper)
-        s.shaper = installed
-        assert isinstance(s.shaper, zmux.shaping.InstalledShaper)
-        c.shaper = None
-        assert c.shaper is None
+        s.shaping.shaper = installed
+        assert isinstance(s.shaping.shaper, zmux.shaping.InstalledShaper)
+        c.shaping.shaper = None
+        assert c.shaping.shaper is None
         with pytest.raises(ValueError):
             zmux.shaping.Shaper(definition="{}", by_kind={None: "{}"})
-        assert s.liveness == zmux.Liveness()
+        assert s.tuning.liveness == zmux.Liveness()
 
 
 async def test_stream_settings_read_back_as_in_force() -> None:
@@ -280,7 +288,7 @@ def test_backoff_is_one_top_level_type() -> None:
         zmux.DEFAULT_BACKOFF_JITTER,
     )
     assert b.jitter == 0.2
-    zmux.CarrierCache(backoff=zmux.Backoff(0.1, max=1.0, jitter=1, jitter_up=1))
+    zmux.control.CarrierCache(backoff=zmux.Backoff(0.1, max=1.0, jitter=1, jitter_up=1))
     for bad in (
         zmux.Backoff(jitter=-0.1),
         zmux.Backoff(jitter=1.1),
@@ -290,7 +298,7 @@ def test_backoff_is_one_top_level_type() -> None:
         zmux.Backoff(0.0, max=1.0),
     ):
         with pytest.raises(ValueError):
-            zmux.CarrierCache(backoff=bad)
+            zmux.control.CarrierCache(backoff=bad)
         with pytest.raises(ValueError):
             zmux.ExchangeOptions(backoff=bad, psk=b"k" * 32)
     zmux.ExchangeOptions(backoff=zmux.Backoff(0.01, max=1.0), psk=b"k" * 32)
@@ -358,10 +366,10 @@ def test_a_refused_record_limit_leaves_the_pipe_input_usable() -> None:
 
 
 def test_config_max_send_record() -> None:
-    assert zmux.Config().max_send_record == 16382
-    zmux.Config(max_send_record=1 << 30)  # no upper bound
+    assert zmux.Config().windows.max_send_record == 16382
+    zmux.Config(windows=zmux.Windows(max_send_record=1 << 30))  # no upper bound
     with pytest.raises(ValueError):
-        zmux.Config(max_send_record=8191)
+        zmux.Config(windows=zmux.Windows(max_send_record=8191))
 
 
 async def test_a_pipe_input_is_used_once() -> None:
@@ -386,11 +394,11 @@ async def test_a_stream_datagram_goes_while_a_write_is_in_progress() -> None:
         with pytest.raises(zmux.StreamBusyError):
             send.set_reliable_boundary()
         # The stream's ID is known once its write began: the Flow is shorter.
-        during = send.max_datagram_size(5)
+        during = send.max_datagram_payload(5)
         assert during is not None and during > 0
-        send.send_datagram(b"meanwhile", 5)
+        send.try_send_datagram(b"meanwhile", context=5)
         _, remote = await s.accept_bi()
-        got = await asyncio.wait_for(remote.read_datagram(), 5)
+        got = await asyncio.wait_for(remote.receive_datagram(), 5)
         assert (got.context, got.payload) == (5, b"meanwhile")
         waiting.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -403,20 +411,30 @@ async def test_stream_datagrams_are_named() -> None:
         send, _ = await c.open_bi()
         await send.write(b"open")
         _, remote = await s.accept_bi()
-        send.send_datagram(b"dg", 3)
-        got = await asyncio.wait_for(remote.read_datagram(), 5)
+        send.try_send_datagram(b"dg", context=3)
+        got = await asyncio.wait_for(remote.receive_datagram(), 5)
         assert isinstance(got, zmux.StreamDatagram)
         assert (got.context, got.payload) == (3, b"dg")
 
 
 def test_carrier_kinds_name_their_dial_and_candidate_functions() -> None:
-    for name in ("dial_streaming", "dial_split", "connect_streaming", "connect_split"):
+    for name in ("dial_streaming", "dial_split"):
         assert name in zmux.__all__
-    for gone in ("dial_http", "dial_http_split", "connect_http", "connect_http_split"):
+    for gone in (
+        "connect_streaming",
+        "connect_split",
+        "dial_http",
+        "dial_http_split",
+        "connect_http",
+        "connect_http_split",
+    ):
         assert gone not in zmux.__all__
-    assert not hasattr(zmux.Candidate, "http")
-    assert zmux.Candidate.streaming("127.0.0.1", 1).kind is zmux.CarrierKind.STREAMING
-    assert zmux.Candidate.split("127.0.0.1", 1).kind is zmux.CarrierKind.SPLIT
+    assert not hasattr(zmux.control.Candidate, "http")
+    assert (
+        zmux.control.Candidate.streaming("127.0.0.1", 1).kind
+        is zmux.CarrierKind.STREAMING
+    )
+    assert zmux.control.Candidate.split("127.0.0.1", 1).kind is zmux.CarrierKind.SPLIT
     assert hasattr(zmux.Http2Connection, "dial") and hasattr(
         zmux.Http2Connection, "open_pipe"
     )
@@ -431,7 +449,7 @@ async def test_try_open_uni_and_send_datagram_wait() -> None:
         recv = await s.accept_uni()
         assert await recv.read_to_end() == b"uni"
         await c.send_datagram_wait(memoryview(b"xdgx")[1:3])
-        assert await asyncio.wait_for(s.read_datagram(), 5) == b"dg"
+        assert await asyncio.wait_for(s.receive_datagram(), 5) == b"dg"
 
 
 async def test_hosts_take_ip_addresses() -> None:
@@ -439,7 +457,10 @@ async def test_hosts_take_ip_addresses() -> None:
 
     async with zmux.Listener() as listener:
         _, port = await listener.serve_tcp(ipaddress.IPv4Address("127.0.0.1"), 0)
-        async with await zmux.connect_tcp(ipaddress.ip_address("127.0.0.1"), port):
+        async with await zmux.Session.start(
+            await zmux.dial_tcp(ipaddress.ip_address("127.0.0.1"), port),
+            role=zmux.Role.CLIENT,
+        ):
             (await asyncio.wait_for(listener.accept(), 5)).close()
     with pytest.raises(TypeError):
         await zmux.dial_tcp(1, 1)  # type: ignore[arg-type]
@@ -450,7 +471,7 @@ def test_exported_defaults() -> None:
     assert not hasattr(zmux, "DEFAULT_IDLE_TIMEOUT")
     # The QUIC lanes and the lanes accepted per pipe are two defaults.
     assert zmux.DEFAULT_LANES == 4
-    assert zmux.DEFAULT_MAX_LANES == 258 == zmux.Config().max_lanes
+    assert zmux.DEFAULT_MAX_LANES == 258 == zmux.Config().multipath.max_lanes
     assert zmux.DEFAULT_RECOVERY_RATIO == 1.25
     assert zmux.DEFAULT_MIN_INTERVAL == 1.0 == zmux.QualityBand(rtt=1).min_interval
 

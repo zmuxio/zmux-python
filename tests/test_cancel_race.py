@@ -62,19 +62,21 @@ async def test_accept_uni(order: str) -> None:
 @pytest.mark.parametrize("order", ORDERS)
 async def test_read_datagram(order: str) -> None:
     async with sessions(enable_datagrams=True) as (c, s):
-        c.send_datagram(b"one")
-        c.send_datagram(b"two")
-        await cancelled_as_it_completes(s.read_datagram, order)
+        c.try_send_datagram(b"one")
+        c.try_send_datagram(b"two")
+        await cancelled_as_it_completes(s.receive_datagram, order)
         # Shared with the datagram iterator; the order is kept.
         assert await asyncio.wait_for(s.datagrams().__anext__(), 5) == b"one"
-        assert await asyncio.wait_for(s.read_datagram(), 5) == b"two"
+        assert await asyncio.wait_for(s.receive_datagram(), 5) == b"two"
 
 
 @pytest.mark.parametrize("order", ORDERS)
 async def test_listener_accept(order: str) -> None:
     async with zmux.Listener() as listener:
         addr = await listener.serve_tcp("127.0.0.1", 0)
-        async with await zmux.Session.connect(await zmux.dial_tcp(*addr)):
+        async with await zmux.Session.start(
+            await zmux.dial_tcp(*addr), role=zmux.Role.CLIENT
+        ):
             await cancelled_as_it_completes(listener.accept, order)
             again = await asyncio.wait_for(listener.accept(), 5)
             again.close()
@@ -120,7 +122,9 @@ async def test_layer_end_read(order: str, monkeypatch: pytest.MonkeyPatch) -> No
 
     pipe, _far = zmux.adapter.pipe_pair()
     wrapped = await pipe.wrap(identity)
-    connecting = asyncio.ensure_future(zmux.Session.connect(wrapped))
+    connecting = asyncio.ensure_future(
+        zmux.Session.start(wrapped, role=zmux.Role.CLIENT)
+    )
     try:
         end = await asyncio.wait_for(ends.get(), 5)
         await cancelled_as_it_completes(end.read, order)
@@ -147,10 +151,10 @@ async def test_pipe_session_is_the_session_object() -> None:
 @pytest.mark.parametrize("by_iteration", [False, True])
 async def test_events(order: str, by_iteration: bool) -> None:
     config = zmux.Config(
-        session_policy=zmux.SessionPolicy(
-            limits=zmux.CapacityLimits(steady_attachments=8)
-        ),
-        pipe_auth=zmux.PipeAuth.psk(b"k" * 32).with_end_to_end(),
+        multipath=zmux.MultipathConfig(
+            steady_attachments=8,
+            pipe_auth=zmux.PipeAuth(psk=b"k" * 32, end_to_end=True),
+        )
     )
     async with zmux.Listener(
         config=config,
@@ -160,7 +164,9 @@ async def test_events(order: str, by_iteration: bool) -> None:
     ) as listener:
         addr = await listener.serve_tcp("127.0.0.1", 0)
         async with (
-            await zmux.connect_tcp(*addr, config=config) as c,
+            await zmux.Session.start(
+                await zmux.dial_tcp(*addr), role=zmux.Role.CLIENT, config=config
+            ) as c,
             await asyncio.wait_for(listener.accept(), 5),
         ):
             first = c.events().__anext__ if by_iteration else c.next_event
@@ -173,7 +179,9 @@ async def test_events(order: str, by_iteration: bool) -> None:
 
 async def test_send_exit_by_exception_does_not_wait_for_a_blocked_write() -> None:
     async with sessions(
-        initial_stream_receive_window=4096, max_stream_receive_window=4096
+        windows=zmux.Windows(
+            initial_stream_receive_window=4096, max_stream_receive_window=4096
+        )
     ) as (c, _s):
         send, _ = await c.open_bi()
         # The peer reads nothing. This write exceeds its window plus the
@@ -231,9 +239,9 @@ async def test_blocked_accept_uni_gets_the_result(order: str) -> None:
 @pytest.mark.parametrize("order", ORDERS)
 async def test_blocked_read_datagram_gets_the_result(order: str) -> None:
     async with sessions(enable_datagrams=True) as (c, s):
-        c.send_datagram(b"only")
+        c.try_send_datagram(b"only")
         blocked = await cancelled_as_it_completes(
-            s.read_datagram, order, s.datagrams().__anext__
+            s.receive_datagram, order, s.datagrams().__anext__
         )
         assert blocked is not None
         assert await asyncio.wait_for(blocked, 5) == b"only"
@@ -258,11 +266,11 @@ async def test_read_cancelled_as_bytes_arrive_takes_nothing(order: str) -> None:
 @pytest.mark.parametrize("order", ORDERS)
 async def test_blocked_next_event_gets_the_result(order: str) -> None:
     async with sessions(
-        session_policy=zmux.SessionPolicy(
-            limits=zmux.CapacityLimits(steady_attachments=8)
+        multipath=zmux.MultipathConfig(
+            steady_attachments=8,
+            pipe_auth=zmux.PipeAuth(psk=b"k" * 32, end_to_end=True),
         ),
-        pipe_auth=zmux.PipeAuth.psk(b"k" * 32).with_end_to_end(),
-        liveness=QUIET_LIVENESS,
+        scheduling=zmux.Scheduling(liveness=QUIET_LIVENESS),
     ) as (c, _):
         (pipe,) = c.pipes()
 
@@ -290,14 +298,16 @@ def fill(send: zmux.SendStream) -> bytes:
 
 def write_call(send: zmux.SendStream, data: bytes, vectored: bool) -> Awaitable[int]:
     if vectored:
-        return send.writev([data[:3], memoryview(data)[3:]])
+        return send.write_vectored([data[:3], memoryview(data)[3:]])
     return send.write_some(bytearray(data))
 
 
 @pytest.mark.parametrize("vectored", [False, True])
 async def test_write_cancelled_while_waiting_takes_nothing(vectored: bool) -> None:
     async with sessions(
-        initial_stream_receive_window=4096, max_stream_receive_window=4096
+        windows=zmux.Windows(
+            initial_stream_receive_window=4096, max_stream_receive_window=4096
+        )
     ) as (c, s):
         send, _ = await c.open_bi()
         prefix = fill(send)
@@ -323,7 +333,9 @@ async def test_write_cancelled_as_capacity_arrives_takes_nothing(
     order: str, vectored: bool
 ) -> None:
     async with sessions(
-        initial_stream_receive_window=4096, max_stream_receive_window=4096
+        windows=zmux.Windows(
+            initial_stream_receive_window=4096, max_stream_receive_window=4096
+        )
     ) as (c, s):
         send, _ = await c.open_bi()
         prefix = fill(send)
@@ -361,7 +373,7 @@ async def test_writable_never_spins() -> None:
         taken = wakes = empty = 0
         async with asyncio.timeout(30):
             while taken < total:
-                room = await send.writable()
+                room = await send.wait_writable()
                 assert room > 0
                 wakes += 1
                 n = send.try_write(data[: total - taken])
@@ -379,17 +391,19 @@ async def test_writable_follows_buffer_room_not_credit() -> None:
     # `wait_send_capacity` still waits. Once the buffer is full as well,
     # `writable` waits until the peer reads.
     async with sessions(
-        initial_stream_receive_window=4096, max_stream_receive_window=4096
+        windows=zmux.Windows(
+            initial_stream_receive_window=4096, max_stream_receive_window=4096
+        )
     ) as (c, s):
         send, _ = await c.open_bi()
         send.send_buffer = 1 << 20
         await send.flush()
         _, recv = await asyncio.wait_for(s.accept_bi(), 5)
-        assert await asyncio.wait_for(send.writable(), 5) > 0
+        assert await asyncio.wait_for(send.wait_writable(), 5) > 0
         taken = send.try_write(b"x" * 65536)
         assert taken > 4096
         await until(c, lambda: send.send_capacity() == 0)
-        assert await send.writable() > 0
+        assert await send.wait_writable() > 0
         capacity = await start_pending(lambda: send.wait_send_capacity(1))
         capacity.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -399,7 +413,7 @@ async def test_writable_follows_buffer_room_not_credit() -> None:
         blocked = await start_pending(lambda: send.write_some(b"y"))
         await recv.read_exact(taken)
         assert await asyncio.wait_for(blocked, 5) == 1
-        assert await asyncio.wait_for(send.writable(), 5) > 0
+        assert await asyncio.wait_for(send.wait_writable(), 5) > 0
 
 
 async def test_writable_after_reset_raises() -> None:
@@ -410,7 +424,7 @@ async def test_writable_after_reset_raises() -> None:
         recv.stop(5)
         assert await send.stopped() == 5
         with pytest.raises(zmux.StreamError):
-            await send.writable()
+            await send.wait_writable()
 
 
 async def test_huge_read_size_allocates_nothing_up_front() -> None:

@@ -40,14 +40,17 @@ impl CarrierInfo {
         addr(self.0.peer)
     }
     #[getter]
+    /// Negotiated ALPN protocol, if known.
     fn alpn<'p>(&self, py: Python<'p>) -> Option<Bound<'p, PyBytes>> {
         self.0.alpn.as_deref().map(|a| PyBytes::new(py, a))
     }
     #[getter]
+    /// TLS server name, if known.
     fn server_name(&self) -> Option<&str> {
         self.0.server_name.as_deref()
     }
     #[getter]
+    /// Request headers for admission at the request head.
     fn headers<'p>(&self, py: Python<'p>) -> PyResult<Option<Vec<Bound<'p, PyTuple>>>> {
         let mut h: Vec<(String, Vec<u8>)> = Vec::new();
         self.0
@@ -317,10 +320,12 @@ impl Decision {
         Self { verdict, variant }
     }
     #[getter]
+    /// The admission result.
     fn verdict(&self, py: Python<'_>) -> Py<AdmissionVerdict> {
         self.verdict.clone_ref(py)
     }
     #[getter]
+    /// Selected transform name, if any.
     fn variant(&self) -> Option<&str> {
         self.variant.as_deref()
     }
@@ -563,6 +568,7 @@ impl Admission {
     }
 
     #[getter]
+    /// Maximum prefix bytes inspected.
     fn peek(&self) -> usize {
         self.inner.peek()
     }
@@ -591,6 +597,7 @@ impl Admission {
         self.inner.peek_timeout().map(|t| t.as_secs_f64())
     }
     #[getter]
+    /// Minimum and maximum stall duration in seconds.
     fn stall(&self) -> (f64, f64) {
         let (min, max) = self.inner.stall_interval();
         (min.as_secs_f64(), max.as_secs_f64())
@@ -635,6 +642,25 @@ impl zmux::CarrierCredential for PyCarrierCredential {
     }
 }
 
+/// A credential borrowed from an admitted capacity operation.
+#[pyclass(frozen, module = "zmux._zmux")]
+pub(crate) struct RequestCredential(pub(crate) Arc<dyn zmux::CarrierCredential>);
+
+#[pymethods]
+impl RequestCredential {
+    /// Present this credential on a byte carrier.
+    fn prefix<'p>(&self, py: Python<'p>, info: &CarrierInfo) -> PyResult<Bound<'p, PyBytes>> {
+        Ok(PyBytes::new(
+            py,
+            &self.0.prefix(&info.0).map_err(crate::io_err)?,
+        ))
+    }
+    /// Present this credential on a request head.
+    fn header(&self, info: &CarrierInfo) -> PyResult<(String, String)> {
+        self.0.header(&info.0).map_err(crate::io_err)
+    }
+}
+
 /// The carrier credential of a `carrier_credential=` argument: a `PrefixAuth`, or an
 /// object with `prefix` and `header` methods.
 pub(crate) fn carrier_credential(
@@ -643,6 +669,9 @@ pub(crate) fn carrier_credential(
     let Some(obj) = obj else {
         return Ok(None);
     };
+    if let Ok(c) = obj.cast::<RequestCredential>() {
+        return Ok(Some(c.get().0.clone()));
+    }
     if let Ok(p) = obj.cast::<PrefixAuth>() {
         return Ok(Some(Arc::new(p.get().inner.clone())));
     }

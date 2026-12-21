@@ -14,6 +14,7 @@ use crate::{ranged, value_err};
 
 #[pyclass(frozen, module = "zmux")]
 #[derive(Clone)]
+/// An outer key for an inclusive issue-slot interval.
 struct PrefixGeneration(zmux::PrefixGeneration);
 
 #[pymethods]
@@ -36,6 +37,7 @@ impl PrefixGeneration {
 
 #[pyclass(frozen, module = "zmux")]
 #[derive(Clone)]
+/// Versioned outer key generations with disjoint issue intervals.
 struct PrefixSchedule(Arc<zmux::PrefixSchedule>);
 
 fn generations(value: &Bound<'_, PyAny>) -> PyResult<Vec<zmux::PrefixGeneration>> {
@@ -65,6 +67,7 @@ impl PrefixSchedule {
 
 #[pyclass(frozen, module = "zmux")]
 #[derive(Clone)]
+/// A ticket record containing dedicated credentials and an inclusive lifetime.
 struct PrefixTicket(zmux::PrefixTicket);
 
 #[pymethods]
@@ -97,6 +100,7 @@ impl PrefixTicket {
 
 #[pyclass(frozen, module = "zmux")]
 #[derive(Clone)]
+/// Whole seconds per slot and permitted verifier clock skew.
 struct PrefixWindow(zmux::PrefixWindow);
 
 #[pymethods]
@@ -124,6 +128,7 @@ impl PrefixWindow {
 }
 
 #[pyclass(frozen, module = "zmux")]
+/// In-process ticket authority. Retire the old domain after state loss.
 struct MemoryPrefixStore(Arc<zmux::MemoryPrefixStore>);
 
 #[pymethods]

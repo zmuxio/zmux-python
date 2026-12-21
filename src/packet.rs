@@ -184,7 +184,7 @@ fn send<'p>(
     future_into_py(py, async move {
         let mut g = held(&tx.part).await?;
         let r = g
-            .send_packet_with(context, Bytes::from_owner(payload), options)
+            .send_packet(context, Bytes::from_owner(payload), options)
             .await;
         tx.record(&g);
         drop(g);
@@ -204,7 +204,7 @@ fn try_send(
 ) -> PyResult<Py<PyAny>> {
     let options = crate::datagram::options(options)?;
     let mut g = crate::held_now(&tx.part)?;
-    let r = g.try_send_with(context, Bytes::from_owner(payload), options);
+    let r = g.try_send_packet(context, Bytes::from_owner(payload), options);
     tx.record(&g);
     drop(g);
     r.map(|s| sent_obj(py, s)).map_err(packet_err)
@@ -247,7 +247,8 @@ impl Rx {
             py,
             async move {
                 let mut g = held(&rx.half.part).await?;
-                let got = match crate::receive_returned_first(back, wake, g.recv()).await {
+                let got = match crate::receive_returned_first(back, wake, g.receive_packet()).await
+                {
                     crate::Next::Again(v) => Ok(v),
                     crate::Next::New(r) => {
                         rx.half.record(&g);
@@ -303,10 +304,11 @@ impl PacketStream {
     ) -> PyResult<Self> {
         let opts = options(policy, max_packet)?;
         let (s, r) = crate::helpers::pair(send, recv)?;
-        Ok(h::PacketStream::with_options(s, r, opts).into())
+        Ok(h::PacketStream::wrap(s, r, opts).into())
     }
 
     #[pyo3(signature = (payload, *, context=0))]
+    /// Send one packet.
     fn send<'p>(
         &self,
         py: Python<'p>,
@@ -353,6 +355,7 @@ impl PacketStream {
         try_send(py, &self.tx, payload, context, options)
     }
 
+    /// Receive the next packet.
     fn recv<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
         self.rx.recv(py, false)
     }
@@ -365,14 +368,17 @@ impl PacketStream {
         self.rx.recv(py, true)
     }
 
+    /// Finish sending packets.
     fn close<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
         close(py, &self.tx)
     }
 
+    /// Snapshot packet counters.
     fn stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         stats_obj(py, self.tx.stats(), Some(self.rx.half.stats()))
     }
 
+    /// Transfer the two halves to independent handles.
     fn split(&self) -> PyResult<(PacketSender, PacketReceiver)> {
         let (s, r) = crate::take_parts(&self.tx.part, &self.rx.half.part, |_, _| Ok(()))?;
         // A receive started before the split can be returned after it.
@@ -391,6 +397,7 @@ pub(crate) struct PacketSender(Half<h::PacketSender>);
 #[pymethods]
 impl PacketSender {
     #[pyo3(signature = (payload, *, context=0))]
+    /// Send one packet.
     fn send<'p>(
         &self,
         py: Python<'p>,
@@ -437,10 +444,12 @@ impl PacketSender {
         try_send(py, &self.0, payload, context, options)
     }
 
+    /// Finish sending packets.
     fn close<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
         close(py, &self.0)
     }
 
+    /// Snapshot packet counters.
     fn stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         stats_obj(py, self.0.stats(), None)
     }
@@ -452,6 +461,7 @@ pub(crate) struct PacketReceiver(Rx);
 
 #[pymethods]
 impl PacketReceiver {
+    /// Receive the next packet.
     fn recv<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
         self.0.recv(py, false)
     }
@@ -464,6 +474,7 @@ impl PacketReceiver {
         self.0.recv(py, true)
     }
 
+    /// Snapshot packet counters.
     fn stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         stats_obj(py, self.0.half.stats(), None)
     }

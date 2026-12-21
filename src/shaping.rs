@@ -1,4 +1,4 @@
-//! Shaping bounds, the seeded random source of `Session.shaper` and the
+//! Shaping bounds, the seeded random source of `Session.shaping.shaper` and the
 //! factory that picks a definition by carrier variant and kind.
 
 use std::collections::HashMap;
@@ -693,10 +693,12 @@ impl ConfigShaping<'_> {
                 ..Outbound::default()
             },
         };
+        // The configuration's budget is in force with or without an outbound
+        // source; the source carries it too, so that it stays with the shaper
+        // when the shaper is installed on a session.
         let budget = self.budget.as_ref().map(budget_of).transpose()?;
-        if let Some(factory) = outbound.factory {
-            c.shaper = Some(under(factory, budget));
-        }
+        c.shaping.budget.clone_from(&budget);
+        c.shaping.shaper = outbound.factory.map(|factory| under(factory, budget));
         if let Some(handshake) = self
             .handshake
             .as_ref()
@@ -704,7 +706,7 @@ impl ConfigShaping<'_> {
             .transpose()?
             .or(outbound.handshake)
         {
-            c.handshake_shaper = Some(handshake);
+            c.shaping.handshake_shaper = Some(handshake);
         }
         Ok(())
     }
@@ -755,8 +757,9 @@ pub(crate) fn set_shaper(session: &zmux::Session, v: Option<&Bound<'_, PyAny>>) 
     };
     let budget = factory
         .as_ref()
-        .and_then(|f| f.direction_budget(session.role()));
+        .and_then(|f| f.direction_budget(session.info().role));
     session
+        .shaping()
         .set_shaper(factory, budget)
         .map_err(crate::value_err)
 }
@@ -777,8 +780,8 @@ pub(crate) fn hook_of(v: &Bound<'_, PyAny>) -> PyResult<zmux::shaping::Handshake
     Ok(v.cast::<ShapingBundle>()?.get().0.handshake_shaper())
 }
 
-/// The shaper in force on a session's outbound pipes, as `Session.shaper`
-/// reads it: opaque, and assignable to `Session.shaper` of another session.
+/// The shaper in force on a session's outbound pipes, as `Session.shaping.shaper`
+/// reads it: opaque, and assignable to `Session.shaping.shaper` of another session.
 #[pyclass(frozen, module = "zmux")]
 pub(crate) struct InstalledShaper(pub(crate) Arc<dyn Factory>);
 

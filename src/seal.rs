@@ -65,11 +65,7 @@ where
         move |py| target.bind(py).call_method1(method, args(py)?),
         move |py, r| {
             r.and_then(|v| out(&v)).map_err(|e| {
-                let error = if method == "commit" {
-                    refusal_of(py, &e).unwrap_or_else(|| verify_err(py, &e))
-                } else {
-                    verify_err(py, &e)
-                };
+                let error = verify_err(py, &e);
                 if let Some(failure) = failure {
                     *lock(&failure) = Some(CallbackFailure::Verifier(e));
                 }
@@ -92,23 +88,69 @@ fn verify_err(py: Python<'_>, e: &PyErr) -> VerifyError {
     }
 }
 
-fn refusal_of(py: Python<'_>, error: &PyErr) -> Option<VerifyError> {
-    if !error
-        .matches(py, crate::err_type(py, "RefusalError"))
-        .ok()?
-    {
-        return None;
-    }
-    let value = error.value(py);
-    let code = crate::varint(value.getattr("code").ok()?.extract().ok()?).ok()?;
-    let reason = value.getattr("reason").ok()?.extract().ok()?;
-    Some(VerifyError::Refused(seal::RefusalError { code, reason }))
+/// The refusal of a session by the exception of a listener's hook or of a
+/// gate's `commit`: a `RefusalError` with its application close, a
+/// `VerifyRejectedError` or `VerifyUnavailableError` without a code. Any other
+/// is the host failing, not the peer refused: reported as unraisable, for
+/// `hook`.
+pub(crate) fn host_refusal(
+    py: Python<'_>,
+    error: PyErr,
+    hook: Option<&Bound<'_, PyAny>>,
+) -> zmux::RefusalError {
+    let is = |class| {
+        error
+            .matches(py, crate::err_type(py, class))
+            .unwrap_or(false)
+    };
+    let error = if is("RefusalError") {
+        match application_refusal(error.value(py)) {
+            Ok(refusal) => return refusal,
+            Err(cause) => {
+                let invalid = PyValueError::new_err("cannot convert callback RefusalError");
+                invalid.set_cause(py, Some(cause));
+                invalid
+            }
+        }
+    } else if is("VerifyRejectedError") || is("VerifyUnavailableError") {
+        return zmux::RefusalError::refused(error.to_string());
+    } else {
+        error
+    };
+    let why = error.to_string();
+    error.write_unraisable(py, hook);
+    zmux::RefusalError::failed(why)
 }
 
-fn refusal_obj<'py>(py: Python<'py>, refusal: &seal::RefusalError) -> PyResult<Bound<'py, PyAny>> {
+fn application_refusal(
+    value: &Bound<'_, pyo3::exceptions::PyBaseException>,
+) -> PyResult<zmux::RefusalError> {
+    let code = crate::varint(value.getattr("code")?.extract()?)?;
+    let reason: String = value.getattr("reason")?.extract()?;
+    Ok(zmux::RefusalError::application(code, reason))
+}
+
+/// The answer of a call that the event loop dropped.
+pub(crate) fn loop_gone<T>() -> Result<T, zmux::RefusalError> {
+    Err(zmux::RefusalError::failed(
+        "the event loop dropped the call",
+    ))
+}
+
+/// The Python `RefusalError` of an application close, `None` for any other
+/// refusal.
+fn refusal_obj<'py>(
+    py: Python<'py>,
+    refusal: &zmux::RefusalError,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let zmux::RefusalError::Application { code, reason } = refusal else {
+        return Ok(None);
+    };
     let kwargs = pyo3::types::PyDict::new(py);
-    kwargs.set_item("reason", &refusal.reason)?;
-    crate::err_type(py, "RefusalError").call((refusal.code.into_inner(),), Some(&kwargs))
+    kwargs.set_item("reason", reason)?;
+    crate::err_type(py, "RefusalError")
+        .call((code.into_inner(),), Some(&kwargs))
+        .map(Some)
 }
 
 /// A Python callback failure belonging to a single client establishment.
@@ -356,8 +398,8 @@ fn peer_obj<'p>(py: Python<'p>, p: &seal::Peer) -> PyResult<Bound<'p, PyAny>> {
 
 pub(crate) fn session_crypto_of(
     v: &Bound<'_, PyAny>,
-) -> PyResult<zmux::proto::seal::SessionCrypto> {
-    Ok(zmux::proto::seal::SessionCrypto {
+) -> PyResult<zmux::__private::seal::SessionCrypto> {
+    Ok(zmux::__private::seal::SessionCrypto {
         suites: v.getattr("suites")?.extract()?,
         groups: v.getattr("groups")?.extract()?,
     })
@@ -371,7 +413,7 @@ fn session_crypto_py<'p>(
     initiator: &Bound<'p, PyAny>,
     responder: &Bound<'p, PyAny>,
 ) -> PyResult<Bound<'p, PyBytes>> {
-    let b = zmux::proto::seal::session_crypto(
+    let b = zmux::__private::seal::session_crypto(
         &session_crypto_of(initiator)?,
         &session_crypto_of(responder)?,
     )
@@ -379,8 +421,8 @@ fn session_crypto_py<'p>(
     Ok(PyBytes::new(py, &b))
 }
 
-fn join_role(role: &Bound<'_, PyAny>) -> PyResult<zmux::proto::seal::JoinRole> {
-    use zmux::proto::seal::JoinRole;
+fn join_role(role: &Bound<'_, PyAny>) -> PyResult<zmux::__private::seal::JoinRole> {
+    use zmux::__private::seal::JoinRole;
     match role.str()?.extract::<String>()?.as_str() {
         "client" => Ok(JoinRole::Initiator),
         "server" => Ok(JoinRole::Responder),
@@ -401,7 +443,7 @@ fn derive_join_psk<'p>(
     role: &Bound<'p, PyAny>,
     session_crypto: &[u8],
 ) -> PyResult<Bound<'p, PyBytes>> {
-    use zmux::proto::seal as ps;
+    use zmux::__private::seal as ps;
     let suite = ps::Suite::from_value(suite)
         .ok_or_else(|| PyValueError::new_err(format!("unknown Join Suite {suite}")))?;
     let k = ps::derive_join_psk(suite, epoch_secret, join_role(role)?, session_crypto)
@@ -420,7 +462,7 @@ fn expand_join_psk<'p>(
     session_crypto: &[u8],
     #[pyo3(from_py_with = ranged)] length: usize,
 ) -> PyResult<Bound<'p, PyBytes>> {
-    let k = zmux::proto::seal::expand_join_psk(
+    let k = zmux::__private::seal::expand_join_psk(
         suite,
         epoch_secret,
         join_role(role)?,
@@ -540,25 +582,30 @@ impl SigningKey {
     }
 
     #[getter]
+    /// Numeric signing algorithm identifier.
     fn key_alg(&self) -> u64 {
         self.0.0.key_alg()
     }
 
     #[getter]
+    /// Encoded public key.
     fn public<'p>(&self, py: Python<'p>) -> Bound<'p, PyBytes> {
         PyBytes::new(py, self.0.0.public())
     }
 
     #[getter]
+    /// Identifier of this public key.
     fn key_id<'p>(&self, py: Python<'p>) -> Bound<'p, PyBytes> {
         PyBytes::new(py, &self.0.0.key_id())
     }
 
     #[getter]
+    /// Algorithm identifier and public key used to verify proofs.
     fn proof_key<'p>(&self, py: Python<'p>) -> (u64, Bound<'p, PyBytes>) {
         (self.key_alg(), self.public(py))
     }
 
+    /// Sign a message with this key.
     fn sign<'p>(&self, py: Python<'p>, message: &[u8]) -> PyResult<Bound<'p, PyBytes>> {
         let sig = self.0.0.sign(message).map_err(crate::value_err)?;
         Ok(PyBytes::new(py, &sig))
@@ -704,31 +751,31 @@ impl EstablishedSession {
     ) -> PyResult<Arc<zmux::Config>> {
         if !client {
             return Err(PyValueError::new_err(
-                "use Session.connect with a carrier prepared by establish",
+                "use Session.start with a carrier prepared by establish",
             ));
         }
         if supplied.is_some_and(|c| !Arc::ptr_eq(c, &self.original)) {
             return Err(PyValueError::new_err(
-                "use the same config as establish or omit it from Session.connect",
+                "use the same config as establish or omit it from Session.start",
             ));
         }
         Ok(self.prepared.clone())
     }
 }
 
-/// Runs the client's handshake on `pipe`: the carrier for `Session.connect`, with what it
+/// Runs the client's handshake on `pipe`: the carrier for `Session.start`, with what it
 /// learned of the server. On a failure the carrier is closed; nothing is retried.
 #[pyfunction]
 #[pyo3(signature = (pipe, *, verifier=None, allow_psk_only=false, handle=b"".to_vec(), psk=b"".to_vec(),
     static_key=None, allowed_profiles=None, record_mode=None, credential=None,
     local_context=b"".to_vec(), app_data=None, max_app_data=Some(seal::DEFAULT_MAX_APP_DATA),
-    require_pq_auth=false, signer=None, shaper=None, config=None,
+    require_pq_auth=false, signer=None, shaper=None, config=None, shaping_budget=None,
     shaping_limits=None, reply_timeout=Some(10.0)),
     text_signature = "(pipe, *, verifier=None, allow_psk_only=False, handle=b'', psk=b'', \
         static_key=..., allowed_profiles=None, record_mode=None, credential=None, \
         local_context=b'', app_data=None, max_app_data=256, require_pq_auth=False, \
-        signer=None, shaper=None, config=None, shaping_limits=None, \
-        reply_timeout=10.0)")]
+        signer=None, shaper=None, config=None, shaping_budget=None, \
+        shaping_limits=None, reply_timeout=10.0)")]
 #[allow(clippy::too_many_arguments)]
 fn establish<'p>(
     py: Python<'p>,
@@ -748,10 +795,16 @@ fn establish<'p>(
     signer: Option<Bound<'p, PyAny>>,
     shaper: Option<Bound<'p, PyAny>>,
     config: Option<Bound<'p, PyAny>>,
+    shaping_budget: Option<Bound<'p, PyAny>>,
     shaping_limits: Option<Bound<'p, PyAny>>,
     reply_timeout: Option<f64>,
 ) -> PyResult<Bound<'p, PyAny>> {
     let lp = LoopRef::running(py, "establish")?;
+    if config.is_some() && shaping_budget.is_some() {
+        return Err(PyValueError::new_err(
+            "config and shaping_budget exclude each other: the handshake pays under the session's budget or its own",
+        ));
+    }
     let reply_timeout = reply_timeout
         .map(|s| crate::seconds("reply_timeout", s))
         .transpose()?;
@@ -778,7 +831,10 @@ fn establish<'p>(
         require_pq_auth,
         signer: signer.map(|s| signer_of(&s, &lp)).transpose()?,
         shaper: shaper.as_ref().map(crate::shaping::hook_of).transpose()?,
-        shaping_budget: None,
+        shaping_budget: shaping_budget
+            .as_ref()
+            .map(crate::shaping::budget_value)
+            .transpose()?,
         shaping_limits: shaping_limits
             .as_ref()
             .map(crate::shaping::limits_of)
@@ -790,7 +846,9 @@ fn establish<'p>(
         let mut prepared = (*original).clone();
         cfg.use_session_shaping(&mut prepared)
             .map_err(crate::value_err)?;
-        cfg.shaper = cfg.shaper.or_else(|| prepared.handshake_shaper.clone());
+        cfg.shaper = cfg
+            .shaper
+            .or_else(|| prepared.shaping.handshake_shaper.clone());
         Some(EstablishedSession {
             original,
             prepared: Arc::new(prepared),
@@ -817,7 +875,8 @@ fn establish<'p>(
 /// `credential(handle, profile, local_context, source, server_key_id)` returning `(type, bytes)` or
 /// `None`, and `commit(handle, peer, source)` whose result is the session's `admitted`.
 /// Each raises `VerifyRejectedError` or `VerifyUnavailableError` to refuse; any other exception
-/// is a rejection.
+/// of `resolve` and `credential` is a rejection, and one of `commit` fails the host's hook:
+/// reported as unraisable, `INTERNAL_ERROR` behind parameters already sent.
 struct PyGate(Arc<Py<PyAny>>, LoopRef);
 
 impl seal::Gate for PyGate {
@@ -876,22 +935,25 @@ impl seal::Gate for PyGate {
         &'a self,
         admission: seal::Admission<'a>,
         source: Option<SocketAddr>,
-    ) -> BoxFuture<'a, Result<zmux::AdmittedValue, VerifyError>> {
+    ) -> BoxFuture<'a, Result<zmux::AdmittedValue, zmux::RefusalError>> {
         let (handle, peer) = (admission.handle.to_vec(), admission.peer.clone());
-        Box::pin(call_method(
-            &self.0,
-            "commit",
-            &self.1,
+        let target = self.0.clone();
+        Box::pin(self.1.settled(
             move |py| {
-                (
-                    PyBytes::new(py, &handle),
-                    peer_obj(py, &peer)?,
-                    source_obj(source),
+                target.bind(py).call_method1(
+                    "commit",
+                    (
+                        PyBytes::new(py, &handle),
+                        peer_obj(py, &peer)?,
+                        source_obj(source),
+                    ),
                 )
-                    .into_pyobject(py)
             },
-            |v| Ok(Arc::new(v.clone().unbind()) as zmux::AdmittedValue),
-            None,
+            move |py, r| {
+                r.map(|v| Arc::new(v.unbind()) as zmux::AdmittedValue)
+                    .map_err(|e| host_refusal(py, e, None))
+            },
+            loop_gone,
         ))
     }
 }
@@ -904,6 +966,7 @@ pub(crate) struct SecureServer {
     accepted_profiles: Vec<u64>,
     allow_record_mode: Option<Arc<Py<PyAny>>>,
     shaper: Option<zmux::shaping::HandshakeShaper>,
+    shaping_budget: Option<zmux::shaping::Budget>,
     shaping_limits: Option<zmux::shaping::Limits>,
     client_verifier: Option<Py<PyAny>>,
     local_context: Vec<u8>,
@@ -938,8 +1001,8 @@ impl seal::Gate for NoGate {
         &'a self,
         _: seal::Admission<'a>,
         _: Option<SocketAddr>,
-    ) -> BoxFuture<'a, Result<zmux::AdmittedValue, VerifyError>> {
-        Box::pin(async { Err(VerifyError::unavailable("unused")) })
+    ) -> BoxFuture<'a, Result<zmux::AdmittedValue, zmux::RefusalError>> {
+        Box::pin(async { Err(zmux::RefusalError::failed("unused")) })
     }
 }
 
@@ -951,7 +1014,7 @@ impl SecureServer {
     /// key alone raise `ValueError`.
     #[new]
     #[pyo3(signature = (gate, static_key=None, *, accepted_profiles=None, allow_record_mode=None,
-        shaper=None, shaping_limits=None, client_verifier=None,
+        shaper=None, shaping_budget=None, shaping_limits=None, client_verifier=None,
         local_context=b"".to_vec(),
         require_pq_auth=false, signer=None, app_data=None,
         max_app_data=Some(seal::DEFAULT_MAX_APP_DATA)))]
@@ -963,6 +1026,7 @@ impl SecureServer {
         accepted_profiles: Option<Vec<u64>>,
         allow_record_mode: Option<Py<PyAny>>,
         shaper: Option<&Bound<'_, PyAny>>,
+        shaping_budget: Option<&Bound<'_, PyAny>>,
         shaping_limits: Option<&Bound<'_, PyAny>>,
         client_verifier: Option<Py<PyAny>>,
         local_context: Vec<u8>,
@@ -971,6 +1035,15 @@ impl SecureServer {
         app_data: Option<Py<PyAny>>,
         #[pyo3(from_py_with = ranged_opt)] max_app_data: Option<usize>,
     ) -> PyResult<Self> {
+        let shaping_limits = shaping_limits.map(crate::shaping::limits_of).transpose()?;
+        let shaping_budget = shaping_budget
+            .map(crate::shaping::budget_value)
+            .transpose()?;
+        if let Some(budget) = &shaping_budget {
+            budget
+                .validate_under(&shaping_limits.clone().unwrap_or_default())
+                .map_err(crate::value_err)?;
+        }
         if let Some(s) = &signer
             && !s.bind(py).is_instance_of::<SigningKey>()
         {
@@ -984,7 +1057,8 @@ impl SecureServer {
                 .unwrap_or_else(|| seal::ServerOptions::default().accepted_profiles),
             allow_record_mode: allow_record_mode.map(Arc::new),
             shaper: shaper.map(crate::shaping::hook_of).transpose()?,
-            shaping_limits: shaping_limits.map(crate::shaping::limits_of).transpose()?,
+            shaping_budget,
+            shaping_limits,
             client_verifier,
             local_context,
             require_pq_auth,
@@ -1022,7 +1096,7 @@ impl seal::Verifier for Unasked {
 }
 
 impl SecureServer {
-    /// The listener's transform shares the selected session's shaping budget with Reply.
+    /// The listener's transform: its handshakes pay under their own budget.
     pub(crate) fn transform(
         &self,
         py: Python<'_>,
@@ -1079,7 +1153,7 @@ impl SecureServer {
             accepted_profiles: self.accepted_profiles.clone(),
             allow_record_mode: check,
             shaper: self.shaper.clone(),
-            shaping_budget: None,
+            shaping_budget: self.shaping_budget.clone(),
             shaping_limits: self.shaping_limits.clone(),
             client_verifier,
             local_context: self.local_context.clone(),
@@ -1094,10 +1168,10 @@ impl SecureServer {
 
 /// The verdict of a Python `on_reject`, asked on `lp`'s loop; one that
 /// raises closes the carrier.
-pub(crate) fn on_reject(f: Py<PyAny>, lp: LoopRef) -> zmux::proto::listener::OnReject {
-    use zmux::proto::listener::RejectAction;
+pub(crate) fn on_reject(f: Py<PyAny>, lp: LoopRef) -> zmux::__private::listener::OnReject {
+    use zmux::__private::listener::RejectAction;
     let f = Arc::new(f);
-    zmux::proto::listener::OnReject::new_async(move |info| {
+    zmux::__private::listener::OnReject::new_async(move |info| {
         lp.decide(
             &f,
             move |f| {
@@ -1119,11 +1193,16 @@ pub(crate) fn on_reject(f: Py<PyAny>, lp: LoopRef) -> zmux::proto::listener::OnR
                         (info.reason == "credentials_failed")
                             .then(|| credentials_failed(None, None))
                     });
+                let refused = source
+                    .and_then(|cause| cause.downcast_ref::<zmux::RefusalError>())
+                    .map(|refusal| refusal_obj(py, refusal))
+                    .transpose()?
+                    .flatten();
                 let error = match source.and_then(|cause| cause.downcast_ref::<VerifyError>()) {
-                    Some(VerifyError::Refused(refusal)) => Some(refusal_obj(py, refusal)?),
+                    _ if refused.is_some() => refused,
                     // A failed Resolve is the only `gate_error` whose source is a
-                    // `VerifyError`; `unknown_handle` and a failed commit carry
-                    // one too but are no resolver failure.
+                    // `VerifyError`; `unknown_handle` carries one too but is no
+                    // resolver failure.
                     Some(e) if info.reason == "gate_error" => {
                         Some(verifier_cause(e).into_value(py).into_any().into_bound(py))
                     }

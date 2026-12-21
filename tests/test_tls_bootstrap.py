@@ -20,5 +20,7 @@ async def test_standalone_tls_bootstrap(tls: Tls) -> None:
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(serve())
             carrier = await zmux.dial_tls(*address, tls=client_tls)
-            async with await zmux.Session.connect(carrier) as session:
+            async with await zmux.Session.start(
+                carrier, role=zmux.Role.CLIENT
+            ) as session:
                 await exchange(session, client=True)

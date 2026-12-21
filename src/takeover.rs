@@ -111,7 +111,7 @@ impl Takeover {
     fn take(&self, records: bool) -> PyResult<zmux::Takeover> {
         let mut s = lock(&self.slot);
         if records
-            && matches!(&*s, Slot::Held(t) if t.framing() != zmux::proto::record::Framing::Records)
+            && matches!(&*s, Slot::Held(t) if t.framing() != zmux::__private::record::Framing::Records)
         {
             return Err(pyo3::exceptions::PyTypeError::new_err(
                 "the carrier is a byte stream: use into_pipe()",
@@ -217,8 +217,8 @@ impl Takeover {
 /// holds back a write: one read and one write run at a time.
 #[pyclass(frozen, module = "zmux")]
 pub(crate) struct TakeoverMessages {
-    reader: Arc<Mutex<zmux::MessageReader>>,
-    writer: Arc<Mutex<zmux::MessageWriter>>,
+    reader: Arc<Mutex<zmux::adapter::MessageReader>>,
+    writer: Arc<Mutex<zmux::adapter::MessageWriter>>,
 }
 
 impl TakeoverMessages {

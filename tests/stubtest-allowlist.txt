@@ -15,7 +15,7 @@ zmux\._zmux\.RecvStream\.read_to_end
 zmux\._zmux\.Session\.abort
 zmux\._zmux\.Session\.close
 zmux\._zmux\.Session\.shutdown
-zmux\._zmux\.Session\.export_keying_material
+zmux\._zmux\.Security\.export_keying_material
 zmux\._zmux\.Session\.open_packet_stream
 zmux\._zmux\.derive_handle_psk
 
@@ -35,7 +35,6 @@ zmux\._zmux\.Chunk
 
 # PEP 695 `type` aliases and the NewType are TypeAliasType / callables at
 # runtime, which stubtest does not recognise as aliases.
-zmux\._connect\._\w+
 zmux\._types\.Auto
 zmux\._types\.Clear
 zmux\._types\.Inherit
@@ -48,3 +47,7 @@ zmux\._types\.SessionId
 # typing machinery's own `__class_getitem__`.
 zmux\._types\.QualityObservation\.__class_getitem__
 zmux\._types\.QualityObservation\.__type_params__
+
+# Only the footprint and test-hooks extensions export this diagnostic.
+# The distributed Session stub describes the production wheel.
+zmux\._zmux\.Session\.wait_quiescent

@@ -88,12 +88,12 @@ async def test_datagram_source_generation_must_advance_on_a_supported_path() -> 
         pipe = client.pipe(0)
         assert pipe is not None
         with pytest.raises(zmux.InvalidArgumentError):
-            pipe.set_datagram_source_generation(0, native=False)
-        pipe.set_datagram_source_generation(2, native=False)
+            zmux.adapter.set_datagram_source_generation(pipe, 0, native=False)
+        zmux.adapter.set_datagram_source_generation(pipe, 2, native=False)
         with pytest.raises(zmux.InvalidArgumentError):
-            pipe.set_datagram_source_generation(2, native=False)
+            zmux.adapter.set_datagram_source_generation(pipe, 2, native=False)
         with pytest.raises(zmux.InvalidArgumentError):
-            pipe.set_datagram_source_generation(1, native=False)
-        pipe.set_datagram_source_generation(3, native=False)
+            zmux.adapter.set_datagram_source_generation(pipe, 1, native=False)
+        zmux.adapter.set_datagram_source_generation(pipe, 3, native=False)
         with pytest.raises(zmux.InvalidArgumentError):
-            pipe.set_datagram_source_generation(4, native=True)
+            zmux.adapter.set_datagram_source_generation(pipe, 4, native=True)

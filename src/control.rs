@@ -15,7 +15,7 @@ use crate::{PipeIo, Session, field_count, field_opt_secs, field_secs, kind_of, m
 
 fn nonzero(name: &str, value: usize) -> PyResult<NonZeroUsize> {
     NonZeroUsize::new(value)
-        .ok_or_else(|| PyValueError::new_err(format!("{name} must be positive")))
+        .ok_or_else(|| PyValueError::new_err(format!("{name}=0: set a positive integer")))
 }
 
 fn sequence<T>(
@@ -70,17 +70,17 @@ fn preference(value: &Bound<'_, PyAny>) -> PyResult<Option<zmux::PathPreference>
     }))
 }
 
-fn target_of(value: &Bound<'_, PyAny>) -> PyResult<zmux::SessionTarget> {
+fn target_of(value: &Bound<'_, PyAny>) -> PyResult<zmux::control::SessionTarget> {
     let groups = sequence(&value.getattr("groups")?, |g| {
         let quotas = sequence(&g.getattr("quotas")?, |q| {
             let candidates = sequence(&q.getattr("candidates")?, |p| {
-                Ok(zmux::TargetCandidate {
+                Ok(zmux::control::TargetCandidate {
                     id: p.getattr("id")?.extract::<&str>()?.into(),
                     send: preference(&p.getattr("send")?)?,
                     receive: preference(&p.getattr("receive")?)?,
                 })
             })?;
-            Ok(zmux::MemberQuota {
+            Ok(zmux::control::MemberQuota {
                 id: q.getattr("id")?.extract()?,
                 count: count(q, "count")?,
                 directions: directions(&q.getattr("directions")?)?,
@@ -93,13 +93,13 @@ fn target_of(value: &Bound<'_, PyAny>) -> PyResult<zmux::SessionTarget> {
         let send = rotation.getattr("send_bytes")?;
         let receive = rotation.getattr("receive_bytes")?;
         let batch = g.getattr("max_replace_batch")?;
-        Ok(zmux::GroupTarget {
+        Ok(zmux::control::GroupTarget {
             max_replace_batch: crate::optional(&batch)
                 .map(|v| nonzero("max_replace_batch", field_count("max_replace_batch", v)?))
                 .transpose()?,
             id: g.getattr("id")?.extract()?,
             quotas,
-            rotation: zmux::RotationPolicy {
+            rotation: zmux::control::RotationPolicy {
                 max_age: field_opt_secs("max_age", &rotation.getattr("max_age")?)?,
                 send_bytes: (!send.is_none())
                     .then(|| field_count("send_bytes", &send))
@@ -111,12 +111,12 @@ fn target_of(value: &Bound<'_, PyAny>) -> PyResult<zmux::SessionTarget> {
         })
     })?;
     let replace = sequence(&value.getattr("replace")?, |r| {
-        Ok(zmux::ReplaceIntent {
+        Ok(zmux::control::ReplaceIntent {
             id: r.getattr("id")?.extract()?,
             members: member_ids(&r.getattr("members")?)?,
             min_epoch: count(r, "min_epoch")?,
             avoid: sequence(&r.getattr("avoid")?, |a| {
-                Ok(zmux::CandidateAvoidance {
+                Ok(zmux::control::CandidateAvoidance {
                     candidate: a.getattr("candidate")?.extract::<String>()?.as_str().into(),
                     until: a
                         .getattr("until")?
@@ -130,19 +130,22 @@ fn target_of(value: &Bound<'_, PyAny>) -> PyResult<zmux::SessionTarget> {
             })?,
         })
     })?;
-    Ok(zmux::SessionTarget {
+    Ok(zmux::control::SessionTarget {
+        credential: crate::admission::carrier_credential(
+            crate::optional(&value.getattr("credential")?).cloned(),
+        )?,
         revision: count(value, "revision")?,
         groups,
         replace,
     })
 }
 
-fn eligibility_of(value: &Bound<'_, PyAny>) -> PyResult<zmux::EligibilityUpdate> {
+fn eligibility_of(value: &Bound<'_, PyAny>) -> PyResult<zmux::control::EligibilityUpdate> {
     let positive = |name: &str| {
         std::num::NonZeroU64::new(count::<u64>(value, name)?)
-            .ok_or_else(|| PyValueError::new_err(format!("{name} must be positive")))
+            .ok_or_else(|| PyValueError::new_err(format!("{name}=0: set a positive integer")))
     };
-    Ok(zmux::EligibilityUpdate {
+    Ok(zmux::control::EligibilityUpdate {
         generation: positive("generation")?,
         sequence: positive("sequence")?,
         qualifications: sequence(&value.getattr("qualifications")?, |q| {
@@ -161,13 +164,13 @@ fn eligibility_of(value: &Bound<'_, PyAny>) -> PyResult<zmux::EligibilityUpdate>
                 "unknown" | "healthy" if until.is_some() => {
                     return Err(PyValueError::new_err("only a degraded state takes until"));
                 }
-                "unknown" => zmux::CandidateEligibility::Unknown,
-                "healthy" => zmux::CandidateEligibility::Healthy,
-                "degraded" => zmux::CandidateEligibility::Degraded { until },
+                "unknown" => zmux::control::CandidateEligibility::Unknown,
+                "healthy" => zmux::control::CandidateEligibility::Healthy,
+                "degraded" => zmux::control::CandidateEligibility::Degraded { until },
                 _ => return Err(PyValueError::new_err("unknown candidate eligibility")),
             };
             let reference = q.getattr("reference")?;
-            Ok(zmux::CandidateQualification {
+            Ok(zmux::control::CandidateQualification {
                 candidate: q.getattr("candidate")?.extract::<&str>()?.into(),
                 direction: directions(&q.getattr("direction")?)?,
                 state,
@@ -184,7 +187,7 @@ fn eligibility_of(value: &Bound<'_, PyAny>) -> PyResult<zmux::EligibilityUpdate>
 }
 
 /// `None` leaves affinity off; an unset `return_hold` selects the default.
-fn affinity_of(value: &Bound<'_, PyAny>) -> PyResult<Option<zmux::QuotaAffinity>> {
+fn affinity_of(value: &Bound<'_, PyAny>) -> PyResult<Option<zmux::control::QuotaAffinity>> {
     if value.is_none() {
         return Ok(None);
     }
@@ -194,12 +197,12 @@ fn affinity_of(value: &Bound<'_, PyAny>) -> PyResult<Option<zmux::QuotaAffinity>
     } else {
         let seconds = hold.getattr("seconds")?;
         Some(if seconds.is_none() {
-            zmux::ReturnHold::Never
+            zmux::control::ReturnHold::Never
         } else {
-            zmux::ReturnHold::After(field_secs("return_hold", &seconds)?)
+            zmux::control::ReturnHold::After(field_secs("return_hold", &seconds)?)
         })
     };
-    Ok(Some(zmux::QuotaAffinity { return_hold }))
+    Ok(Some(zmux::control::QuotaAffinity { return_hold }))
 }
 
 fn member_ids(value: &Bound<'_, PyAny>) -> PyResult<Vec<zmux::MemberId>> {
@@ -230,10 +233,19 @@ fn limits_obj(py: Python<'_>, l: zmux::CapacityLimits) -> PyResult<Bound<'_, PyA
 }
 
 pub(crate) fn policy_of(v: &Bound<'_, PyAny>, lp: &LoopRef) -> PyResult<zmux::SessionPolicy> {
+    let mut policy = policy_fields(v, &v.getattr("limits")?, lp)?;
+    policy.revoke_join_authorization = v.getattr("revoke_join_authorization")?.extract()?;
+    Ok(policy)
+}
+
+pub(crate) fn policy_fields(
+    v: &Bound<'_, PyAny>,
+    limits: &Bound<'_, PyAny>,
+    lp: &LoopRef,
+) -> PyResult<zmux::SessionPolicy> {
     let mut policy = zmux::SessionPolicy::default();
     policy.revision = count(v, "revision")?;
-    policy.revoke_join_authorization = v.getattr("revoke_join_authorization")?.extract()?;
-    policy.limits = limits_of(&v.getattr("limits")?)?;
+    policy.limits = limits_of(limits)?;
     policy.stability.hold_for = field_secs("stability_hold", &v.getattr("stability_hold")?)?;
     if let Some(f) = crate::optional(&v.getattr("authorize_join")?) {
         policy.authorize_join = Some(crate::authorize_join(f.clone().unbind(), lp.clone()));
@@ -264,11 +276,62 @@ pub(crate) fn policy_of(v: &Bound<'_, PyAny>, lp: &LoopRef) -> PyResult<zmux::Se
     Ok(policy)
 }
 
+pub(crate) fn policy_obj(py: Python<'_>, p: zmux::SessionPolicy) -> PyResult<Bound<'_, PyAny>> {
+    let args = PyDict::new(py);
+    args.set_item("revision", p.revision)?;
+    args.set_item("limits", limits_obj(py, p.limits)?)?;
+    args.set_item("stability_hold", p.stability.hold_for.as_secs_f64())?;
+    if let Some(auth) = p
+        .authorize_join
+        .as_ref()
+        .and_then(zmux::__private::authorizer_owner::<Py<PyAny>>)
+    {
+        args.set_item("authorize_join", auth)?;
+    }
+    if let Some(routes) = p.join_source_routes {
+        args.set_item(
+            "join_source_routes",
+            PyTuple::new(py, routes.iter().map(AsRef::as_ref))?,
+        )?;
+    }
+    if let Some(exclusions) = p.candidate_exclusions {
+        let pairs = exclusions
+            .iter()
+            .map(|(id, d)| {
+                Ok((
+                    id.0.as_ref(),
+                    types(py)?
+                        .getattr("Directions")?
+                        .call1((u8::from(d.send) | (u8::from(d.receive) << 1),))?,
+                ))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        args.set_item("candidate_exclusions", PyTuple::new(py, pairs)?)?;
+    }
+    types(py)?.getattr("SessionPolicy")?.call((), Some(&args))
+}
+pub(crate) trait CapacityMembers {
+    fn snapshots(&self) -> &[zmux::MemberSnapshot];
+}
+
+impl CapacityMembers for () {
+    fn snapshots(&self) -> &[zmux::MemberSnapshot] {
+        &[]
+    }
+}
+
+impl CapacityMembers for Vec<zmux::MemberSnapshot> {
+    fn snapshots(&self) -> &[zmux::MemberSnapshot] {
+        self
+    }
+}
+
 pub(crate) fn capacity_obj(
     py: Python<'_>,
-    c: zmux::CapacitySnapshot,
+    c: zmux::CapacitySnapshot<impl CapacityMembers>,
 ) -> PyResult<Bound<'_, PyAny>> {
     let args = PyDict::new(py);
+    args.set_item("members", members_obj(py, c.members.snapshots())?)?;
     macro_rules! field {
         ($($name:ident),* $(,)?) => {$(args.set_item(stringify!($name), c.$name)?;)*};
     }
@@ -343,6 +406,9 @@ pub(crate) fn change_request(v: &Bound<'_, PyAny>) -> PyResult<zmux::ChangeReque
         })
     })?;
     Ok(zmux::ChangeRequest {
+        credential: crate::admission::carrier_credential(
+            crate::optional(&v.getattr("credential")?).cloned(),
+        )?,
         policy_revision: count(v, "policy_revision")?,
         observed: count(v, "observed")?,
         timeout: field_secs("timeout", &v.getattr("timeout")?)?,
@@ -370,14 +436,18 @@ pub(crate) fn opener(f: Py<PyAny>, lp: LoopRef) -> zmux::CarrierOpener {
         let f = f.clone();
         let call = lp.call(
             move |py| {
-                let request = types(py)?.getattr("OpenRequest")?.call1((
-                    r.attempt.0,
-                    attempt_cause(py, r.cause)?,
-                    directions_obj(py, r.need)?,
-                    kind_of(&r.stage),
-                    attachments_obj(py, &r.layout)?,
-                    monotonic(py, r.deadline)?,
-                ))?;
+                let args = PyDict::new(py);
+                args.set_item("attempt", r.attempt.0)?;
+                args.set_item("cause", attempt_cause(py, r.cause)?)?;
+                args.set_item("need", directions_obj(py, r.need)?)?;
+                args.set_item("stage", kind_of(&r.stage))?;
+                args.set_item("layout", attachments_obj(py, &r.layout)?)?;
+                args.set_item("deadline", monotonic(py, r.deadline)?)?;
+                args.set_item(
+                    "credential",
+                    r.credential.map(crate::admission::RequestCredential),
+                )?;
+                let request = types(py)?.getattr("OpenRequest")?.call((), Some(&args))?;
                 f.call1(py, (request,)).map(|value| value.into_bound(py))
             },
             |value| sequence(value, |pipe| pipe.cast::<PipeIo>()?.get().take()),
@@ -390,10 +460,10 @@ pub(crate) fn layout(value: &Bound<'_, PyAny>) -> PyResult<Vec<zmux::AttachmentS
     sequence(value, attachment_of)
 }
 
-fn controller_error(e: zmux::ControllerError) -> PyErr {
+fn controller_error(e: zmux::control::ControllerError) -> PyErr {
     match e {
-        zmux::ControllerError::Config(e) => crate::config_err(e),
-        zmux::ControllerError::Bootstrap(e) => crate::rt::lazy_err(move |py| {
+        zmux::control::ControllerError::Config(e) => crate::config_err(e),
+        zmux::control::ControllerError::Bootstrap(e) => crate::rt::lazy_err(move |py| {
             let results = e
                 .results
                 .iter()
@@ -500,8 +570,13 @@ impl CapacityChange {
         open: Py<PyAny>,
     ) -> PyResult<Attempt> {
         let lp = LoopRef::running(py, "start_member")?;
+        let action = if let Ok(candidate) = open.bind(py).cast::<Candidate>() {
+            candidate.get().0.opener()
+        } else {
+            opener(open, lp)
+        };
         self.0
-            .start_member(index, opener(open, lp))
+            .start_member(index, action)
             .map(Attempt)
             .map_err(crate::change_error)
     }
@@ -522,8 +597,8 @@ impl CapacityChange {
 }
 
 /// One domain's carrier registrations, ranking and work bounds.
-#[pyclass(frozen, module = "zmux")]
-struct SessionController(zmux::SessionController);
+#[pyclass(frozen, module = "zmux.control")]
+struct SessionController(zmux::control::SessionController);
 
 #[pymethods]
 impl SessionController {
@@ -542,11 +617,11 @@ impl SessionController {
         upgrade_ratio: f64,
     ) -> PyResult<Self> {
         let candidates = sequence(candidates, |c| Ok(c.cast::<Candidate>()?.get().0.clone()))?;
-        let mut options = zmux::ControllerOptions::new(domain, candidates);
+        let mut options = zmux::control::ControllerOptions::new(domain, candidates);
         options.upgrade_ratio = upgrade_ratio;
         options.choice = match choice {
-            "static" => zmux::ChoicePolicy::Static,
-            "d160" => zmux::ChoicePolicy::D160,
+            "static" => zmux::control::ChoicePolicy::Static,
+            "d160" => zmux::control::ChoicePolicy::D160,
             _ => return Err(PyValueError::new_err("unknown controller choice policy")),
         };
         if let Some(cache) = cache {
@@ -562,7 +637,7 @@ impl SessionController {
         if let Some(timeout) = attempt_timeout {
             options.limits.attempt_timeout = crate::seconds("attempt_timeout", timeout)?;
         }
-        zmux::SessionController::new(options)
+        zmux::control::SessionController::new(options)
             .map(Self)
             .map_err(controller_error)
     }
@@ -597,7 +672,7 @@ impl SessionController {
         bootstrap: Option<&str>,
     ) -> PyResult<SessionControl> {
         self.0
-            .manage_with_bootstrap(
+            .manage(
                 &session.0,
                 target_of(target)?,
                 bootstrap.map(Into::into).as_ref(),
@@ -615,7 +690,7 @@ impl SessionController {
         bootstrap: Option<&str>,
     ) -> PyResult<SessionControl> {
         self.0
-            .take_over_with_bootstrap(
+            .take_over(
                 &previous.0,
                 target_of(target)?,
                 bootstrap.map(Into::into).as_ref(),
@@ -649,13 +724,13 @@ impl SessionController {
 }
 
 /// Control and progress for one managed session.
-#[pyclass(frozen, module = "zmux")]
-struct SessionControl(zmux::SessionControl);
+#[pyclass(frozen, module = "zmux.control")]
+struct SessionControl(zmux::control::SessionControl);
 
 /// An observation captured with the controller's member table.
-#[pyclass(frozen, module = "zmux")]
+#[pyclass(frozen, module = "zmux.control")]
 struct ControllerPath {
-    snapshot: Arc<zmux::ControllerSnapshot>,
+    snapshot: Arc<zmux::control::ControllerSnapshot>,
     index: usize,
 }
 
@@ -666,8 +741,8 @@ impl ControllerPath {
 }
 
 /// The original observation a replacement relies on.
-#[pyclass(frozen, module = "zmux")]
-struct QualityReference(zmux::QualityReference);
+#[pyclass(frozen, module = "zmux.control")]
+struct QualityReference(zmux::control::QualityReference);
 
 #[pymethods]
 impl QualityReference {
@@ -698,7 +773,7 @@ impl QualityReference {
     /// The measurement, named as `ControllerPath.quality_reference` takes it.
     #[getter]
     fn measurement(&self) -> &'static str {
-        use zmux::QualityMeasurement as Q;
+        use zmux::control::QualityMeasurement as Q;
         match self.0.measurement() {
             Q::Health => "health",
             Q::CurrentRtt => "current_rtt",
@@ -715,7 +790,7 @@ impl QualityReference {
     #[getter]
     fn lane(&self) -> Option<u64> {
         match self.0.measurement() {
-            zmux::QualityMeasurement::QueueDelay(lane) => Some(*lane),
+            zmux::control::QualityMeasurement::QueueDelay(lane) => Some(*lane),
             _ => None,
         }
     }
@@ -749,7 +824,7 @@ impl ControllerPath {
         direction: &str,
         lane: Option<u64>,
     ) -> PyResult<QualityReference> {
-        use zmux::QualityMeasurement as Q;
+        use zmux::control::QualityMeasurement as Q;
         let missing = || PyValueError::new_err("the path has no evidence for this measurement");
         let direction = match direction {
             "Outbound" => zmux::PipeHalf::Outbound,
@@ -790,7 +865,10 @@ impl ControllerPath {
     }
 }
 
-fn controller_snapshot(py: Python<'_>, s: zmux::ControllerSnapshot) -> PyResult<Bound<'_, PyAny>> {
+fn controller_snapshot(
+    py: Python<'_>,
+    s: zmux::control::ControllerSnapshot,
+) -> PyResult<Bound<'_, PyAny>> {
     let s = Arc::new(s);
     let paths = PyTuple::new(
         py,
@@ -813,7 +891,7 @@ fn controller_snapshot(py: Python<'_>, s: zmux::ControllerSnapshot) -> PyResult<
                 v.anchor.as_ref().map(|id| id.0.as_ref()),
                 v.return_candidate.as_ref().map(|id| id.0.as_ref()),
                 at(py, v.return_eligible_at)?,
-                v.blocked.map(zmux::ControllerBlock::name),
+                v.blocked.map(zmux::control::ControllerBlock::name),
             ))
         })?,
     )?;
@@ -867,7 +945,7 @@ fn controller_snapshot(py: Python<'_>, s: zmux::ControllerSnapshot) -> PyResult<
                 .as_ref()
                 .map(|r| attempt_result(py, r))
                 .transpose()?,
-            s.blocked.map(zmux::ControllerBlock::name),
+            s.blocked.map(zmux::control::ControllerBlock::name),
             at(py, s.next_retry)?,
         ),
         Some(&usage),

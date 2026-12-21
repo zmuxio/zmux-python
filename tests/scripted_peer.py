@@ -26,7 +26,7 @@ MAX_STREAMS_BIDI = 0x08
 ZMUX_FAMILY = 0x27E7_A042
 ZMUX_PIPE_ACK = 0x34B4_7621
 ZMUX_ACK_TIME = 0x3746_BE20
-ZMUX_PEER_QUALITY = 0x0E07_8660
+ZMUX_PEER_QUALITY = 0x1E5E_EECE
 
 # `PIPE_QUALITY` load values as the wire carries them.
 LOAD_APPLICATION_LIMITED = 1
@@ -107,15 +107,17 @@ def pipe_quality(
     report_delay: int,
     delivered: int,
     load: int,
+    loss: tuple[int, int, int, int] | None = None,
 ) -> bytes:
-    """A PIPE_QUALITY report of one entry, the peer's outbound pipe 0, without
-    carrier loss counters."""
-    fields = [0, interval, report_delay, delivered, load, 0]
+    """A PIPE_QUALITY report of one delivery entry, the peer's outbound pipe 0.
+    `loss` adds an entry to the table of carrier losses, as `(interval, delay,
+    sent, lost)` in µs and units: independent of the delivery's interval."""
+    delivery = [0, interval, report_delay, delivered, load]
+    losses = [0] if loss is None else [1, 0, *loss]
     return (
         varint(PIPE_QUALITY)
         + varint(sequence)
-        + varint(1)
-        + b"".join(varint(f) for f in fields)
+        + b"".join(varint(f) for f in (1, *delivery, *losses))
     )
 
 

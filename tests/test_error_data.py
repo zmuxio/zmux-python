@@ -33,6 +33,6 @@ def test_wire_timeout_rejects_a_float_just_below_one_millisecond(field: str) -> 
     with pytest.raises(ValueError, match=field):
         value = math.nextafter(0.001, 0.0)
         if field == "max_idle_timeout":
-            zmux.Config(max_idle_timeout=value)
+            zmux.Config(timeouts=zmux.Timeouts(max_idle_timeout=value))
         else:
-            zmux.Config(resume_timeout=value)
+            zmux.Config(multipath=zmux.MultipathConfig(resume_timeout=value))

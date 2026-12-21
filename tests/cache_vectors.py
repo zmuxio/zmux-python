@@ -11,8 +11,8 @@ from zmux import _zmux
 from support import manual_clock
 
 ERRORS = {
-    "malformed-snapshot": zmux.CarrierCacheFormatError,
-    "invalid-value": zmux.CarrierCacheValueError,
+    "malformed-snapshot": zmux.control.CarrierCacheFormatError,
+    "invalid-value": zmux.control.CarrierCacheValueError,
 }
 
 
@@ -31,7 +31,7 @@ class CacheVector:
         *,
         default_key: tuple[str, str, str],
         backoff: dict[str, float] | None = None,
-        profile: zmux.CarrierRetryProfile | None = None,
+        profile: zmux.control.CarrierRetryProfile | None = None,
         jitter_sample: float | None = None,
         tolerance: tuple[float, float] = (1e-10, 0),
     ) -> None:
@@ -57,7 +57,7 @@ class CacheVector:
         self.restart()
 
     def restart(self) -> None:
-        self.cache = zmux.CarrierCache(
+        self.cache = zmux.control.CarrierCache(
             clock_domain=self.clock.domain,
             wall_clock=self.wall,
             backoff=self.backoff,
@@ -78,7 +78,7 @@ class CacheVector:
                         key, kind=kind, variant=variant
                     )
                     at = step.get("at")
-                    sample = zmux.CarrierObservation(
+                    sample = zmux.control.CarrierObservation(
                         at=None
                         if at is None
                         else self.base + (unix_ns(at) - self.wall_start) / 1e9,
@@ -89,7 +89,9 @@ class CacheVector:
                         self.cache.report,
                         source,
                         sequence=1,
-                        outcome=zmux.CacheOutcome(step["outcome"].replace("-", "_")),
+                        outcome=zmux.control.CacheOutcome(
+                            step["outcome"].replace("-", "_")
+                        ),
                         observation=sample,
                     )
                     if self.jitter_sample is None:
@@ -152,7 +154,7 @@ class CacheVector:
         return observed
 
 
-def score_fields(score: zmux.CarrierScore) -> dict[str, Any]:
+def score_fields(score: zmux.control.CarrierScore) -> dict[str, Any]:
     cooldown = score.cooldown
     return {
         "score": score.score,

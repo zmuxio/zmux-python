@@ -25,6 +25,7 @@ from ._zmux import (
     join_ready,
     pipe_pair,
     session_crypto,
+    set_datagram_source_generation,
     stream_pipe,
 )
 
@@ -51,5 +52,6 @@ __all__ = [
     "open_carrier",
     "pipe_pair",
     "session_crypto",
+    "set_datagram_source_generation",
     "stream_pipe",
 ]

@@ -41,10 +41,12 @@ async def cover_after_open(
     async with zmux.Listener() as listener:
         addr = await listener.serve_tcp("127.0.0.1", 0)
         async with (
-            await zmux.connect_tcp(*addr) as client,
+            await zmux.Session.start(
+                await zmux.dial_tcp(*addr), role=zmux.Role.CLIENT
+            ) as client,
             await listener.accept() as server,
         ):
-            client.shaper = zmux.shaping.Shaper(
+            client.shaping.shaper = zmux.shaping.Shaper(
                 definition=STREAM_OPEN_COVER,
                 budget=cover_budget(ceiling, ongoing),
             )
@@ -54,16 +56,16 @@ async def cover_after_open(
             _, s_recv = await server.accept_bi()
             assert await s_recv.read_to_end() == b"x" * 10
             for _ in range(200):
-                st = client.shaping_stats()
+                st = client.shaping.stats()
                 if (
                     st["injection_accepted_requests"]
                     + st["injection_rejected_requests"]
                 ):
                     # nothing follows the outcome
                     await asyncio.sleep(0.05)
-                    return client.shaping_stats()
+                    return client.shaping.stats()
                 await asyncio.sleep(0.01)
-            return client.shaping_stats()
+            return client.shaping.stats()
 
 
 async def test_stream_open_injects() -> None:
@@ -98,10 +100,12 @@ async def peer_opened(bidi: bool) -> zmux.shaping.ShapingStats:
     async with zmux.Listener() as listener:
         addr = await listener.serve_tcp("127.0.0.1", 0)
         async with (
-            await zmux.connect_tcp(*addr) as client,
+            await zmux.Session.start(
+                await zmux.dial_tcp(*addr), role=zmux.Role.CLIENT
+            ) as client,
             await listener.accept() as server,
         ):
-            client.shaper = zmux.shaping.Shaper(
+            client.shaping.shaper = zmux.shaping.Shaper(
                 definition=STREAM_OPEN_COVER,
                 budget=cover_budget(10_000),
             )
@@ -111,7 +115,7 @@ async def peer_opened(bidi: bool) -> zmux.shaping.ShapingStats:
                 c_send, c_recv = await client.accept_bi()
                 assert await c_recv.read(2) == b"hi"
                 await asyncio.sleep(0.05)
-                st = client.shaping_stats()
+                st = client.shaping.stats()
                 assert st["injection_accepted_requests"] == 0, st
                 assert st["injection_rejected_requests"] == 0, st
                 await c_send.write(b"reply")
@@ -124,7 +128,7 @@ async def peer_opened(bidi: bool) -> zmux.shaping.ShapingStats:
                 c_recv = await client.accept_uni()
                 assert await c_recv.read_to_end() == b"hi"
             await asyncio.sleep(0.05)
-            return client.shaping_stats()
+            return client.shaping.stats()
 
 
 async def test_peer_bidi_stream_open_cover_rides_our_first_frame() -> None:
@@ -154,10 +158,12 @@ async def test_peer_bidi_stream_open_cover_rejected_on_close_before_write() -> N
     async with zmux.Listener() as listener:
         addr = await listener.serve_tcp("127.0.0.1", 0)
         async with (
-            await zmux.connect_tcp(*addr) as client,
+            await zmux.Session.start(
+                await zmux.dial_tcp(*addr), role=zmux.Role.CLIENT
+            ) as client,
             await listener.accept() as server,
         ):
-            client.shaper = funded_shaper()
+            client.shaping.shaper = funded_shaper()
             s_send, s_recv = await server.open_bi()
             await s_send.write(b"hi")
             c_send, c_recv = await client.accept_bi()
@@ -168,7 +174,7 @@ async def test_peer_bidi_stream_open_cover_rejected_on_close_before_write() -> N
                 await s_recv.read_to_end()
             assert reset.value.code == 1
 
-            st = client.shaping_stats()
+            st = client.shaping.stats()
             assert st["injection_rejected_requests"] == 1, st
             assert st["injection_rejected_clipped_room"] == 1, st
             assert st["injection_accepted_requests"] == 0, st
@@ -184,10 +190,12 @@ async def test_stream_open_cover_replacement_rejects_first() -> None:
     async with zmux.Listener() as listener:
         addr = await listener.serve_tcp("127.0.0.1", 0)
         async with (
-            await zmux.connect_tcp(*addr) as client,
+            await zmux.Session.start(
+                await zmux.dial_tcp(*addr), role=zmux.Role.CLIENT
+            ) as client,
             await listener.accept() as server,
         ):
-            client.shaper = funded_shaper(definition)
+            client.shaping.shaper = funded_shaper(definition)
             s_first, s_first_recv = await server.open_bi()
             await s_first.write(b"hi")
             c_first, c_first_recv = await client.accept_bi()
@@ -197,7 +205,7 @@ async def test_stream_open_cover_replacement_rejects_first() -> None:
             c_second, c_second_recv = await client.accept_bi()
             assert await c_second_recv.read_exact(2) == b"hi"
 
-            st = client.shaping_stats()
+            st = client.shaping.stats()
             assert st["injection_rejected_requests"] == 1, st
             assert st["injection_rejected_clipped_room"] == 1, st
             assert cover_spent(st) == 0, st
@@ -209,7 +217,7 @@ async def test_stream_open_cover_replacement_rejects_first() -> None:
                 await send.write(b"reply")
                 await send.finish()
                 assert await recv.read_to_end() == b"reply"
-                st = client.shaping_stats()
+                st = client.shaping.stats()
                 assert st["injection_accepted_requests"] == accepted, st
                 assert st["injection_rejected_requests"] == 1, st
             assert st["injection_accepted_bytes"] == 200, st

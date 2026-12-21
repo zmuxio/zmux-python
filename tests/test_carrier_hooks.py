@@ -29,40 +29,42 @@ async def sessions() -> AsyncIterator[tuple[zmux.Session, zmux.Session]]:
 
 
 def test_pipe_auth_deferred() -> None:
-    a = zmux.PipeAuth.deferred_psk()
+    a = zmux.PipeAuth(deferred_psk=True)
     assert a == zmux.PipeAuth(deferred_psk=True) != zmux.PipeAuth()
-    assert "deferred_psk" in repr(zmux.PipeAuth.exporter().with_deferred_psk())
-    assert a.with_psk(KEY) != zmux.PipeAuth.psk(KEY).with_end_to_end()
+    assert "deferred_psk" in repr(zmux.PipeAuth(exporter=True, deferred_psk=True))
+    assert dataclasses.replace(a, psk=KEY) != zmux.PipeAuth(psk=KEY, end_to_end=True)
 
 
 async def test_deferred_secret_joins_after_set() -> None:
     cfg = zmux.Config(
-        session_policy=zmux.SessionPolicy(
-            limits=zmux.CapacityLimits(steady_attachments=4)
-        ),
-        pipe_auth=zmux.PipeAuth.deferred_psk().with_end_to_end(),
+        multipath=zmux.MultipathConfig(
+            steady_attachments=4,
+            pipe_auth=zmux.PipeAuth(deferred_psk=True, end_to_end=True),
+        )
     )
     async with zmux.Listener(config=cfg) as listener:
         addr = await listener.serve_tcp("127.0.0.1", 0)
         async with (
-            await zmux.Session.connect(await zmux.dial_tcp(*addr), config=cfg) as c,
+            await zmux.Session.start(
+                await zmux.dial_tcp(*addr), role=zmux.Role.CLIENT, config=cfg
+            ) as c,
             await listener.accept() as s,
         ):
-            assert c.join_pending and s.join_pending
+            assert c.info.join_pending and s.info.join_pending
             with pytest.raises(zmux.InvalidArgumentError) as short:
-                c.set_join_secret(b"short")
+                c.security.set_join_secret(b"short")
             assert short.value.kind == zmux.ErrorKind.INVALID_ARGUMENT
-            c.set_join_secret(KEY)
-            s.set_join_secret(KEY)
-            assert not c.join_pending
+            c.security.set_join_secret(KEY)
+            s.security.set_join_secret(KEY)
+            assert not c.info.join_pending
             with pytest.raises(zmux.PipeError) as e:
-                c.set_join_secret(KEY)
+                c.security.set_join_secret(KEY)
             assert e.value.kind == zmux.ErrorKind.JOIN_SECRET_SET
-            assert c.session_binding == s.session_binding
-            assert len(c.session_binding or b"") == 32
+            assert c.security.session_binding == s.security.session_binding
+            assert len(c.security.session_binding or b"") == 32
             pipe = await c.add_pipe(await zmux.dial_tcp(*addr))
             async with asyncio.timeout(5):
-                await pipe.joined()
+                await pipe.wait_joined()
             pipe.update(liveness=zmux.PipeLiveness(dead_timeout=5, probe_interval=None))
             pipe.update(liveness=zmux.PipeLiveness())
             with pytest.raises(ValueError):
@@ -75,21 +77,23 @@ async def test_deferred_secret_joins_after_set() -> None:
 
 async def test_runtime_settings(sessions: tuple[zmux.Session, zmux.Session]) -> None:
     c, s = sessions
-    assert c.session_binding is None
-    assert c.liveness == zmux.Liveness()
-    changed = dataclasses.replace(c.liveness, keep_alive_period=None, dead_timeout=5)
-    c.liveness = changed
-    assert c.liveness == changed
+    assert c.security.session_binding is None
+    assert c.tuning.liveness == zmux.Liveness()
+    changed = dataclasses.replace(
+        c.tuning.liveness, keep_alive_period=None, dead_timeout=5
+    )
+    c.tuning.liveness = changed
+    assert c.tuning.liveness == changed
     with pytest.raises(ValueError):
-        c.liveness = dataclasses.replace(changed, suspect_floor=0.001)
-    assert c.liveness == changed
+        c.tuning.liveness = dataclasses.replace(changed, suspect_floor=0.001)
+    assert c.tuning.liveness == changed
     # A dead timeout of None turns stall-based failure off.
     off = dataclasses.replace(changed, dead_timeout=None)
-    c.liveness = off
-    assert c.liveness.dead_timeout is None
+    c.tuning.liveness = off
+    assert c.tuning.liveness.dead_timeout is None
     with pytest.raises(ValueError):
-        c.liveness = dataclasses.replace(changed, dead_timeout=0.5)
-    assert c.liveness == off
+        c.tuning.liveness = dataclasses.replace(changed, dead_timeout=0.5)
+    assert c.tuning.liveness == off
 
     limits = zmux.shaping.ShapingLimits(
         max_added_delay=0.5,
@@ -100,22 +104,22 @@ async def test_runtime_settings(sessions: tuple[zmux.Session, zmux.Session]) -> 
         },
         require=[zmux.shaping.ShapingRequire("host-cover", classes=["cover"])],
     )
-    assert c.shaping_limits == zmux.shaping.ShapingLimits()
-    c.shaping_limits = limits
-    assert c.shaping_limits == limits
+    assert c.shaping.limits == zmux.shaping.ShapingLimits()
+    c.shaping.limits = limits
+    assert c.shaping.limits == limits
 
     with pytest.raises(zmux.InvalidArgumentError, match="memory_budget"):
-        c.raise_incoming_streams(bidi=1 << 20)
-    c.raise_incoming_streams(bidi=zmux.Config().max_incoming_streams + 1)
-    c.raise_incoming_streams()
+        c.tuning.raise_incoming_streams(bidi=1 << 20)
+    c.tuning.raise_incoming_streams(bidi=zmux.Config().max_incoming_streams + 1)
+    c.tuning.raise_incoming_streams()
     for bad in (-1, (1 << 60) + 1):
         with pytest.raises(ValueError):
-            c.raise_incoming_streams(uni=bad)
+            c.tuning.raise_incoming_streams(uni=bad)
 
     with pytest.raises(zmux.ExportError) as e:
-        c.export_keying_material("label")
+        c.security.export_keying_material("label")
     assert e.value.kind == zmux.ErrorKind.NO_EXPORTER
-    assert not s.join_pending
+    assert not s.info.join_pending
 
 
 async def test_flush_opens_at_once(sessions: tuple[zmux.Session, zmux.Session]) -> None:
@@ -148,10 +152,10 @@ async def test_python_exporter_on_both_sides() -> None:
         return out
 
     cfg = zmux.Config(
-        session_policy=zmux.SessionPolicy(
-            limits=zmux.CapacityLimits(steady_attachments=2)
-        ),
-        pipe_auth=zmux.PipeAuth.exporter().with_end_to_end(),
+        multipath=zmux.MultipathConfig(
+            steady_attachments=2,
+            pipe_auth=zmux.PipeAuth(exporter=True, end_to_end=True),
+        )
     )
     async with zmux.Listener(
         config=cfg, listener_config=zmux.ListenerConfig(inbound_transform=transform)
@@ -161,18 +165,20 @@ async def test_python_exporter_on_both_sides() -> None:
         pipe = zmux.pipe_from_streams(reader, writer, exporter=exporter)
         assert pipe.terminated_tls is None
         async with (
-            await zmux.Session.connect(pipe, config=cfg) as c,
+            await zmux.Session.start(pipe, role=zmux.Role.CLIENT, config=cfg) as c,
             await listener.accept() as s,
         ):
             # An exporter answering later holds zmux's own labels only.
             with pytest.raises(zmux.ExportError):
-                c.export_keying_material("app", context=b"c", length=8)
+                c.security.export_keying_material("app", context=b"c", length=8)
             with pytest.raises(zmux.ExportError):
-                s.export_keying_material("app", context=b"c", length=8)
+                s.security.export_keying_material("app", context=b"c", length=8)
             with pytest.raises(zmux.ExportError) as e:
-                c.export_keying_material(zmux.adapter.RESERVED_EXPORTER_PREFIX + "x")
+                c.security.export_keying_material(
+                    zmux.adapter.RESERVED_EXPORTER_PREFIX + "x"
+                )
             assert e.value.kind == zmux.ErrorKind.RESERVED_LABEL
-            await until(c, lambda: c.session_binding is not None)
+            await until(c, lambda: c.security.session_binding is not None)
             await until(c, lambda: zmux.adapter.join_ready(c))
             assert c.stats().pipes_active == 1
     assert seen
@@ -188,8 +194,10 @@ def test_pipe_io_labels() -> None:
 
 async def test_decision_variant_more_and_session_config() -> None:
     prefixes: list[bytes] = []
-    carriers: list[zmux.SessionCarrier] = []
-    chosen = zmux.Config(max_idle_timeout=20, scheduler=zmux.sched.Scheduler.SPREAD_ETA)
+    requests: list[zmux.SessionRequest] = []
+    chosen = zmux.Config(
+        scheduling=zmux.Scheduling(scheduler=zmux.sched.Scheduler.SPREAD_ETA)
+    )
 
     def decide(
         info: zmux.CarrierInfo, prefix: bytes
@@ -199,8 +207,8 @@ async def test_decision_variant_more_and_session_config() -> None:
             return zmux.AdmissionVerdict.more(2)
         return zmux.AdmissionVerdict.accept(2, value="v").labelled("plain")
 
-    def session_config(carrier: zmux.SessionCarrier) -> zmux.Config | None:
-        carriers.append(carrier)
+    def session_config(request: zmux.SessionRequest) -> zmux.Config | None:
+        requests.append(request)
         return chosen
 
     admission = zmux.Admission(decide, peek=1, max_peek=4, peek_timeout=5)
@@ -224,36 +232,56 @@ async def test_decision_variant_more_and_session_config() -> None:
         await writer.drain()
         pipe = zmux.pipe_from_streams(reader, writer)
         async with asyncio.timeout(5):
-            async with await zmux.Session.connect(pipe) as c, await li.accept() as s:
+            async with (
+                await zmux.Session.start(pipe, role=zmux.Role.CLIENT) as c,
+                await li.accept() as s,
+            ):
                 assert s.admitted == "v"
                 # The listener's callback chose the scheduler: read from the core.
-                assert s.scheduler is zmux.sched.Scheduler.SPREAD_ETA
-                assert c.scheduler is zmux.sched.Scheduler.AFFINITY
-                assert [p.variant for p in s.pipe_stats()] == ["plain"]
-                assert c.pipe_stats()[0].variant is None
+                assert s.tuning.scheduler("send") is zmux.sched.Scheduler.SPREAD_ETA
+                assert c.tuning.scheduler("send") is zmux.sched.Scheduler.AFFINITY
+                assert [p.variant for p in s.observation.pipe_stats()] == ["plain"]
+                assert c.observation.pipe_stats()[0].variant is None
         server.close()
         stats = li.variant_stats()
     assert prefixes == [b"a", b"ab"]
     assert stats.variants == {"plain": zmux.VariantStats(accepted=1)}
-    assert carriers[0].admitted == "v" and carriers[0].tls is None
+    carrier = requests[0].carrier
+    assert carrier.entry == "v" and carrier.admitted == "v"
+    assert carrier.info.server_name is None and carrier.info.alpn is None
+    assert requests[0].offered == zmux.Config()
 
 
-@pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
-async def test_session_config_failure_rejects() -> None:
-    def boom(_: zmux.SessionCarrier) -> zmux.Config | None:
+async def test_session_config_failure_closes_with_internal_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reported: list[BaseException | None] = []
+    monkeypatch.setattr(
+        sys, "unraisablehook", lambda event: reported.append(event.exc_value)
+    )
+
+    def boom(_: zmux.SessionRequest) -> zmux.Config | None:
         raise RuntimeError("no")
 
     async with zmux.Listener(
-        listener_config=zmux.ListenerConfig(session_config=boom, handshake_timeout=10)
+        listener_config=zmux.ListenerConfig(
+            session_config=boom, limits=zmux.ListenerLimits(handshake_timeout=10)
+        )
     ) as li:
         addr = await li.serve_tcp("127.0.0.1", 0)
         pipe = await zmux.dial_tcp(*addr)
-        with pytest.raises(zmux.ZmuxError):
-            async with asyncio.timeout(5):
-                await zmux.Session.connect(
-                    pipe, config=zmux.Config(handshake_timeout=2)
-                )
+        async with asyncio.timeout(5):
+            # The parameters went out before the hook was asked.
+            session = await zmux.Session.start(
+                pipe,
+                role=zmux.Role.CLIENT,
+                config=zmux.Config(timeouts=zmux.Timeouts(handshake_timeout=2)),
+            )
+            closed = await session.wait_closed()
+        assert isinstance(closed, zmux.TransportClosedError)
+        assert closed.code == 1 and "INTERNAL_ERROR" in str(closed)
         await until(li, lambda: li.stats().rejected == 1)
+    assert [str(e) for e in reported] == ["no"]
 
 
 async def test_admission_counts_every_variant_separately() -> None:
@@ -344,20 +372,16 @@ async def test_listener_timeouts_are_floats() -> None:
     no_first = zmux.ListenerLimits(
         **cast("dict[str, Any]", {"first_record_timeout": None})
     )
-    for lc in (
-        zmux.ListenerConfig(limits=no_first),
-        zmux.ListenerConfig(**cast("dict[str, Any]", {"handshake_timeout": None})),
-    ):
-        with pytest.raises(ValueError):  # no off setting
-            zmux.Listener(listener_config=lc)
+    with pytest.raises(ValueError):  # no off setting
+        zmux.Listener(listener_config=zmux.ListenerConfig(limits=no_first))
     async with zmux.Listener(
         listener_config=zmux.ListenerConfig(
-            limits=zmux.ListenerLimits(first_record_timeout=1.0), handshake_timeout=5.0
+            limits=zmux.ListenerLimits(first_record_timeout=1.0, handshake_timeout=5.0)
         )
     ) as li:
         addr = await li.serve_tcp("127.0.0.1", 0)
         async with (
-            await zmux.Session.connect(await zmux.dial_tcp(*addr)),
+            await zmux.Session.start(await zmux.dial_tcp(*addr), role=zmux.Role.CLIENT),
             await li.accept(),
         ):
             pass
@@ -365,13 +389,21 @@ async def test_listener_timeouts_are_floats() -> None:
 
 async def test_shaper_by_variant(sessions: tuple[zmux.Session, zmux.Session]) -> None:
     c, _ = sessions
-    c.shaper = zmux.shaping.Shaper(by_variant={"sealed": SHAPE}, by_kind={None: SHAPE})
-    c.shaper = None
+    c.shaping.shaper = zmux.shaping.Shaper(
+        by_variant={"sealed": SHAPE}, by_kind={None: SHAPE}
+    )
+    c.shaping.shaper = None
     with pytest.raises(ValueError):
-        c.shaper = zmux.shaping.Shaper(definition=SHAPE, by_variant={"sealed": SHAPE})
+        c.shaping.shaper = zmux.shaping.Shaper(
+            definition=SHAPE, by_variant={"sealed": SHAPE}
+        )
     with pytest.raises(ValueError):
-        c.shaper = zmux.shaping.Shaper(by_variant={"sealed": "{"})
-    zmux.Config(shaping_by_variant={"sealed": SHAPE}, shaping={None: SHAPE})
+        c.shaping.shaper = zmux.shaping.Shaper(by_variant={"sealed": "{"})
+    zmux.Config(
+        shaping=zmux.ShapingConfig(
+            by_variant={"sealed": SHAPE}, by_carrier={None: SHAPE}
+        )
+    )
 
 
 async def test_shaper_picks_the_variant() -> None:
@@ -380,15 +412,18 @@ async def test_shaper_picks_the_variant() -> None:
         for variant, padded in (("sealed", True), ("plain", False)):
             pipe = await zmux.dial_tcp(*addr)
             pipe.variant = variant
-            async with await zmux.Session.connect(pipe) as c, await li.accept() as s:
-                assert c.pipe_stats()[0].variant == variant
-                c.shaper = zmux.shaping.Shaper(by_variant={"sealed": SHAPE})
+            async with (
+                await zmux.Session.start(pipe, role=zmux.Role.CLIENT) as c,
+                await li.accept() as s,
+            ):
+                assert c.observation.pipe_stats()[0].variant == variant
+                c.shaping.shaper = zmux.shaping.Shaper(by_variant={"sealed": SHAPE})
                 send, _ = await c.open_bi()
                 await send.write(b"x" * 10)
                 await send.finish()
                 _, recv = await s.accept_bi()
                 assert await recv.read_to_end() == b"x" * 10
-                stats = c.shaping_stats()
+                stats = c.shaping.stats()
                 ongoing = stats["accounts"]["ongoing"]["consumed_bytes"]
                 assert (ongoing > 0) == padded
                 assert stats["faults"] == 0

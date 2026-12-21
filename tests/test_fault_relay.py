@@ -3,9 +3,10 @@ a cut of every connection, and pool retirement."""
 
 import asyncio
 from contextlib import suppress
-from typing import Any, TypedDict
+from typing import TypedDict
 
 import pytest
+import dataclasses
 import zmux
 from support import (
     LOOPBACK,
@@ -18,15 +19,14 @@ from support import (
 PSK = b"fault-relay-psk-0123456789abcdef"
 
 
-def _config(**kw: Any) -> zmux.Config:
+def _config() -> zmux.Config:
     return zmux.Config(
-        session_policy=zmux.SessionPolicy(
-            limits=zmux.CapacityLimits(steady_attachments=6)
+        multipath=zmux.MultipathConfig(
+            steady_attachments=6,
+            pipe_auth=zmux.PipeAuth(psk=PSK, end_to_end=True),
+            resume_timeout=120,
         ),
-        pipe_auth=zmux.PipeAuth.psk(PSK).with_end_to_end(),
-        max_idle_timeout=None,
-        resume_timeout=120,
-        **kw,
+        timeouts=zmux.Timeouts(max_idle_timeout=None),
     )
 
 
@@ -127,20 +127,27 @@ async def joined_pipe(session: zmux.Session, first: zmux.PipeId) -> zmux.Pipe:
 @pytest.mark.skipif(not TEST_HOOKS, reason="needs a native monotonic clock domain")
 async def test_probe_failover_preserves_preamble_and_takeover_coverage() -> None:
     clock = manual_clock()
-    config = _config(clock_domain=clock.domain, probation=None, liveness=QUIET_LIVENESS)
+    config = _config().replace(
+        runtime=zmux.RuntimeConfig(clock_domain=clock.domain),
+        scheduling=dataclasses.replace(
+            _config().scheduling, probation=None, liveness=QUIET_LIVENESS
+        ),
+    )
     async with asyncio.timeout(WATCHDOG), zmux.Listener(config=config) as listener:
         addr = await listener.serve_tcp(LOOPBACK, 0)
         relay = Relay(addr)
         sessions: list[zmux.Session] = []
-        initial = zmux.SessionController(
+        initial = zmux.control.SessionController(
             "before-probe-failover", candidates=[], clock_domain=clock.domain
         )
-        replacement = zmux.SessionController(
+        replacement = zmux.control.SessionController(
             "after-probe-failover", candidates=[], clock_domain=clock.domain
         )
         try:
             raddr = await relay.start()
-            session = await zmux.connect_tcp(*addr, config=config)
+            session = await zmux.Session.start(
+                await zmux.dial_tcp(*addr), role=zmux.Role.CLIENT, config=config
+            )
             sessions.append(session)
             peer = await listener.accept()
             sessions.append(peer)
@@ -155,7 +162,7 @@ async def test_probe_failover_preserves_preamble_and_takeover_coverage() -> None
                     )
                 ),
             )
-            target = zmux.SessionTarget(1)
+            target = zmux.control.SessionTarget(1)
             control = initial.manage(session, target=target)
             before = control.snapshot()
             assert before.capacity.covered == zmux.Directions.BOTH
@@ -163,7 +170,7 @@ async def test_probe_failover_preserves_preamble_and_takeover_coverage() -> None
             assert health is not None and health.send.evidence is not None
             assert health.send.evidence == health.send_evidence
             assert health.send.can_carry and health.eligible_for_new_data
-            session.subscribe_pipe_health()
+            session.observation.subscribe_pipe_health()
             session.pipes()[0].update(send_standby=True)
             held = relay.hold_uplink()
             relay.conns[0]["blackhole"] = True
@@ -194,12 +201,14 @@ async def test_probe_failover_preserves_preamble_and_takeover_coverage() -> None
                     break
             else:
                 raise AssertionError("the blocked path did not lose service")
-            successor = replacement.take_over(control, target=zmux.SessionTarget(2))
+            successor = replacement.take_over(
+                control, target=zmux.control.SessionTarget(2)
+            )
             after = successor.snapshot()
             assert after.predecessor == before.generation
             assert (
                 after.capacity.covered
-                == session.capacity().covered
+                == session.membership.capacity().covered
                 == zmux.Directions.BOTH
             )
             survivor = next(p.stats.health for p in after.paths if p.stats.pipe == 0)
@@ -258,33 +267,33 @@ async def test_the_last_pipe_cut_resumes_without_loss() -> None:
         relay = Relay(addr)
         raddr = await relay.start()
         try:
-            async with await zmux.Session.connect(
-                await zmux.dial_tcp(*raddr), config=config
+            async with await zmux.Session.start(
+                await zmux.dial_tcp(*raddr), role=zmux.Role.CLIENT, config=config
             ) as client:
                 server = await listener.accept()
 
                 async def dial(_: zmux.OpenRequest) -> tuple[zmux.PipeIo]:
                     return (await zmux.dial_tcp(*raddr),)
 
-                candidate = zmux.Candidate.custom(
+                candidate = zmux.control.Candidate.custom(
                     "streaming",
                     layout=(zmux.AttachmentSpec(zmux.Directions.BOTH),),
                     open=dial,
                 ).with_identity("relay", cache_key="relay")
-                controller = zmux.SessionController(
+                controller = zmux.control.SessionController(
                     "fault-relay", candidates=[candidate]
                 )
-                target = zmux.SessionTarget(
+                target = zmux.control.SessionTarget(
                     1,
                     groups=(
-                        zmux.GroupTarget(
+                        zmux.control.GroupTarget(
                             "relay",
                             quotas=(
-                                zmux.MemberQuota(
+                                zmux.control.MemberQuota(
                                     "relay",
                                     count=1,
                                     directions=zmux.Directions.BOTH,
-                                    candidates=(zmux.TargetCandidate("relay"),),
+                                    candidates=(zmux.control.TargetCandidate("relay"),),
                                 ),
                             ),
                         ),

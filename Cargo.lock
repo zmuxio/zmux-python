@@ -823,9 +823,9 @@ dependencies = [
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libcrux-intrinsics"
@@ -2109,9 +2109,9 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zmux"
-version = "1.4.6"
+version = "1.4.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36e865c8b0ce7ab8821c79a70a9262c2111e3517e426a5654a89db8f640a6cfe"
+checksum = "9884927e86a80a16bd196566f1fd1057bb005c3241355e042870866add8d9d34"
 dependencies = [
  "aes-gcm",
  "atomic-waker",
@@ -2131,9 +2131,9 @@ dependencies = [
 
 [[package]]
 name = "zmux-h3"
-version = "1.4.6"
+version = "1.4.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86b77bac76a5cfe716ca228ff719394e860a6f4ab925064174e4a26909d30c75"
+checksum = "239af2e3d863a0f9df39f17c8ad5bc0dfd34a279dacb7459b4ada18c2559db8b"
 dependencies = [
  "bytes",
  "h3",
@@ -2147,10 +2147,11 @@ dependencies = [
 
 [[package]]
 name = "zmux-http"
-version = "1.4.6"
+version = "1.4.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc5b8ea78fe37bc4725474a3fd0be9d9c4c4f8c91d1ccda1cbc5a3e9170d104e"
+checksum = "4afaea03a9d6f684d2d3c203de22fb14257367b87893d8fc3288bf5539b5b078"
 dependencies = [
+ "atomic-waker",
  "base64",
  "bytes",
  "http",
@@ -2166,9 +2167,9 @@ dependencies = [
 
 [[package]]
 name = "zmux-http-head"
-version = "1.4.6"
+version = "1.4.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72d3569d8af66586e7ce492c3be3611966ac3efdff7de7e72acc464bac14135f"
+checksum = "5f293ff34112801a71d98a3b6460cbb9d008e88aaea855727f15928613f04ef6"
 dependencies = [
  "http",
  "zmux",
@@ -2176,7 +2177,7 @@ dependencies = [
 
 [[package]]
 name = "zmux-python"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "bytes",
  "http",
@@ -2200,9 +2201,9 @@ dependencies = [
 
 [[package]]
 name = "zmux-quinn"
-version = "1.4.6"
+version = "1.4.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cdf90341bdfb242412abf7472f9d2443b74f33f09a51d7468dcae2803988d03e"
+checksum = "67c9e70f405ee11592d972b75883546c88e0422425461a40ac8a2edf64abfc0b"
 dependencies = [
  "bytes",
  "quinn",
@@ -2213,9 +2214,9 @@ dependencies = [
 
 [[package]]
 name = "zmux-rustls"
-version = "1.4.6"
+version = "1.4.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a114d67b7371c05d69878993db35e6a7c74fffeb1b0b851642574e1fd34841b"
+checksum = "ea771eaf5857d5ec11f2c79e112ee3cea945ccc921cd208af790209f2a70efc9"
 dependencies = [
  "tokio",
  "tokio-rustls",
@@ -2224,9 +2225,9 @@ dependencies = [
 
 [[package]]
 name = "zmux-seal"
-version = "1.4.6"
+version = "1.4.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9bd96b84b759275c034d7217c692ccfd06252de0fad26daf19f44a549eba8a5"
+checksum = "12c06ccd1bf0b91e6d17385bdc6bfd831ed584b9b96da9bbc4cd721140079465"
 dependencies = [
  "tokio",
  "zmux",
@@ -2235,9 +2236,9 @@ dependencies = [
 
 [[package]]
 name = "zmux-seal-proto"
-version = "1.4.6"
+version = "1.4.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "75cd45b1592dbbc421b3e19d5eb9610d41d0ebd574f6982711d635066442612b"
+checksum = "953cef11481ce5ed21fdd01895d29af5dac55c30f26fa22330ef1a1a45e521cf"
 dependencies = [
  "libcrux-ml-dsa",
  "zmux",
@@ -2245,9 +2246,9 @@ dependencies = [
 
 [[package]]
 name = "zmux-shaping"
-version = "1.4.6"
+version = "1.4.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3da11de4a73f888d5119106f008623259c80676cb7a4612f561cce3cbe49c78"
+checksum = "13649b98e8e8bd95f6c85c3dd7e699a68a47188e17340558c44b5b8d7417575b"
 dependencies = [
  "getrandom 0.4.4",
  "rand_chacha",
@@ -2256,9 +2257,9 @@ dependencies = [
 
 [[package]]
 name = "zmux-websocket"
-version = "1.4.6"
+version = "1.4.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c4e208628ba3c4bd09cd433c08c022decd7590b70f6200f72436879841352d3d"
+checksum = "8e5e5bd5d67fb0468af6bc2f8d31ba53b3e8146fdc8d9f182bcd7a0eac344aa7"
 dependencies = [
  "futures-util",
  "httparse",
@@ -2274,9 +2275,9 @@ dependencies = [
 
 [[package]]
 name = "zmux-webtransport"
-version = "1.4.6"
+version = "1.4.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3274d6602349be76c7b223192479f25fafaa21a7f1b1b5c0c1eb17570469a10c"
+checksum = "ff078f0adeaca193cb07033bb14ba2bc1aebb27cf7df30dadf121007d4dabc83"
 dependencies = [
  "bytes",
  "futures-util",

@@ -16,16 +16,16 @@ from support import LOOPBACK, TEST_HOOKS, WATCHDOG, until
 pytestmark = pytest.mark.skipif(not TEST_HOOKS, reason="needs the test-hooks build")
 
 
-def target(revision: int, percent: int) -> zmux.SessionTarget:
-    quota = zmux.MemberQuota(
+def target(revision: int, percent: int) -> zmux.control.SessionTarget:
+    quota = zmux.control.MemberQuota(
         "q",
         count=3,
         directions=zmux.Directions.BOTH,
-        candidates=(zmux.TargetCandidate("x"),),
+        candidates=(zmux.control.TargetCandidate("x"),),
         primary_percent=percent,
     )
-    return zmux.SessionTarget(
-        revision, groups=(zmux.GroupTarget("g", quotas=(quota,)),)
+    return zmux.control.SessionTarget(
+        revision, groups=(zmux.control.GroupTarget("g", quotas=(quota,)),)
     )
 
 
@@ -39,11 +39,11 @@ def test_primary_percent_range() -> None:
 
 async def test_roles_follow_percent() -> None:
     cfg = zmux.Config(
-        session_policy=zmux.SessionPolicy(
-            limits=zmux.CapacityLimits(steady_attachments=8)
+        multipath=zmux.MultipathConfig(
+            steady_attachments=8,
+            pipe_auth=zmux.PipeAuth(psk=bytes(32), end_to_end=True),
         ),
-        pipe_auth=zmux.PipeAuth.psk(bytes(32)).with_end_to_end(),
-        probation=None,
+        scheduling=zmux.Scheduling(probation=None),
     )
     async with asyncio.timeout(WATCHDOG), zmux.Listener(config=cfg) as listener:
         address = await listener.serve_tcp(LOOPBACK, 0)
@@ -51,13 +51,13 @@ async def test_roles_follow_percent() -> None:
         async def dial(_: zmux.OpenRequest) -> tuple[zmux.PipeIo]:
             return (await zmux.dial_tcp(*address),)
 
-        candidate = zmux.Candidate.custom(
+        candidate = zmux.control.Candidate.custom(
             "streaming",
             layout=(zmux.AttachmentSpec(zmux.Directions.BOTH),),
             open=dial,
         ).with_identity("x", cache_key="x")
-        controller = zmux.SessionController(
-            "roles", candidates=[candidate], clock_domain=cfg.clock_domain
+        controller = zmux.control.SessionController(
+            "roles", candidates=[candidate], clock_domain=cfg.runtime.clock_domain
         )
         session, control = await controller.open(target(1, 67), config=cfg)
         peer = await listener.accept()
@@ -65,7 +65,7 @@ async def test_roles_follow_percent() -> None:
         try:
             async with session:
 
-                def roles() -> tuple[zmux.QuotaRoles, ...]:
+                def roles() -> tuple[zmux.control.QuotaRoles, ...]:
                     return control.snapshot().roles
 
                 def split(primary: int, standby: int) -> bool:

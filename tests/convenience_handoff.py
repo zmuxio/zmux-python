@@ -1,5 +1,6 @@
 """Step the Python write-admission contract on the actual asyncio queue."""
 
+import native_hooks
 import asyncio
 import json
 from pathlib import Path
@@ -48,7 +49,7 @@ class SteppedWriter(zmux.StreamPairWriter):
     async def _handoff(self, batch: _zmux._WriteBatch) -> int:
         self.flushing.set()
         while (n := await self.pieces.get()) is not None:
-            self._queued -= batch._commit_prefix(n)
+            self._queued -= native_hooks.batch(batch)._commit_prefix(n)
             self.committed.set()
         return await super()._handoff(batch)
 
@@ -65,12 +66,14 @@ async def run_handoff(path: Path) -> None:
     segments = 1 + sum(step.get("action") == "admit_prefix" for step in steps)
     clock = manual_clock()
     config = zmux.Config(
-        clock_domain=clock.domain,
         memory_budget=zmux.MemoryBudget(None),
-        liveness=QUIET_LIVENESS,
-        send_buffer=16384,
-        initial_stream_receive_window=4096,
-        max_stream_receive_window=4096,
+        runtime=zmux.RuntimeConfig(clock_domain=clock.domain),
+        scheduling=zmux.Scheduling(liveness=QUIET_LIVENESS),
+        windows=zmux.Windows(
+            send_buffer=16384,
+            initial_stream_receive_window=4096,
+            max_stream_receive_window=4096,
+        ),
     )
     async with tcp_pair(config, config) as (client, peer, _):
         send = await client.open_uni()
@@ -79,14 +82,14 @@ async def run_handoff(path: Path) -> None:
         # Consume peer credit without consuming any local unsent room.
         # Consuming the preamble restores its credit asynchronously.
         # Fill the entire payload window and wait for that restoration.
-        padding = bytes(config.initial_stream_receive_window)
+        padding = bytes(config.windows.initial_stream_receive_window)
         await send.write(padding)
         await until(client, lambda: send.stats().send_buffered == 0)
         await send.flush()
-        await client.wait_quiescent()
+        await native_hooks.session(client).wait_quiescent()
         assert send.send_capacity() == send.stats().send_buffered == 0
         before = send.stats().bytes_written
-        room = await send.writable()
+        room = await send.wait_writable()
         writer = SteppedWriter(send, segments)
         drain: asyncio.Task[None] | None = None
         payload = b""
@@ -102,7 +105,7 @@ async def run_handoff(path: Path) -> None:
                             "asyncio_queued": cut.asyncio_queued,
                             "asyncio_flushing": cut.asyncio_flushing,
                             "send_buffered": cut.send_buffered,
-                            "direction_held": room - await send.writable(),
+                            "direction_held": room - await send.wait_writable(),
                             "session_held": cut.reserved_uncommitted
                             + cut.asyncio_queued
                             + cut.asyncio_flushing
@@ -116,7 +119,7 @@ async def run_handoff(path: Path) -> None:
                     for key, expected in step["values"].items():
                         assert observed[key] == expected, (key, observed, step)
                 elif step["op"] == "barrier" and action == "quiesce":
-                    await client.wait_quiescent()
+                    await native_hooks.session(client).wait_quiescent()
                 elif step["op"] == "call" and step["target"] == setup["writer"]:
                     if action == "start_write":
                         payload = bytes(i % 256 for i in range(args["bytes"]))

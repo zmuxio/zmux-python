@@ -66,7 +66,7 @@ DEFAULT_KEEP_ALIVE_PERIOD: float
 DEFAULT_MAX_IDLE_TIMEOUT: float
 """Default idle timeout, seconds (30)."""
 DEFAULT_MAX_LANES: int
-"""Default `Config.max_lanes`, the lanes accepted on each inbound pipe (258).
+"""Default `Config.multipath.max_lanes`, the lanes accepted on each inbound pipe (258).
 Not `DEFAULT_LANES`, the QUIC adapter's lane count."""
 DEFAULT_PROBE_JITTER: float
 """Default probe jitter (0.25)."""
@@ -82,7 +82,7 @@ MAX_STREAM_CREDIT: int
 """The largest stream count the protocol can count, 2**60: the value that
 grants the peer as many streams as it can, in effect no limit. It is the top
 of the range of `Config.max_incoming_streams`,
-`Config.max_incoming_uni_streams` and `Session.raise_incoming_streams`, a
+`Config.max_incoming_uni_streams` and `Session.tuning.raise_incoming_streams`, a
 value of that range and not a setting: 0 keeps meaning none."""
 DIAL_TIMEOUT: float
 """The default bound of a TLS, QUIC, WebSocket, HTTP/3 or WebTransport dial,
@@ -112,6 +112,8 @@ DEFAULT_LANES: int
 as lanes (4)."""
 DEFAULT_JOIN_TIMEOUT: float
 """Default join deadline, seconds (10)."""
+MAX_JOIN_TIMEOUT: float
+"""Largest `ListenerLimits.pending_join_timeout`, seconds (60)."""
 DEFAULT_FIRST_RECORD_TIMEOUT: float
 """Default first-record timeout of a listener, seconds (2)."""
 MIN_MAX_LEN: int
@@ -563,7 +565,7 @@ def pipe_pair(
     when `pipe_pair` is called (`NoRunningLoopError` without one): the
     values zmux reads are fetched there before the carrier's session, join
     or Establish needs them, bounded by its handshake or join deadline.
-    `Session.export_keying_material` gives nothing for such a carrier.
+    `Session.security.export_keying_material` gives nothing for such a carrier.
     Never give an early exporter. A stream carrier ignores it."""
 
 @final
@@ -750,9 +752,11 @@ class Decision:
         accept, becomes the carrier's variant. It is one of a few constants of
         the host, never derived from the peer's bytes."""
     @property
-    def verdict(self) -> AdmissionVerdict: ...
+    def verdict(self) -> AdmissionVerdict:
+        """The admission result."""
     @property
-    def variant(self) -> str | None: ...
+    def variant(self) -> str | None:
+        """The selected transform, if any."""
 
 @final
 class Admission:
@@ -818,13 +822,9 @@ class Admission:
         fallback_on_peek_timeout: bool = False,
     ) -> Admission:
         """Redeem a 64-byte binary or request-header ticket through the authority."""
-    @staticmethod
-    def _fixture_first_message_ticket(
-        store: MemoryPrefixStore, *, unix_seconds: int
-    ) -> Admission:
-        """Verifies cleartext first-message fixture tickets at a fixed Unix time."""
     @property
-    def peek(self) -> int: ...
+    def peek(self) -> int:
+        """Maximum prefix bytes inspected."""
     @property
     def max_peek(self) -> int:
         """The largest prefix of a byte stream, at least `peek`."""
@@ -832,12 +832,14 @@ class Admission:
     def max_message(self) -> int:
         """The largest first message of a message-framed carrier decided on."""
     @property
-    def fallback_on_peek_timeout(self) -> bool: ...
+    def fallback_on_peek_timeout(self) -> bool:
+        """Whether to enter fallback when the inspection deadline expires."""
     @property
     def peek_timeout(self) -> float | None:
         """Seconds, or `None` without a peek timeout."""
     @property
-    def stall(self) -> tuple[float, float]: ...
+    def stall(self) -> tuple[float, float]:
+        """Minimum and maximum stall duration in seconds."""
 
 PREFIX_TOKEN_LEN: int
 """Length of a binary ticket presentation in bytes."""
@@ -949,8 +951,6 @@ class PrefixAuth:
         """Generate a fresh binary presentation for the carrier."""
     def header(self, info: CarrierInfo) -> tuple[str, str]:
         """Generate the field name and a fresh canonical base64url presentation."""
-    def _fixture_token(self, unix_seconds: int, *, nonce: bytes) -> bytes:
-        """Produces the unbound presentation for the given fixture time and nonce."""
 
 type _CarrierCredential = PrefixAuth | _t.CarrierCredential
 
@@ -979,21 +979,6 @@ def next_protos(identifier: str = "") -> list[str]:
     """Returns the raw QUIC TLS ALPN list, with qmux-02 as the default
     identifier and its draft-01 alias after it.
     """
-
-async def dial_quic(
-    host: _Host,
-    port: int,
-    *,
-    tls: TlsConfig | None = None,
-    server_name: str | None = None,
-    lanes: int = DEFAULT_LANES,
-    carrier_credential: _CarrierCredential | None = None,
-    timeout: float = DIAL_TIMEOUT,
-) -> PipeIo:
-    """A pipe input on a new QUIC connection using up to `lanes` QUIC
-    streams. With `carrier_credential`, its prefix is the first stream's
-    first bytes. `timeout` (seconds, positive) bounds the dial: past it
-    the dial fails with `ConnectError`."""
 
 async def dial_websocket(
     url: str,
@@ -1043,23 +1028,6 @@ async def dial_split(
     (default `Zmux-Pipe-Pair`; the server must use the same one). The token is a
     bearer secret until the session is established: use TLS to the server
     or to a trusted TLS-terminating intermediary."""
-
-async def join_split(
-    session: Session,
-    host: _Host,
-    port: int,
-    *,
-    path: str | None = None,
-    carrier_credential: _CarrierCredential | None = None,
-    pair_field: str | None = None,
-    options: PipeOptions | None = None,
-) -> list[Pipe]:
-    """Joins a split carrier over two HTTP/1.1 connections to `session`: one
-    join across a POST and a GET paired by a token, one further pipe of the
-    two directions, `options` choosing its direction; returns `[pipe]` as
-    `add_pipe` does. A split bootstrap's carrier
-    (`dial_split`) joins no session: `add_pipe` refuses it with
-    `PipeError`."""
 
 @final
 class Candidate:
@@ -1118,7 +1086,7 @@ class Candidate:
         carrier_credential: _CarrierCredential | None = None,
     ) -> Candidate:
         """A QUIC connection, where the client reaches the server directly
-        (kind `quic`, as `dial_quic`)."""
+        (kind `quic`, as `QuicClient.dial`)."""
     @staticmethod
     def http3(
         url: str,
@@ -1130,7 +1098,7 @@ class Candidate:
     ) -> Candidate:
         """An HTTP/3 request to an `https://` URL, sent to `addr`, a `(host,
         port)`, when given
-        (kind `http3`, as `dial_http3`)."""
+        (kind `http3`, as `Http3Connection.dial`)."""
     @staticmethod
     def webtransport(
         url: str,
@@ -1146,9 +1114,8 @@ class Candidate:
         kind: _t.CarrierKind | str,
         *,
         layout: Iterable[_t.AttachmentSpec],
-        open: Callable[
-            [_t.OpenRequest], Iterable[PipeIo] | Awaitable[Iterable[PipeIo]]
-        ],
+        open: Candidate
+        | Callable[[_t.OpenRequest], Iterable[PipeIo] | Awaitable[Iterable[PipeIo]]],
     ) -> Candidate:
         """Registers a host opener and its exact Join carrier layout."""
     def with_identity(self, id: str, *, cache_key: str) -> Candidate:
@@ -1267,7 +1234,7 @@ class CarrierCache:
 
 @final
 class ActiveCancel:
-    """Tells a `Config.before_active` hook to return: the session ended, or
+    """Tells a `Config.hooks.before_active` hook to return: the session ended, or
     `before_active_timeout` passed. The engine still waits for the return."""
 
     @property
@@ -1326,9 +1293,8 @@ class CapacityChange:
         self,
         index: int,
         *,
-        open: Callable[
-            [_t.OpenRequest], Iterable[PipeIo] | Awaitable[Iterable[PipeIo]]
-        ],
+        open: Candidate
+        | Callable[[_t.OpenRequest], Iterable[PipeIo] | Awaitable[Iterable[PipeIo]]],
     ) -> Attempt:
         """Starts one reserved member's opener on the calling event loop."""
     def commit(self) -> _t.ChangeResult:
@@ -1464,8 +1430,6 @@ class ControllerPath:
 class SessionControl:
     """Control and progress for one managed session."""
 
-    def _test_revision(self) -> _TestRevision:
-        """Subscribes to controller snapshot publications in the test-hooks build."""
     def set_target(self, target: _t.SessionTarget) -> None:
         """Installs a new target, or accepts the identical current revision."""
     def update_eligibility(self, update: _t.EligibilityUpdate) -> None:
@@ -1535,9 +1499,11 @@ class ExchangeOptions:
         `time_window` (whole seconds; requests whose time differs more are
         not authenticated), `max_recorded` request nonces."""
     @property
-    def encoding(self) -> Literal["binary", "base64"]: ...
+    def encoding(self) -> Literal["binary", "base64"]:
+        """Request body encoding."""
     @property
-    def path(self) -> str: ...
+    def path(self) -> str:
+        """Request path."""
     @property
     def down_path(self) -> str | _t.Auto:
         """The fixed DOWN path, or `AUTO`."""
@@ -1573,7 +1539,7 @@ class Http3Connection:
         timeout: float = DIAL_TIMEOUT,
     ) -> Http3Connection:
         """Establishes a QUIC connection and binds it to the URL's HTTPS authority."""
-    async def open_pipe(self) -> PipeIo:
+    async def open_pipe(self, request: _t.OpenRequest) -> PipeIo:
         """Opens another request on the shared connection."""
     @property
     def http_datagrams(self) -> bool:
@@ -1581,21 +1547,6 @@ class Http3Connection:
         The request pipes carry zmux datagrams in records."""
     def close(self) -> None:
         """Closes the shared QUIC connection and its requests."""
-
-async def dial_http3(
-    url: str,
-    *,
-    tls: TlsConfig | None = None,
-    addr: _HostPort | None = None,
-    lanes: int = DEFAULT_LANES,
-    carrier_credential: _CarrierCredential | None = None,
-    timeout: float = DIAL_TIMEOUT,
-) -> PipeIo:
-    """A pipe input on an HTTP/3 request to `url` (`https://`; kind
-    `http3`), sent to `addr`, a `(host, port)`, when given. With `carrier_credential`, its
-    prefix is the first bytes of every request body. `timeout` (seconds,
-    positive) bounds the dial: past it the dial fails with
-    `ConnectError`. Session datagrams ride in records on the request pipe."""
 
 async def dial_webtransport(
     url: str,
@@ -1631,18 +1582,13 @@ class Http2Connection:
         """A shared HTTP/2 carrier connection. Ticket credentials use a
         binary prefix on a request body and the header form on a downlink."""
 
-    async def open_pipe(
-        self, *, direction: _t.Direction | str = _t.Direction.BIDI
-    ) -> PipeIo:
+    def split_opener(self) -> Candidate:
+        """A split Join opener for start_member."""
+    def close(self) -> None:
+        """Release this connection after its last lease."""
+    async def open_pipe(self, request: _t.OpenRequest) -> PipeIo:
         """A pipe input on a new request of `direction` (see
         `dial_streaming`)."""
-    async def open_split(self) -> PipeIo:
-        """A split bootstrap on two new requests of the connection."""
-    async def join_split(
-        self, session: Session, *, options: PipeOptions | None = None
-    ) -> list[Pipe]:
-        """Joins a split carrier on two new requests of the connection to
-        `session` as two further pipes (see `join_split`)."""
 
 @final
 class ZeroRtt:
@@ -1663,7 +1609,7 @@ class ZeroRtt:
 class QuicConnection:
     """An established QUIC connection shared by pipes and owned by its handle."""
 
-    async def open_pipe(self) -> PipeIo:
+    async def open_pipe(self, request: _t.OpenRequest) -> PipeIo:
         """Opens a zmux pipe. Closing the pipe leaves this connection open."""
     def close(self) -> None:
         """Closes this connection and its pipes. Dropping the handle also closes it."""
@@ -1701,7 +1647,7 @@ class QuicService:
 class QuicClient:
     """A QUIC client endpoint reused across connections so TLS sessions resume.
     With `zero_rtt` it remembers each server's parameters and sends a
-    session's first records as 0-RTT when `Config(carrier_early_data=True)`.
+    session's first records as 0-RTT when `config.security.early_data.carrier_early_data`.
     0-RTT data may be replayed by an attacker: send only idempotent requests
     early, and check `RecvStream.is_replayable` on the server."""
 
@@ -1719,10 +1665,6 @@ class QuicClient:
         bound); `bind` is the local `(host, port)`. With `carrier_credential`, its prefix is the first stream's
         first bytes and no 0-RTT data is sent."""
     async def dial(
-        self, host: _Host, port: int, *, server_name: str | None = None
-    ) -> PipeIo:
-        """A pipe input on a new connection."""
-    async def open_connection(
         self, host: _Host, port: int, *, server_name: str | None = None
     ) -> QuicConnection:
         """Establishes a connection to reuse for zmux pipes."""
@@ -1759,8 +1701,6 @@ class _WriteBatch:
         """Transfer the accepted reservation to the convenience queue."""
     def begin_flush(self) -> None:
         """Begin passing this queued entry to the core."""
-    def _commit_prefix(self, n: int) -> int:
-        """Admit one prepaid piece in a stepped handoff test."""
     def commit(self) -> int:
         """Transfer this batch to the stream and return the accepted count."""
     def discard(self) -> None:
@@ -1786,17 +1726,37 @@ class SendStream:
     part either: it works while a write, a flush or a wait is in progress, and
     fails only as the stream does (`StreamClosedError`)."""
 
-    def send_datagram_with(
+    def try_send_datagram(
         self,
         payload: Buffer,
         *,
-        options: _t.DatagramSendOptions,
+        options: _t.DatagramSendOptions | None = None,
         context: int = 0,
     ) -> None:
         """Admits a flow datagram with local send options."""
     def datagram_path(self, *, context: int = 0) -> _t.DatagramPath:
         """Reads the flow's original-copy and native payload limits during any write."""
-    def set_datagram_options(self, options: _t.DatagramSendOptions) -> None:
+    async def send_datagram_wait(
+        self,
+        data: Buffer,
+        *,
+        context: int = 0,
+        options: _t.DatagramSendOptions | None = None,
+    ) -> None:
+        """Wait for queue space and memory. Cancellation may race admission."""
+    async def send_datagram_wait_memory(
+        self,
+        data: Buffer,
+        *,
+        context: int = 0,
+        options: _t.DatagramSendOptions | None = None,
+    ) -> None:
+        """Wait only for funding. Cancellation may race admission."""
+    @property
+    def datagram_defaults(self) -> _t.DatagramSendOptions:
+        """The local flow overrides before inheritance."""
+    @datagram_defaults.setter
+    def datagram_defaults(self, options: _t.DatagramSendOptions) -> None:
         """Sets the default local datagram options for the flow."""
 
     @property
@@ -1809,8 +1769,6 @@ class SendStream:
         sending part holds `Priority.LOCAL_DEFAULT`."""
     @priority.setter
     def priority(self, priority: _Prio) -> None: ...
-    def _test_reserve_chunk(self, data: Buffer) -> _TestChunkGrant:
-        """Hold a raw grant and a weak probe of the original root."""
     async def _wait_write_input(self, data: Buffer) -> None:
         """Wait for funding of a prefix of this input without accepting bytes."""
     def _reserve_batch(
@@ -1826,7 +1784,7 @@ class SendStream:
         A shared root can be ready before ordinary copy space is available.
         Return the number accepted (zero only for empty input). Cancellation
         takes no bytes."""
-    async def writev(self, buffers: Iterable[Buffer]) -> int:
+    async def write_vectored(self, buffers: Iterable[Buffer]) -> int:
         """`write_some` over several buffers: writes a prefix of their
         concatenation (copied as `write` says) and returns the number of bytes
         taken; the same cancellation semantics."""
@@ -1835,8 +1793,8 @@ class SendStream:
         `write` says), without waiting: the number of bytes taken, 0 when there is
         no room (or `data` is empty); `StreamBusyError` while another
         operation holds the part. A funded immutable root can be accepted
-        even when `writable` is waiting for copy space."""
-    def try_writev(self, buffers: Iterable[Buffer]) -> int:
+        even when `wait_writable` is waiting for copy space."""
+    def try_write_vectored(self, buffers: Iterable[Buffer]) -> int:
         """`try_write` over several buffers in order: the number of bytes
         taken."""
     async def flush(self) -> None:
@@ -1859,19 +1817,19 @@ class SendStream:
     def set_reliable_boundary(self) -> None:
         """Marks the bytes written so far as delivered even if the stream is
         reset later (RESET_STREAM_AT Reliable Size)."""
-    async def writable(self) -> int:
+    async def wait_writable(self) -> int:
         """Quote the largest funded ordinary copy prefix without taking room.
         A write sharing a funded root can progress independently."""
     def send_capacity(self) -> int:
         """The bytes the part could transmit now: the smaller of its stream
         and session credit, minus what it holds unsent."""
     async def wait_send_capacity(self, minimum: int) -> int:
-        """The credit statistic's wait, not write readiness (see `writable`):
+        """The credit statistic's wait, not write readiness (see `wait_writable`):
         waits until the send capacity is at least `minimum` (>= 1), or above 0
         while nothing is unsent, and returns it; the stream's error otherwise."""
     @property
     def send_buffer(self) -> int:
-        """This part's unsent byte limit, initially `Config.send_buffer`.
+        """This part's unsent byte limit, initially `Config.windows.send_buffer`.
         Assignments have a 16 KiB minimum. Lowering the limit preserves
         accepted writes."""
     @send_buffer.setter
@@ -1889,21 +1847,10 @@ class SendStream:
         following the session's `redundancy`."""
     @redundant.setter
     def redundant(self, on: bool | None) -> None: ...
-    def max_datagram_size(self, context: int = 0) -> int | None:
+    def max_datagram_payload(self, context: int = 0) -> int | None:
         """The largest payload the peer currently accepts in a datagram of
         this stream with the context ID `context`; `None` without datagram
         flows. Never fails for a write in progress."""
-    def path_datagram_size(self, context: int = 0) -> int | None:
-        """The largest payload of a datagram of this stream with the
-        context ID `context` that leaves as one carrier datagram instead of
-        in a record (`Session.path_datagram_size` less the stream's flow),
-        at most `max_datagram_size`; `None` without datagram flows."""
-    def send_datagram(self, payload: Buffer, context: int = 0) -> None:
-        """Sends a datagram of the stream with the context ID `context`;
-        copies the payload only after the core grants storage.
-        Never waits and does not take the part: it works while a write, a
-        flush or a wait is in progress. Raises MemoryBudgetError on
-        physical refusal and DatagramDroppedError on queue overflow."""
     def stats(self) -> StreamStats:
         """A snapshot of the stream; its final values once the session released it."""
     async def stopped(self) -> int | None:
@@ -1972,8 +1919,6 @@ class RecvStream:
         without a copy. The view is empty at the end of the stream.
         `BorrowLimitError` leaves the bytes available for a copying read."""
     def _take(self, max: int, view: bool, /) -> bytes | memoryview | None: ...
-    def _test_fail_read_allocation(self) -> None:
-        """Makes the next read result allocation fail in the test-hooks build."""
     async def wait_readable(self) -> None:
         """Waits until the next read returns at once: data is readable, or the
         receiving part has ended (FIN, a reset, a stop by this endpoint, the
@@ -2016,7 +1961,7 @@ class RecvStream:
         when none was asked."""
     @peer_priority.setter
     def peer_priority(self, priority: _Prio) -> None: ...
-    async def read_datagram(self) -> StreamDatagram:
+    async def receive_datagram(self) -> StreamDatagram:
         """The next datagram of the stream; ends with the stream's error."""
     def stats(self) -> StreamStats:
         """A snapshot of the stream; its final values once the session released it."""
@@ -2098,12 +2043,9 @@ class Pipe:
     @property
     def session(self) -> Session:
         """The `Session` object the pipe was given by, always the same one."""
-    async def joined(self) -> None:
+    async def wait_joined(self) -> None:
         """Waits until the peer confirmed the join; `PipeError` if it failed."""
-    def set_datagram_source_generation(self, generation: int, *, native: bool) -> None:
-        """Installs a strictly newer source for outgoing datagram evidence and
-        clears the path's loss and timing observations. Select the native
-        channel with `native=True`, or record-carried datagrams with `False`."""
+
     async def wait_first_rtt(self) -> None:
         """Waits for the first protocol RTT sample the session's estimator
         committed to this attachment's send direction: a PIPE_ACK of an
@@ -2126,7 +2068,7 @@ class Pipe:
         inbound-only pipe: once a record arrived). `PipeError` if the join
         failed or the pipe ended first; bound it with `asyncio.timeout`."""
     async def wait_held(self) -> None:
-        """Waits until this end's hold of the pipe (`set_hold`) settled: the
+        """Waits until this end's hold of the pipe (`update(hold=True)`) settled: the
         peer applied the hold (it acknowledged the status carrying it,
         confirmed a held join, or has no outbound direction left on the
         attachment) and every stream record already sent on the pipe was
@@ -2144,18 +2086,10 @@ class Pipe:
         The end is stable: a wait that starts after the
         pipe retired reports the same end as one registered before (after
         `abort()`, `PipeAbortedError`)."""
-    def set_hold(self, hold: bool) -> None:
-        """Holds (`True`) or releases (`False`) the attachment for this end:
-        a held attachment stays joined and is probed, and carries no
-        traffic in either direction. The attachment is held while either
-        end holds it (`PipeStats.held_by`); only the peer releases its own
-        hold. Repeating the current value does nothing. Holding the last
-        attachment that serves suspends the session (when it can resume) or
-        closes it with `NO_VIABLE_PATH`. `NotNegotiatedError` when multipath is
-        not in use; nothing changes then."""
     def update(
         self,
         *,
+        hold: bool | _t.Clear = ...,
         send_priority: int | _t.Clear = ...,
         receive_priority: int | _t.Clear = ...,
         send_standby: bool | _t.Clear = ...,
@@ -2204,10 +2138,224 @@ class EventStream:
 @final
 class DatagramStream:
     """`Session.datagrams()`; ends with the session. It reads the same queue
-    as `Session.read_datagram()`: each datagram goes to one reader."""
+    as `Session.receive_datagram()`: each datagram goes to one reader."""
 
     def __aiter__(self) -> Self: ...
     async def __anext__(self) -> bytes: ...
+
+@final
+class SessionInfo:
+    """Session info."""
+    @property
+    def join_pending(self) -> bool:
+        """Whether the joins wait for the deferred pre-shared key."""
+    @property
+    def weakest_record_mode(self) -> _t.RecordMode:
+        """The weakest record mode among the session's pipes."""
+    @property
+    def role(self) -> Role:
+        """`Role.CLIENT` or `Role.SERVER`, negotiated when started as auto."""
+    @property
+    def rtt(self) -> float | None:
+        """Smoothed RTT in seconds, once sampled."""
+    @property
+    def protocol(self) -> str | None:
+        """The application protocol (carrier ALPN or `Config.runtime.protocols`)."""
+    @property
+    def is_plain_qmux_peer(self) -> bool:
+        """The peer speaks plain QMux without zmux extensions."""
+    @property
+    def is_established(self) -> bool:
+        """Whether establishment has completed."""
+    @property
+    def qmux_version(self) -> str:
+        """The QMux version in use: `"draft-02"`, the only one."""
+    @property
+    def tls(self) -> _t.TlsState | None:
+        """The TLS or QUIC handshake this process ran for the bootstrap
+        carrier; `None` where TLS ends outside the process or the carrier
+        has none."""
+    @property
+    def datagram_support(self) -> _t.Support:
+        """DATAGRAM support announced by each side (`Config.enable_datagrams`,
+        the peer's `max_datagram_frame_size`)."""
+    @property
+    def reset_stream_at_support(self) -> _t.Support:
+        """RESET_STREAM_AT support announced by each side."""
+    @property
+    def multipath(self) -> _t.Multipath:
+        """What became of multipath, `JOIN_SECURITY_UNAVAILABLE` included."""
+    @property
+    def pipe_ack_in_use(self) -> bool:
+        """Whether pipe acknowledgements are in use."""
+    @property
+    def resume_in_use(self) -> bool:
+        """Whether resume is in use."""
+    @property
+    def goaway(self) -> _t.GoAwayReceived | None:
+        """The watermarks of the latest GOAWAY received, or `None`."""
+    @property
+    def state(self) -> SessionState:
+        """The session's lifecycle state."""
+    @property
+    def early_data(self) -> EarlyDataState:
+        """What became of the early data: not sent, pending, accepted or rejected."""
+
+@final
+class Observation:
+    """Session observation."""
+    def subscribe_pipe_health(self) -> None:
+        """Starts buffering directional service transitions with their evidence."""
+    def datagram_stats(self) -> _t.DatagramStats:
+        """Reads the Rust scheduler's additional outcome counters."""
+    def datagram_feedback(
+        self, pipe: int, *, native: bool
+    ) -> _t.DatagramFeedback | None:
+        """Reads DATAGRAM_ACK feedback for an outbound attachment and carrier mode."""
+    def datagram_arrivals(
+        self, pipe: int, *, native: bool
+    ) -> _t.DatagramArrivals | None:
+        """Reads reportable arrivals for one inbound attachment and carrier mode."""
+    @property
+    def quality_band(self) -> QualityBand | None:
+        """The default quality band of the session's pipes; `None` (the
+        default): no reports. A pipe can follow it, have a band of its own
+        or be off (`PipeOptions.quality_band`)."""
+    @quality_band.setter
+    def quality_band(self, band: QualityBand | None) -> None: ...
+    @property
+    def capacity_floor(self) -> CapacityFloor | None:
+        """The floor under the session's outbound capacity; `None` (the
+        default): none."""
+    @capacity_floor.setter
+    def capacity_floor(self, floor: CapacityFloor | None) -> None: ...
+    async def ping(self) -> float:
+        """A round trip; the RTT in seconds."""
+    def pipe_stats(self) -> list[PipeStats]:
+        """A snapshot of every pipe, with cached connection statistics."""
+
+@final
+class Security:
+    """Session security."""
+    def set_join_secret(self, psk: bytes) -> None:
+        """Supplies the deferred pre-shared key (`PipeAuth.deferred_psk`), of
+        at least 16 bytes, once. After establishment it derives the join keys
+        and releases the peer's held joins. `PipeError` of kind
+        `InvalidArgument`, or `JoinSecretSetError` or `NotNegotiatedError`."""
+    def declare_end_to_end(self) -> None:
+        """States that the host has proven pipe 0 end to end, for a session whose first
+        pipe is outside the secure carrier: the join keys are derived from then on."""
+    @property
+    def epoch(self) -> int | None:
+        """The session epoch new local joins use: it rises once this end switches to a
+        committed epoch. `None` outside a multipath session."""
+    def export_keying_material(
+        self, label: str, *, context: bytes = b"", length: int = 32
+    ) -> bytes:
+        """Keying material from the innermost end-to-end handshake of the
+        bootstrap carrier, the same at both ends; a split bootstrap of two
+        connections gives the uplink's value followed by the downlink's,
+        `2 * length` bytes. `ExportError` without a value."""
+    @property
+    def session_binding(self) -> bytes | None:
+        """The 32 bytes that identify this session, the same at both ends, for
+        an application's authentication transcript; public, not a secret.
+        `None` before establishment and without multipath."""
+    def advance_epoch(self) -> None:
+        """Starts a session epoch exchange as soon as this end is stable: the session
+        secret, the join keys and the Session Locators advance. Never waits;
+        `EpochCommitted` and `EpochDeleted` report it. A session without multipath
+        raises `PipeError`."""
+    def release_first_flight(self) -> None:
+        """Ends `Config(hold_first_flight=True)`: what is queued goes in one
+        carrier write, as far as one batch holds it. Never blocks."""
+
+@final
+class Shaping:
+    """Session shaping."""
+    @property
+    def shaper(self) -> InstalledShaper | None:
+        """The shaper in force on every outbound pipe, the `Config`'s or the
+        last one assigned, as an opaque `InstalledShaper`; `None` when no
+        factory is installed. Assigning `None` disables shaping: every account freezes,
+        the local ones included, and the handshakes and peer-reported quality
+        proceed unshaped. Before any shaper is installed, the built-in budget
+        applies. Assigning takes a `Shaper` (a JSON definition, or
+        definitions by carrier kind and by variant, with limits, a seed and
+        a budget), a `ShapingBundle`, an `InstalledShaper` or `None`; an
+        invalid definition raises `ValueError` and changes nothing. The
+        budget is the one given with the shaper, else a bundle's for the
+        direction the session sends, else the built-in one."""
+    @shaper.setter
+    def shaper(
+        self, shaper: _t.Shaper | ShapingBundle | InstalledShaper | None
+    ) -> None: ...
+    @property
+    def limits(self) -> _t.ShapingLimits:
+        """The session's shaping limits. Assigning replaces them, also
+        before a shaper is installed; what was spent stays spent. Invalid
+        ones raise `ValueError` and change nothing."""
+    @limits.setter
+    def limits(self, limits: _t.ShapingLimits) -> None: ...
+    @property
+    def budget(self) -> _t.ShapingBudget | None:
+        """The budget in force for the direction the session sends: the
+        configured one (`Config.budget`, a bundle's draw or the
+        budget of the last shaper assigned), the built-in one before any is
+        installed, or `None` while shaping is disabled."""
+    def meters(self) -> _t.ShapingMeters:
+        """The accounts of the budget in force by name, and the proved outbound
+        volume on the initial pipe. The window belongs to its first machine."""
+    def stats(self) -> _t.ShapingStats:
+        """Outbound shaping counters, including targets met by proved output without a cover write."""
+
+@final
+class Membership:
+    """Session membership."""
+    def capacity(self) -> _t.CapacitySnapshot:
+        """Reads local occupancy and directional coverage in one snapshot."""
+    async def capacity_changed(self, observed: int) -> _t.CapacitySnapshot:
+        """Waits for capacity to change after the observation watermark."""
+    def member_of(self, pipe: int) -> int | None:
+        """Looks up the member owning an indexed attachment."""
+    @property
+    def session_policy(self) -> _t.SessionPolicy:
+        """Current revision and authorization settings."""
+    @session_policy.setter
+    def session_policy(self, policy: _t.SessionPolicy) -> None:
+        """Installs a newer local capacity and authenticated Join policy.
+
+        Set `policy.revoke_join_authorization` to advance the authorization
+        generation and revoke previously authorized inbound attachments.
+        """
+    def begin_change(self, request: _t.ChangeRequest) -> CapacityChange:
+        """Reserves capacity for additions and retirements immediately."""
+    async def queue_change(self, request: _t.ChangeRequest) -> CapacityChange:
+        """Waits for admission. Cancelling the wait withdraws the request."""
+    def revalidate_pipes(self) -> None:
+        """Probes every live outbound pipe again, for example after a network change."""
+
+@final
+class Tuning:
+    """Session tuning."""
+    def scheduler(self, direction: str) -> Scheduler:
+        """Read the selected scheduling policy."""
+    def set_scheduler(self, direction: str, scheduler: Scheduler | str) -> None:
+        """Set the selected scheduling policy."""
+    @property
+    def liveness(self) -> _t.Liveness:
+        """The liveness settings in effect, defaults filled in. Assigning a
+        `Liveness` replaces them as a whole (a field left at its default is
+        the default) and rearms the timers; a pipe's own settings keep
+        winning. Invalid ones raise `ValueError` and change nothing.
+        Nothing is sent."""
+    @liveness.setter
+    def liveness(self, liveness: _t.Liveness) -> None: ...
+    def raise_incoming_streams(self, *, bidi: int = 0, uni: int = 0) -> None:
+        """Raises the streams the peer may have open and sends the credit. The
+        credit only grows: a value at or below the current one, 0 included,
+        leaves that type unchanged. A negative value or one above 2**60 raises
+        `ValueError` and changes nothing."""
 
 @final
 class Session:
@@ -2222,66 +2370,40 @@ class Session:
     once, so the peer can tell it from a normal end. `async for send, recv in
     session` accepts bidirectional streams until the session ends: silently
     when it was closed by either application with code 0, with the session's
-    error otherwise. The runtime settings `scheduler`, `quality_band`,
-    `capacity_floor`, `shaper`, `shaping_limits` and `liveness` are writable
-    properties; an invalid value raises `ValueError` and changes nothing."""
+    error otherwise. Read negotiated facts together with `info`. Live settings are on
+    `tuning`, `observation`, `membership`, `security` and `shaping`.
+    Each view retains the session and has a stable identity."""
 
-    async def wait_quiescent(self) -> None:
-        """Wait for transient carrier buffers to retire in a test-hooks build."""
-    def _test_write_bytes(self) -> tuple[int, int]:
-        """Test-only counts of adopted and copied write bytes."""
-    def _test_revision(self) -> _TestRevision:
-        """Subscribes to owner commits in the test-hooks build."""
-    def _test_read_loan_slots(self, slots: int) -> None:
-        """Sets the borrow slot limit before the first loan in the test-hooks build."""
+    @property
+    def info(self) -> SessionInfo:
+        """Read session info."""
+    @property
+    def observation(self) -> Observation:
+        """Read session observation."""
+    @property
+    def security(self) -> Security:
+        """Read session security."""
+    @property
+    def shaping(self) -> Shaping:
+        """Read session shaping."""
+    @property
+    def membership(self) -> Membership:
+        """Read session membership."""
+    @property
+    def tuning(self) -> Tuning:
+        """Read session tuning."""
     @staticmethod
-    async def connect(pipe: PipeIo, *, config: _t.Config | None = None) -> Session:
-        """Establishes a session as the dialling side of `pipe`. If `establish`
+    async def start(
+        pipe: PipeIo, *, role: _t.Role, config: _t.Config | None = None
+    ) -> Session:
+        """Establishes a session with the requested role of `pipe`. If `establish`
         took a configuration, omit `config` here or pass that same object."""
-    @staticmethod
-    async def accept(pipe: PipeIo, *, config: _t.Config | None = None) -> Session:
-        """Establishes a single-pipe session as the accepting side of `pipe`."""
-    @staticmethod
-    async def symmetric(pipe: PipeIo, *, config: _t.Config | None = None) -> Session:
-        """Establishes a session over a symmetric carrier: the roles are
-        negotiated (role auto)."""
-    def capacity(self) -> _t.CapacitySnapshot:
-        """Reads local occupancy and directional coverage in one snapshot."""
-    async def capacity_changed(self, observed: int) -> _t.CapacitySnapshot:
-        """Waits for capacity to change after the observation watermark."""
-    def members(self) -> tuple[_t.MemberSnapshot, ...]:
-        """Returns the members currently indexed by the session."""
-    def member_for_pipe(self, pipe: int) -> int | None:
-        """Looks up the member owning an indexed attachment."""
-    def set_session_policy(self, policy: _t.SessionPolicy) -> None:
-        """Installs a newer local capacity and authenticated Join policy.
-
-        Set `policy.revoke_join_authorization` to advance the authorization
-        generation and revoke previously authorized inbound attachments.
-        """
-    def begin_change(self, request: _t.ChangeRequest) -> CapacityChange:
-        """Reserves capacity for additions and retirements immediately."""
-    async def queue_change(self, request: _t.ChangeRequest) -> CapacityChange:
-        """Waits for admission. Cancelling the wait withdraws the request."""
-    def subscribe_pipe_health(self) -> None:
-        """Starts buffering directional service transitions with their evidence."""
-    def send_datagram_with(
-        self, data: Buffer, *, options: _t.DatagramSendOptions
+    def try_send_datagram(
+        self, data: Buffer, *, options: _t.DatagramSendOptions | None = None
     ) -> None:
         """Admits one session datagram with local send options."""
     def datagram_path(self) -> _t.DatagramPath:
         """Reads currently eligible original-copy and native payload limits."""
-    def datagram_stats(self) -> _t.DatagramStats:
-        """Reads the Rust scheduler's additional outcome counters."""
-    def datagram_feedback(
-        self, pipe: int, *, native: bool
-    ) -> _t.DatagramFeedback | None:
-        """Reads DATAGRAM_ACK feedback for an outbound attachment and carrier mode."""
-
-    def datagram_arrivals(
-        self, pipe: int, *, native: bool
-    ) -> _t.DatagramArrivals | None:
-        """Reads reportable arrivals for one inbound attachment and carrier mode."""
 
     @property
     def admitted(self) -> Any:
@@ -2357,25 +2479,6 @@ class Session:
         """Opens a carrier stream (PIPE_CARRIER) with the open info `info`
         and the application TLVs `tlvs`, as the pipe input of a nested
         session."""
-    @property
-    def quality_band(self) -> QualityBand | None:
-        """The default quality band of the session's pipes; `None` (the
-        default): no reports. A pipe can follow it, have a band of its own
-        or be off (`PipeOptions.quality_band`)."""
-    @quality_band.setter
-    def quality_band(self, band: QualityBand | None) -> None: ...
-    @property
-    def capacity_floor(self) -> CapacityFloor | None:
-        """The floor under the session's outbound capacity; `None` (the
-        default): none."""
-    @capacity_floor.setter
-    def capacity_floor(self, floor: CapacityFloor | None) -> None: ...
-    @property
-    def scheduler(self) -> Scheduler:
-        """The default scheduling policy of new stream data: the
-        configuration's until assigned (a name is accepted when assigning)."""
-    @scheduler.setter
-    def scheduler(self, scheduler: Scheduler | str) -> None: ...
     async def open_uni(
         self,
         *,
@@ -2409,35 +2512,28 @@ class Session:
         `SessionClosedError` once the session ended."""
     async def accept_uni(self) -> RecvStream:
         """The next unidirectional stream the peer opened."""
-    def send_datagram(self, data: Buffer) -> None:
-        """Queues an unreliable datagram without waiting. At capacity, the oldest queued original makes room. If native carrier
-        outcomes hold every slot, the new original raises `DatagramDroppedError`.
-        Raises `MemoryBudgetError` for insufficient physical funding.
-        Raises `DatagramError` if datagrams are not
-        negotiated or `data` exceeds `max_datagram_size`."""
-    async def send_datagram_wait(self, data: Buffer) -> None:
+    async def send_datagram_wait(
+        self, data: Buffer, *, options: _t.DatagramSendOptions | None = None
+    ) -> None:
         """Queues a datagram from a buffer after waiting for an admission grant. Keep mutable input stable
-        until completion. The same errors as `send_datagram` apply. Cancelled while
+        until completion. The same errors as `try_send_datagram` apply. Cancelled while
         it waits, it queued nothing (a cancellation that lands as it
         completes cannot take the datagram back)."""
-    async def read_datagram(self) -> bytes:
+    async def send_datagram_wait_memory(
+        self, data: Buffer, *, options: _t.DatagramSendOptions | None = None
+    ) -> None:
+        """Wait only for memory. A full send queue fails immediately.
+        Keep the input stable until completion. Cancellation before
+        admission queues nothing."""
+    async def receive_datagram(self) -> bytes:
         """The next received datagram; `SessionClosedError` once the session
         ended."""
     def datagrams(self) -> DatagramStream:
         """Received datagrams as an async iterator over the queue
-        `read_datagram` reads: each datagram goes to one reader."""
+        `receive_datagram` reads: each datagram goes to one reader."""
     @property
-    def max_datagram_size(self) -> int | None:
+    def max_datagram_payload(self) -> int | None:
         """The largest datagram payload; `None` without datagram support."""
-    @property
-    def path_datagram_size(self) -> int | None:
-        """The largest datagram payload that leaves as one datagram of the
-        carrier instead of in a record: on a carrier with a datagram channel
-        (QUIC, WebTransport) what one of its datagrams takes as the
-        carrier last reported it, path MTU discovery included; elsewhere
-        `max_datagram_size`. A packet forwarder uses it as its MTU;
-        `DatagramPathChanged` reports changes. `None` without datagram
-        support."""
     def close(self, code: int = 0, reason: bytes = b"") -> None:
         """Starts the graceful close with the application error `code` and
         `reason` (the defaults: a close without error; a reason above 1024
@@ -2458,7 +2554,9 @@ class Session:
         while a close is still flushing discards what remains unsent; a
         later call of either sends nothing more."""
     async def shutdown(self, code: int = 0, reason: bytes = b"") -> None:
-        """Graceful: GOAWAY, then close once the streams ended."""
+        """Send GOAWAY and wait for reliable output to reach a carrier.
+        Abandoned output raises DrainIncompleteError. A concurrent terminal
+        failure keeps its type with the drain failure as its cause."""
     async def wait_closed(self) -> SessionClosedError:
         """Waits for the session's whole end and returns the
         `SessionClosedError` that describes it (it is not raised). It
@@ -2475,8 +2573,6 @@ class Session:
                 ...  # not confirmed within 5 s; the linger goes on
 
         A timeout changes nothing in the session."""
-    async def ping(self) -> float:
-        """A round trip; the RTT in seconds."""
     async def next_event(self) -> Event | None:
         """The next session event; `None` once the session ended."""
     def events(self) -> EventStream:
@@ -2484,85 +2580,6 @@ class Session:
         reads: each event goes to one reader."""
     def stats(self) -> SessionStats:
         """A snapshot of the session."""
-    @property
-    def shaper(self) -> InstalledShaper | None:
-        """The shaper in force on every outbound pipe, the `Config`'s or the
-        last one assigned, as an opaque `InstalledShaper`; `None` when no
-        factory is installed. Assigning `None` disables shaping: every account freezes,
-        the local ones included, and the handshakes and peer-reported quality
-        proceed unshaped. Before any shaper is installed, the built-in budget
-        applies. Assigning takes a `Shaper` (a JSON definition, or
-        definitions by carrier kind and by variant, with limits, a seed and
-        a budget), a `ShapingBundle`, an `InstalledShaper` or `None`; an
-        invalid definition raises `ValueError` and changes nothing. The
-        budget is the one given with the shaper, else a bundle's for the
-        direction the session sends, else the built-in one."""
-    @shaper.setter
-    def shaper(
-        self, shaper: _t.Shaper | ShapingBundle | InstalledShaper | None
-    ) -> None: ...
-    @property
-    def shaping_limits(self) -> _t.ShapingLimits:
-        """The session's shaping limits. Assigning replaces them, also
-        before a shaper is installed; what was spent stays spent. Invalid
-        ones raise `ValueError` and change nothing."""
-    @shaping_limits.setter
-    def shaping_limits(self, limits: _t.ShapingLimits) -> None: ...
-    def set_join_secret(self, psk: bytes) -> None:
-        """Supplies the deferred pre-shared key (`PipeAuth.deferred_psk`), of
-        at least 16 bytes, once. After establishment it derives the join keys
-        and releases the peer's held joins. `PipeError` of kind
-        `InvalidArgument`, or `JoinSecretSetError` or `NotNegotiatedError`."""
-    @property
-    def join_pending(self) -> bool:
-        """Whether the joins wait for the deferred pre-shared key."""
-    def declare_end_to_end(self) -> None:
-        """States that the host has proven pipe 0 end to end, for a session whose first
-        pipe is outside the secure carrier: the join keys are derived from then on."""
-    @property
-    def epoch(self) -> int | None:
-        """The session epoch new local joins use: it rises once this end switches to a
-        committed epoch. `None` outside a multipath session."""
-    @property
-    def weakest_record_mode(self) -> _t.RecordMode:
-        """The weakest record mode among the session's pipes."""
-    def export_keying_material(
-        self, label: str, *, context: bytes = b"", length: int = 32
-    ) -> bytes:
-        """Keying material from the innermost end-to-end handshake of the
-        bootstrap carrier, the same at both ends; a split bootstrap of two
-        connections gives the uplink's value followed by the downlink's,
-        `2 * length` bytes. `ExportError` without a value."""
-    @property
-    def session_binding(self) -> bytes | None:
-        """The 32 bytes that identify this session, the same at both ends, for
-        an application's authentication transcript; public, not a secret.
-        `None` before establishment and without multipath."""
-    @property
-    def liveness(self) -> _t.Liveness:
-        """The liveness settings in effect, defaults filled in. Assigning a
-        `Liveness` replaces them as a whole (a field left at its default is
-        the default) and rearms the timers; a pipe's own settings keep
-        winning. Invalid ones raise `ValueError` and change nothing.
-        Nothing is sent."""
-    @liveness.setter
-    def liveness(self, liveness: _t.Liveness) -> None: ...
-    def raise_incoming_streams(self, *, bidi: int = 0, uni: int = 0) -> None:
-        """Raises the streams the peer may have open and sends the credit. The
-        credit only grows: a value at or below the current one, 0 included,
-        leaves that type unchanged. A negative value or one above 2**60 raises
-        `ValueError` and changes nothing."""
-    @property
-    def shaping_budget(self) -> _t.ShapingBudget | None:
-        """The budget in force for the direction the session sends: the
-        configured one (`Config.shaping_budget`, a bundle's draw or the
-        budget of the last shaper assigned), the built-in one before any is
-        installed, or `None` while shaping is disabled."""
-    def shaping_meters(self) -> _t.ShapingMeters:
-        """The accounts of the budget in force by name, and the proved outbound
-        volume on the initial pipe. The window belongs to its first machine."""
-    def shaping_stats(self) -> _t.ShapingStats:
-        """Outbound shaping counters, including targets met by proved output without a cover write."""
     async def add_pipe(
         self, pipe: PipeIo, *, options: PipeOptions | None = None
     ) -> Pipe:
@@ -2570,21 +2587,12 @@ class Session:
         Cancelling before commit releases the carrier. An unsuccessful
         attempt reports its settled reason and retains any underlying pipe
         error as the exception's `__cause__`."""
-    def revalidate_pipes(self) -> None:
-        """Probes every live outbound pipe again, for example after a network change."""
-    def advance_epoch(self) -> None:
-        """Starts a session epoch exchange as soon as this end is stable: the session
-        secret, the join keys and the Session Locators advance. Never waits;
-        `EpochCommitted` and `EpochDeleted` report it. A session without multipath
-        raises `PipeError`."""
     def pipes(self) -> list[Pipe]:
         """The session's pipes."""
     def pipe(self, id: int) -> Pipe | None:
         """The pipe with this ID, `None` once the session retired it. Pipe 0
-        is the bootstrap pipe: after `Session.connect` of a carrier that
+        is the bootstrap pipe: after `Session.start` of a carrier that
         `establish` secured, `session.pipe(0)` is its handle."""
-    def pipe_stats(self) -> list[PipeStats]:
-        """A snapshot of every pipe, with cached connection statistics."""
     @property
     def zero_rtt(self) -> ZeroRtt | None:
         """For sessions from `QuicClient.connect`: what became of the 0-RTT data."""
@@ -2592,57 +2600,6 @@ class Session:
     def id(self) -> _t.SessionId:
         """The session's identifier in this process (unique while it runs,
         never reused): the one `Tracer` methods are given."""
-    @property
-    def role(self) -> Role:
-        """`Role.CLIENT` or `Role.SERVER`, negotiated when started as auto."""
-    @property
-    def rtt(self) -> float | None:
-        """Smoothed RTT in seconds, once sampled."""
-    @property
-    def protocol(self) -> str | None:
-        """The application protocol (carrier ALPN or `Config.protocols`)."""
-    @property
-    def is_plain_qmux_peer(self) -> bool:
-        """The peer speaks plain QMux without zmux extensions."""
-    @property
-    def is_established(self) -> bool:
-        """Whether establishment has completed."""
-    @property
-    def qmux_version(self) -> str:
-        """The QMux version in use: `"draft-02"`, the only one."""
-    @property
-    def tls(self) -> _t.TlsState | None:
-        """The TLS or QUIC handshake this process ran for the bootstrap
-        carrier; `None` where TLS ends outside the process or the carrier
-        has none."""
-    @property
-    def datagram_support(self) -> _t.Support:
-        """DATAGRAM support announced by each side (`Config.enable_datagrams`,
-        the peer's `max_datagram_frame_size`)."""
-    @property
-    def reset_stream_at_support(self) -> _t.Support:
-        """RESET_STREAM_AT support announced by each side."""
-    @property
-    def multipath(self) -> _t.Multipath:
-        """What became of multipath, `JOIN_SECURITY_UNAVAILABLE` included."""
-    @property
-    def pipe_ack_in_use(self) -> bool:
-        """Whether pipe acknowledgements are in use."""
-    @property
-    def resume_in_use(self) -> bool:
-        """Whether resume is in use."""
-    @property
-    def goaway(self) -> _t.GoAwayReceived | None:
-        """The watermarks of the latest GOAWAY received, or `None`."""
-    @property
-    def state(self) -> SessionState:
-        """The session's lifecycle state."""
-    @property
-    def early_data(self) -> EarlyDataState:
-        """What became of the early data: not sent, pending, accepted or rejected."""
-    def release_first_flight(self) -> None:
-        """Ends `Config(hold_first_flight=True)`: what is queued goes in one
-        carrier write, as far as one batch holds it. Never blocks."""
     async def __aenter__(self) -> Self: ...
     async def __aexit__(
         self,
@@ -2663,8 +2620,6 @@ class Listener:
     `ListenerClosedError`). `config` is the `Config` of its sessions,
     `listener_config` the `ListenerConfig`; each left out is the default."""
 
-    def _test_revision(self) -> _TestRevision:
-        """Subscribes to counter commits in the test-hooks build."""
     def __init__(
         self,
         *,
@@ -2690,7 +2645,7 @@ class Listener:
         zero_rtt: bool = False,
         plain_qmux_resumption: bool = False,
     ) -> tuple[str, int]:
-        """With `zero_rtt`, 0-RTT is accepted when `Config(carrier_early_data=True)`.
+        """With `zero_rtt`, 0-RTT is accepted when `config.security.early_data.carrier_early_data`.
         `plain_qmux_resumption` (needs `zero_rtt`, else ValueError) is the
         host's assertion that the TLS resumption context of these
         connections is shared with plain QMux peers alone: the carrier's
@@ -2755,20 +2710,24 @@ class Listener:
         slot and goes through the listener's admission, joins and
         resumptions too. Ownership transfers on entry. Returns once the session
         is queued or the join or lane attaches. Cancellation wins only before
-        commit. A committed result is delivered even if the task cancels before delivery.
+        commit: it then drops the carrier at once, so the peer sees the
+        connection end without a close. A committed result is delivered even if the task cancels before delivery.
         The session owns the carrier after handoff. A dispatched fallback owns
         its callback interval even when this awaiter is cancelled. A normal
         fallback return completes setup successfully. A callback exception,
         a stall, or an admission close raises `ConnectError`."""
     def drain(self, reason: bytes) -> None:
-        """Refuse subsequent bootstraps with these reason bytes."""
+        """Refuses new sessions after authentication and recognition. Dialers
+        receive `ConnectionRefusedError` with these bytes. Joins and
+        resumptions continue, and this call does not wait."""
     def undrain(self) -> None:
         """Accept new sessions again unless shutdown has begun."""
     async def shutdown(self, code: int = 0, reason: bytes = b"") -> None:
-        """Closes gracefully: new sessions are refused at once while joins
-        and resumptions of the live sessions are still taken; every session
-        is shut down with `code` and `reason`, and once they all ended the
-        listener closes. Cancelled (a timeout), it closes at once."""
+        """Starts an irreversible drain and closes `accept`. New and queued
+        sessions receive `ConnectionRefusedError` with `reason`. Accepted
+        sessions shut down with `code` and `reason` while joins and
+        resumptions remain available. The listener closes when they finish
+        or when this call is cancelled."""
     async def accept(self) -> Session:
         """The next established session; `ListenerClosedError` once closed."""
     def close(self) -> None:
@@ -2779,10 +2738,12 @@ class Listener:
         """The admission's verdicts on the carriers it labelled, per label."""
     def stats(self) -> ListenerStats:
         """What happened to the carriers handed to the listener: counts since it was made."""
+    @property
     def limits(self) -> ListenerLimits:
         """The limits in effect, an unset source prefix as its default
         (32 for IPv4, 64 for IPv6)."""
-    def set_limits(self, limits: ListenerLimits, /) -> None:
+    @limits.setter
+    def limits(self, limits: ListenerLimits) -> None:
         """Replaces the listener's limits; invalid ones raise
         `InvalidArgumentError` and change nothing. New carriers and the next
         decisions on held ones use them at once: lowered pending bounds
@@ -3005,9 +2966,6 @@ class SpliceHandoffs:
 @final
 class SpliceControl:
     """The ordered command channel of one controlled splice direction."""
-
-    def _test_datagram_drops(self) -> tuple[int, int]:
-        """Reads settled queue and limiter rejections in test builds."""
 
     @property
     def handoffs(self) -> SpliceHandoffs:
@@ -3303,7 +3261,8 @@ class Verifier(Protocol):
 
     def verify(
         self, input: _t.VerifyInput, /
-    ) -> _t.VerifyVerdict | Awaitable[_t.VerifyVerdict]: ...
+    ) -> _t.VerifyVerdict | Awaitable[_t.VerifyVerdict]:
+        """Judge the peer and return the required proof."""
 
 class Signer(Protocol):
     """Signs the transcript proof of a handshake once per handshake; it may live in an
@@ -3311,8 +3270,10 @@ class Signer(Protocol):
     `async` and returns a signature of the algorithm's length."""
 
     @property
-    def proof_key(self) -> tuple[int, bytes]: ...
-    def sign(self, message: bytes, /) -> bytes | Awaitable[bytes]: ...
+    def proof_key(self) -> tuple[int, bytes]:
+        """Algorithm identifier and public key for the proof."""
+    def sign(self, message: bytes, /) -> bytes | Awaitable[bytes]:
+        """Sign the transcript proof."""
 
 type AppDataSource = Callable[
     [int, _t.VerifyInput | None, _t.VerifyVerdict | None],
@@ -3326,7 +3287,8 @@ unauthenticated peer can trigger it, so it is light and without side effects."""
 
 class Gate(Protocol):
     """The server's host: who may establish. Each may be `async`, and raises
-    `VerifyRejectedError` (any other exception too) or `VerifyUnavailableError` to refuse.
+    `VerifyRejectedError` or `VerifyUnavailableError` to refuse; any other exception
+    refuses too, from `commit` as a failure of the host (`INTERNAL_ERROR`).
     `credential` chooses the server's credential by the Handle, the Profile and the
     local context; `commit` admits the client after message 3, and its result is the
     session's `admitted`. Raise `RefusalError` from `commit` to select an application
@@ -3339,7 +3301,8 @@ class Gate(Protocol):
 
     def resolve(
         self, handle: bytes, source: _Source, /
-    ) -> _t.Resolution | Awaitable[_t.Resolution]: ...
+    ) -> _t.Resolution | Awaitable[_t.Resolution]:
+        """Look up the pre-shared key and optional server key for this handle."""
     def credential(
         self,
         handle: bytes,
@@ -3348,10 +3311,12 @@ class Gate(Protocol):
         source: _Source,
         server_key_id: bytes,
         /,
-    ) -> tuple[int, bytes] | Awaitable[tuple[int, bytes] | None] | None: ...
+    ) -> tuple[int, bytes] | Awaitable[tuple[int, bytes] | None] | None:
+        """Select the credential for the requested profile and server key."""
     def commit(
         self, handle: bytes, peer: _t.Peer, source: _Source, /
-    ) -> Any | Awaitable[Any]: ...
+    ) -> Any | Awaitable[Any]:
+        """Admit the authenticated client and return the session admission value."""
 
 @final
 class PinVerifier:
@@ -3392,10 +3357,12 @@ class SigningKey:
 @final
 class SecureServer:
     """The server's side of Establish, for `ListenerConfig(secure_server=...)`. `shaper`, a
-    `ShapingBundle`, plans each handshake message (unset: the selected session's
-    `Config` supplies the plans). Their optional bytes pay under that configuration's
-    shaping budget, drawn once per session, and within its limits tightened by
-    `shaping_limits`.
+    `ShapingBundle`, plans each handshake message (unset: none is shaped). The optional
+    bytes of the handshake pay under `shaping_budget`, a `ShapingBudget` of the handshake's
+    own and apart from every session's (unset: the built-in lightweight budget, which
+    refuses no padding or pause a plan within `shaping_limits` asks for beyond what it
+    spends), and within the limits `shaping_limits` sets. A budget that `shaping_limits`
+    cannot hold raises `ValueError`.
     `accepted_profiles` (unset: 1 and 3; empty raises `ValueError`) is the only way to accept a
     Profile without a pre-shared key (4, 5). `client_verifier` verifies clients from
     message 3 (unset: only the gate's `commit` admits them); `local_context` is this
@@ -3405,11 +3372,23 @@ class SecureServer:
     `max_app_data` bounds the client's (`DEFAULT_MAX_APP_DATA` bytes; `None`: no bound
     beyond the message). `allow_record_mode(mode, peer)` decides a mode other than
     Sealed; it may be `async` and runs on the event loop of the listener's
-    creation, cancelled (refusing) at the handshake timeout. `static_key` is the default
-    server key; a Handle's `Resolution.static_key` overrides it, and without a
-    default a Profile that has no Handle (4, 5) cannot be accepted, and a Handle
-    whose resolution has no key is refused. An unknown or reserved Profile, a key of zeros, or `require_pq_auth`
-    without a verifier or with a pin of a static key alone raises `ValueError` here."""
+    creation, cancelled (refusing) at the handshake timeout. `static_key` is optional: the
+    default server key, which a Handle's `Resolution.static_key` overrides. It is
+    required only where a client has no Handle to resolve a key by, that is when
+    `accepted_profiles` lists 4 or 5; without a default, a Handle whose resolution has no
+    key is refused. An unknown or reserved Profile, a key of zeros, a missing `static_key`
+    with Profile 4 or 5 accepted, or `require_pq_auth` without a verifier or with a pin of
+    a static key alone raises `ValueError` here.
+
+    The Profiles 1 and 3 answer carries the parameters of the session the carrier
+    would start when `ListenerConfig(offer_config=...)` (else the listener's `Config`)
+    offers them and they fit in the message; otherwise, and in Profiles 4 and 5, they
+    follow once message 3 verified. Selection (`ListenerConfig(session_config=...)`)
+    and session start require a successful commit and a listener taking new sessions.
+    A client the gate refuses with a `RefusalError` while the parameters went out
+    is told so with that application close; every other refusal is silent, and a `commit`
+    that raises anything but a `VerifyRejectedError` or `VerifyUnavailableError` fails
+    the host's hook (`INTERNAL_ERROR`)."""
 
     def __new__(
         cls,
@@ -3420,6 +3399,7 @@ class SecureServer:
         allow_record_mode: Callable[[_t.RecordMode, _t.Peer], bool | Awaitable[bool]]
         | None = None,
         shaper: ShapingBundle | None = None,
+        shaping_budget: _t.ShapingBudget | None = None,
         shaping_limits: _t.ShapingLimits | None = None,
         client_verifier: Verifier | PinVerifier | None = None,
         local_context: Buffer = b"",
@@ -3447,11 +3427,12 @@ async def establish(
     signer: Signer | SigningKey | None = None,
     shaper: ShapingBundle | None = None,
     config: _t.Config | None = None,
+    shaping_budget: _t.ShapingBudget | None = None,
     shaping_limits: _t.ShapingLimits | None = None,
     reply_timeout: float | None = 10.0,
 ) -> tuple[PipeIo, _t.Peer]:
     """Runs the client's handshake on `pipe` and returns the carrier for
-    `Session.connect` and what it learned of the server. On a failure the
+    `Session.start` and what it learned of the server. On a failure the
     carrier is closed; nothing is retried. A server that ends or stays silent until
     `reply_timeout` (`None`: none) raises `NoReplyError`; a rejected server raises
     `CredentialsFailedError` (a `SecureCarrierError`, `kind == "credentials_failed"`; the
@@ -3473,17 +3454,19 @@ async def establish(
     `require_pq_auth` fails a server without post-quantum authentication; `signer`
     proves message 3 for a server whose verdict names its key. `shaper` plans the
     handshake messages (unset: `config` supplies the plans). Their optional bytes pay
-    under the session's budget (`None` for `config`: the built-in budget) and its
-    shaping limits tightened by `shaping_limits`. If supplied, `config` and the
+    under the session's budget (`None` for `config`: the built-in budget), or without a
+    `config` under `shaping_budget`, the handshake's own (unset: the built-in lightweight
+    budget; with `config` it raises `ValueError`), within the limits tightened by
+    `shaping_limits`. If supplied, `config` and the
     budget sampled for this handshake travel with the returned carrier. Omit `config`
-    in `Session.connect` or pass the same object. The handshake's receipts move into
+    in `Session.start` or pass the same object. The handshake's receipts move into
     that session's accounts. Its hooks run on
     the event loop running when it is called (`NoRunningLoopError` without one)."""
 
 @final
 class InstalledShaper:
-    """The shaper in force on a session's outbound pipes, as `Session.shaper`
-    reads it: opaque, and assignable to the `Session.shaper` of another
+    """The shaper in force on a session's outbound pipes, as `Session.shaping.shaper`
+    reads it: opaque, and assignable to the `Session.shaping.shaper` of another
     session. It keeps its budget: the one given with it, else a bundle's
     budget for the direction the receiving session sends, else the built-in
     one."""
@@ -3514,3 +3497,10 @@ class ShapingBundle:
         a server down; the built-in one for a direction without one), or
         `None` for `Role.AUTO`. Its accounts and charges are in the order the
         bundle's machines name them by."""
+
+def set_datagram_source_generation(
+    pipe: Pipe, generation: int, *, native: bool
+) -> None:
+    """Installs a strictly newer source for outgoing datagram evidence and
+    clears the path's loss and timing observations. Select the native
+    channel with `native=True`, or record-carried datagrams with `False`."""

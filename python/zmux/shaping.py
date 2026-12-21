@@ -2,7 +2,7 @@
 and charges, as in the configuration format. A shaper is
 given to `Config` (`shaping`, `shaping_by_variant`, `shaping_bundle`,
 `shaping_limits`, `shaping_budget`, `handshake_shaper`, all data) or assigned to
-`Session.shaper`."""
+`Session.shaping.shaper`."""
 
 from __future__ import annotations
 

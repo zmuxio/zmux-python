@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::PyBytes;
-use zmux::{Chunk, WeakChunk};
+use zmux::{Chunk, adapter::WeakChunk};
 
 use super::lock;
 
@@ -18,7 +18,7 @@ struct Owner {
     capacity: usize,
 }
 
-impl zmux::ChunkOwner for Owner {
+impl zmux::adapter::ChunkOwner for Owner {
     fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }

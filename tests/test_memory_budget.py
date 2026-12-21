@@ -1,5 +1,6 @@
 """Ownership at the Python and native write boundary."""
 
+import native_hooks
 import asyncio
 import gc
 import secrets
@@ -14,6 +15,7 @@ from support import (
     QUIET_LIVENESS,
     TEST_HOOKS,
     manual_clock,
+    quiesce,
     start_pending,
     tcp_pair,
     until,
@@ -38,8 +40,8 @@ async def test_funded_fifo_and_refusal() -> None:
     budget = zmux.MemoryBudget(None)
     cfg = zmux.Config(
         memory_budget=budget,
-        clock_domain=manual_clock().domain,
-        liveness=QUIET_LIVENESS,
+        runtime=zmux.RuntimeConfig(clock_domain=manual_clock().domain),
+        scheduling=zmux.Scheduling(liveness=QUIET_LIVENESS),
     )
     async with tcp_pair(cfg) as (client, peer, _):
         _, writer = await client.open_stream_pair(high_water=1)
@@ -79,8 +81,8 @@ async def test_abort_before_drain_returns_every_ticket() -> None:
     budget = zmux.MemoryBudget(None)
     cfg = zmux.Config(
         memory_budget=budget,
-        clock_domain=manual_clock().domain,
-        liveness=QUIET_LIVENESS,
+        runtime=zmux.RuntimeConfig(clock_domain=manual_clock().domain),
+        scheduling=zmux.Scheduling(liveness=QUIET_LIVENESS),
     )
     async with tcp_pair(cfg) as (client, _, _):
         _, writer = await client.open_stream_pair()
@@ -98,7 +100,9 @@ async def test_abort_before_drain_returns_every_ticket() -> None:
 async def test_prefix_does_not_traverse_the_tail(vectored: bool) -> None:
     clock = manual_clock()
     cfg = zmux.Config(
-        clock_domain=clock.domain, liveness=QUIET_LIVENESS, send_buffer=16384
+        runtime=zmux.RuntimeConfig(clock_domain=clock.domain),
+        scheduling=zmux.Scheduling(liveness=QUIET_LIVENESS),
+        windows=zmux.Windows(send_buffer=16384),
     )
     async with tcp_pair(cfg) as (client, peer, _):
         send, _ = await client.open_bi()
@@ -110,7 +114,11 @@ async def test_prefix_does_not_traverse_the_tail(vectored: bool) -> None:
             visited.append(1)
             yield source
 
-        n = await send.writev(buffers()) if vectored else send.try_writev(buffers())
+        n = (
+            await send.write_vectored(buffers())
+            if vectored
+            else send.try_write_vectored(buffers())
+        )
         assert 0 < n < len(source)
         assert not visited
         source.clear()
@@ -231,7 +239,9 @@ async def test_cancelled_drain_keeps_one_ordered_handoff() -> None:
 async def test_immutable_vector_is_lazy_and_releases_the_root() -> None:
     clock = manual_clock()
     cfg = zmux.Config(
-        clock_domain=clock.domain, liveness=QUIET_LIVENESS, send_buffer=16384
+        runtime=zmux.RuntimeConfig(clock_domain=clock.domain),
+        scheduling=zmux.Scheduling(liveness=QUIET_LIVENESS),
+        windows=zmux.Windows(send_buffer=16384),
     )
     async with tcp_pair(cfg, cfg) as (client, peer, _):
         send, _ = await client.open_bi()
@@ -246,7 +256,7 @@ async def test_immutable_vector_is_lazy_and_releases_the_root() -> None:
             yield source
 
         before = zmux._zmux._native_peak_bytes(reset=True)
-        n = send.try_writev(buffers())
+        n = send.try_write_vectored(buffers())
         growth = zmux._zmux._native_peak_bytes() - before
         assert 0 < n < len(source)
         assert not visited
@@ -262,7 +272,7 @@ async def test_one_shot_vector_replays_only_the_blocked_head() -> None:
     calls: list[bytes] = []
 
     class Sender:
-        def try_writev(self, parts: Iterator[bytes]) -> int:
+        def try_write_vectored(self, parts: Iterator[bytes]) -> int:
             calls.append(next(parts))
             return 1 if ready else 0
 
@@ -306,9 +316,9 @@ async def test_handoff_failure_discards_tail() -> None:
 
 async def test_datagram_grant_precedes_mutable_copy() -> None:
     cfg = zmux.Config(
-        clock_domain=manual_clock().domain,
-        liveness=QUIET_LIVENESS,
         enable_datagrams=True,
+        runtime=zmux.RuntimeConfig(clock_domain=manual_clock().domain),
+        scheduling=zmux.Scheduling(liveness=QUIET_LIVENESS),
     )
     async with tcp_pair(cfg, cfg) as (client, peer, _):
         send, _ = await client.open_bi()
@@ -317,17 +327,17 @@ async def test_datagram_grant_precedes_mutable_copy() -> None:
         oversized = bytearray(16 << 20)
         before = zmux._zmux._native_peak_bytes(reset=True)
         with pytest.raises(zmux.DatagramError) as failure:
-            send.send_datagram(oversized, context=64)
+            send.try_send_datagram(oversized, context=64)
         assert failure.value.kind == "TooLarge"
         assert zmux._zmux._native_peak_bytes() - before < len(oversized)
         oversized.clear()
         source = bytearray(b"abcdef")
-        send.send_datagram(source, context=63)
+        send.try_send_datagram(source, context=63)
         source[:] = b"reused"
-        assert await recv.read_datagram() == zmux.StreamDatagram(63, b"abcdef")
-        send.send_datagram(memoryview(source)[::2], context=64)
+        assert await recv.receive_datagram() == zmux.StreamDatagram(63, b"abcdef")
+        send.try_send_datagram(memoryview(source)[::2], context=64)
         source.clear()
-        assert await recv.read_datagram() == zmux.StreamDatagram(64, b"rue")
+        assert await recv.receive_datagram() == zmux.StreamDatagram(64, b"rue")
 
 
 @pytest.mark.parametrize("mutable", [False, True])
@@ -337,10 +347,10 @@ async def test_divisible_write_exceeds_unsent_room(mutable: bool) -> None:
     # to drain these writes. Keep the native clock running for the transfer.
     cfg = zmux.Config(
         memory_budget=budget,
-        liveness=QUIET_LIVENESS,
-        send_buffer=16384,
+        scheduling=zmux.Scheduling(liveness=QUIET_LIVENESS),
+        windows=zmux.Windows(send_buffer=16384),
     )
-    async with tcp_pair(cfg, cfg) as (client, peer, _):
+    async with tcp_pair(cfg, cfg.replace(memory_budget=None)) as (client, peer, _):
         send, _ = await client.open_bi()
         await send.flush()
         _, recv = await peer.accept_bi()
@@ -358,11 +368,13 @@ async def test_divisible_write_exceeds_unsent_room(mutable: bool) -> None:
 async def test_cancelled_owner_applies_pending_reset_before_waking_waiter() -> None:
     clock = manual_clock()
     cfg = zmux.Config(
-        clock_domain=clock.domain,
-        liveness=QUIET_LIVENESS,
-        initial_stream_receive_window=4096,
-        max_stream_receive_window=4096,
-        send_buffer=16384,
+        runtime=zmux.RuntimeConfig(clock_domain=clock.domain),
+        scheduling=zmux.Scheduling(liveness=QUIET_LIVENESS),
+        windows=zmux.Windows(
+            initial_stream_receive_window=4096,
+            max_stream_receive_window=4096,
+            send_buffer=16384,
+        ),
     )
     async with tcp_pair(cfg, cfg) as (client, peer, _):
         send, _ = await client.open_bi()
@@ -370,7 +382,7 @@ async def test_cancelled_owner_applies_pending_reset_before_waking_waiter() -> N
         _, recv = await peer.accept_bi()
         owner = await start_pending(lambda: send.write(bytes(65536)))
         try:
-            waiter = await start_pending(send.writable)
+            waiter = await start_pending(send.wait_writable)
             try:
                 with pytest.raises(zmux.StreamBusyError):
                     send.try_write(b"later")
@@ -395,18 +407,20 @@ async def test_writer_hands_off_the_only_snapshot() -> None:
     length = 4 << 20
     clock = manual_clock()
     cfg = zmux.Config(
-        clock_domain=clock.domain,
-        liveness=QUIET_LIVENESS,
-        send_buffer=2 * length,
-        initial_stream_receive_window=4096,
-        max_stream_receive_window=4096,
+        runtime=zmux.RuntimeConfig(clock_domain=clock.domain),
+        scheduling=zmux.Scheduling(liveness=QUIET_LIVENESS),
+        windows=zmux.Windows(
+            send_buffer=2 * length,
+            initial_stream_receive_window=4096,
+            max_stream_receive_window=4096,
+        ),
     )
     async with tcp_pair(cfg, cfg) as (client, peer, _):
         _, writer = await client.open_stream_pair(high_water=0)
         await writer.flush()
         _, peer_recv = await peer.accept_bi()
         data = bytearray(b"xy") * length
-        adopted, copied = client._test_write_bytes()
+        adopted, copied = native_hooks.session(client)._test_write_bytes()
         before = zmux._zmux._native_peak_bytes(reset=True)
         writer.write(memoryview(data)[::2])
         data.clear()
@@ -415,7 +429,10 @@ async def test_writer_hands_off_the_only_snapshot() -> None:
         peak = zmux._zmux._native_peak_bytes() - before
         # A copy of the queued root on handoff would need two full payloads.
         assert length <= peak < 2 * length
-        assert client._test_write_bytes() == (adopted + length, copied)
+        assert native_hooks.session(client)._test_write_bytes() == (
+            adopted + length,
+            copied,
+        )
         assert client.stats().memory.asyncio_committed == 0
         assert await peer_recv.read_exact(32) == b"x" * 32
         writer.abort(7)
@@ -432,9 +449,9 @@ async def test_writer_hands_off_the_only_snapshot() -> None:
 
 async def test_strided_datagrams_and_options_use_the_grant() -> None:
     cfg = zmux.Config(
-        clock_domain=manual_clock().domain,
-        liveness=QUIET_LIVENESS,
         enable_datagrams=True,
+        runtime=zmux.RuntimeConfig(clock_domain=manual_clock().domain),
+        scheduling=zmux.Scheduling(liveness=QUIET_LIVENESS),
     )
     options = zmux.DatagramSendOptions(copies="single")
     async with tcp_pair(cfg, cfg) as (client, peer, _):
@@ -442,24 +459,27 @@ async def test_strided_datagrams_and_options_use_the_grant() -> None:
         await send.flush()
         _, recv = await peer.accept_bi()
         source = bytearray(b"abcdef")
-        client.send_datagram_with(memoryview(source)[::2], options=options)
+        client.try_send_datagram(memoryview(source)[::2], options=options)
         source[:] = b"123456"
-        assert await peer.read_datagram() == b"ace"
+        assert await peer.receive_datagram() == b"ace"
         await client.send_datagram_wait(memoryview(source)[::-2])
-        assert await peer.read_datagram() == b"642"
-        send.send_datagram_with(memoryview(source)[::2], options=options, context=64)
+        assert await peer.receive_datagram() == b"642"
+        send.try_send_datagram(memoryview(source)[::2], options=options, context=64)
         source.clear()
-        assert await recv.read_datagram() == zmux.StreamDatagram(64, b"135")
+        assert await recv.receive_datagram() == zmux.StreamDatagram(64, b"135")
         oversized = bytearray(16 << 20)
         before = zmux._zmux._native_peak_bytes(reset=True)
         with pytest.raises(zmux.DatagramError) as error:
-            client.send_datagram_with(oversized, options=options)
+            client.try_send_datagram(oversized, options=options)
         assert error.value.kind == "TooLarge"
         assert zmux._zmux._native_peak_bytes() - before < len(oversized)
 
 
 async def test_strided_stream_prefix_copy() -> None:
-    cfg = zmux.Config(liveness=QUIET_LIVENESS, send_buffer=16384)
+    cfg = zmux.Config(
+        scheduling=zmux.Scheduling(liveness=QUIET_LIVENESS),
+        windows=zmux.Windows(send_buffer=16384),
+    )
     async with tcp_pair(cfg, cfg) as (client, peer, _):
         send, _ = await client.open_bi()
         data = bytearray(b"xyz") * 65536
@@ -472,20 +492,23 @@ async def test_strided_stream_prefix_copy() -> None:
 
 @pytest.mark.skipif(not TEST_HOOKS, reason="requires native write accounting")
 async def test_shared_bytes_and_readonly_mutable_views() -> None:
-    cfg = zmux.Config(liveness=QUIET_LIVENESS)
+    cfg = zmux.Config(scheduling=zmux.Scheduling(liveness=QUIET_LIVENESS))
     async with tcp_pair(cfg, cfg) as (client, peer, _):
         send, _ = await client.open_bi()
         await send.flush()
         _, recv = await peer.accept_bi()
         immutable = bytes(range(256)) * 64
-        adopted, copied = client._test_write_bytes()
+        adopted, copied = native_hooks.session(client)._test_write_bytes()
         await send.write(immutable)
-        assert client._test_write_bytes() == (adopted + len(immutable), copied)
+        assert native_hooks.session(client)._test_write_bytes() == (
+            adopted + len(immutable),
+            copied,
+        )
         assert await recv.read_exact(len(immutable)) == immutable
         source = bytearray(immutable)
         await send.write(memoryview(source).toreadonly())
         source[:] = bytes(len(immutable))
-        assert client._test_write_bytes() == (
+        assert native_hooks.session(client)._test_write_bytes() == (
             adopted + len(immutable),
             copied + len(immutable),
         )
@@ -497,9 +520,9 @@ async def test_shared_bytes_and_readonly_mutable_views() -> None:
 async def test_local_send_slot_refuses_one_byte_short() -> None:
     budget = zmux.MemoryBudget(None)
     cfg = zmux.Config(
-        clock_domain=manual_clock().domain,
-        liveness=QUIET_LIVENESS,
         memory_budget=budget,
+        runtime=zmux.RuntimeConfig(clock_domain=manual_clock().domain),
+        scheduling=zmux.Scheduling(liveness=QUIET_LIVENESS),
     )
     async with tcp_pair(cfg) as (client, peer, _):
         base = budget.snapshot().metadata_reserve
@@ -508,8 +531,7 @@ async def test_local_send_slot_refuses_one_byte_short() -> None:
         # Let handshake and carrier work retire before fixing the limit.
         await first.flush()
         remote = await peer.accept_uni()
-        await peer.wait_quiescent()
-        await client.wait_quiescent()
+        await quiesce(client, peer)
         used = budget.used()
         assert slot > 0
         budget.set_limit(used + slot - 1)
@@ -530,25 +552,27 @@ async def test_broadcast_charges_one_live_bytes_object_once() -> None:
     count, size = 1000, 1 << 20
     budget = zmux.MemoryBudget(None)
     cfg = zmux.Config(
-        clock_domain=clock.domain,
-        liveness=QUIET_LIVENESS,
         memory_budget=budget,
         enable_datagrams=True,
         max_incoming_streams=0,
         max_incoming_uni_streams=0,
-        initial_connection_receive_window=16 << 10,
-        send_buffer=count * size,
+        runtime=zmux.RuntimeConfig(clock_domain=clock.domain),
+        scheduling=zmux.Scheduling(liveness=QUIET_LIVENESS),
+        windows=zmux.Windows(
+            initial_connection_receive_window=16 << 10, send_buffer=count * size
+        ),
     )
     receiver = zmux.Config(
-        clock_domain=clock.domain,
-        liveness=QUIET_LIVENESS,
         memory_budget=zmux.MemoryBudget(None),
         enable_datagrams=True,
         max_incoming_uni_streams=count,
-        initial_stream_receive_window=4096,
-        max_stream_receive_window=4096,
+        runtime=zmux.RuntimeConfig(clock_domain=clock.domain),
+        scheduling=zmux.Scheduling(liveness=QUIET_LIVENESS),
+        windows=zmux.Windows(
+            initial_stream_receive_window=4096, max_stream_receive_window=4096
+        ),
     )
-    async with tcp_pair(cfg, receiver) as (client, peer, _):
+    async with tcp_pair(cfg, receiver.replace(memory_budget=None)) as (client, peer, _):
         streams = []
         remotes = []
         slot = 0
@@ -562,8 +586,7 @@ async def test_broadcast_charges_one_live_bytes_object_once() -> None:
             await stream.flush()
             streams.append(stream)
             remotes.append(await peer.accept_uni())
-        await client.wait_quiescent()
-        await peer.wait_quiescent()
+        await quiesce(client, peer)
         original = bytes(range(256)) * (size // 256)
         independent = memoryview(original).tobytes()
         assert original == independent and original is not independent
@@ -574,9 +597,9 @@ async def test_broadcast_charges_one_live_bytes_object_once() -> None:
         slots = slot * count
         assert before.metadata_reserve >= slots
         fixed = before.committed - slots
-        first = streams[0]._test_reserve_chunk(original)
+        first = native_hooks.send(streams[0])._test_reserve_chunk(original)
         one = budget.used()
-        alias = streams[1]._test_reserve_chunk(original)
+        alias = native_hooks.send(streams[1])._test_reserve_chunk(original)
         directory = budget.used() - one
         root = sys.getsizeof(original)
         owner = one - before.committed - directory - root
@@ -587,13 +610,13 @@ async def test_broadcast_charges_one_live_bytes_object_once() -> None:
         try:
             # Measure the core tickets directly. A real StreamPairWriter
             # also reserves its own task, queue and cancellation metadata.
-            adopted, copied = client._test_write_bytes()
-            grants = [streams[0]._test_reserve_chunk(original)]
+            adopted, copied = native_hooks.session(client)._test_write_bytes()
+            grants = [native_hooks.send(streams[0])._test_reserve_chunk(original)]
             with pytest.raises(zmux.MemoryBudgetError):
-                streams[1]._test_reserve_chunk(independent)
+                native_hooks.send(streams[1])._test_reserve_chunk(independent)
             for index, send in enumerate(streams[1:]):
                 data = original if index % 2 == 0 else memoryview(original)
-                grants.append(send._test_reserve_chunk(data))
+                grants.append(native_hooks.send(send)._test_reserve_chunk(data))
             peak = budget.snapshot()
             check_cut(peak)
             metadata = peak.metadata_reserve - before.metadata_reserve
@@ -615,7 +638,10 @@ async def test_broadcast_charges_one_live_bytes_object_once() -> None:
             after = budget.snapshot()
             assert after.committed <= peak.committed
             assert after.asyncio_committed == after.asyncio_queued == 0
-            assert client._test_write_bytes() == (adopted + count * size, copied)
+            assert native_hooks.session(client)._test_write_bytes() == (
+                adopted + count * size,
+                copied,
+            )
             # Discard the blocked suffixes before closing the carriers.
             # The peer must actually observe the resets before the manual
             # clock can skip over linger, even with concurrent driver work.
@@ -625,8 +651,7 @@ async def test_broadcast_charges_one_live_bytes_object_once() -> None:
             for remote in remotes:
                 with pytest.raises(zmux.StreamResetError):
                     await remote.read_to_end()
-            await client.wait_quiescent()
-            await peer.wait_quiescent()
+            await quiesce(client, peer)
         finally:
             budget.set_limit(None)
             client.abort(0)
@@ -641,14 +666,16 @@ async def test_datagram_grants_reuse_queued_stream_root() -> None:
     budget = zmux.MemoryBudget(None)
     size = 1 << 20
     cfg = zmux.Config(
-        liveness=QUIET_LIVENESS,
         memory_budget=budget,
         enable_datagrams=True,
-        send_buffer=2 * size,
-        initial_stream_receive_window=4096,
-        max_stream_receive_window=4096,
+        scheduling=zmux.Scheduling(liveness=QUIET_LIVENESS),
+        windows=zmux.Windows(
+            send_buffer=2 * size,
+            initial_stream_receive_window=4096,
+            max_stream_receive_window=4096,
+        ),
     )
-    async with tcp_pair(cfg, cfg) as (client, peer, _):
+    async with tcp_pair(cfg, cfg.replace(memory_budget=None)) as (client, peer, _):
         send, _ = await client.open_bi()
         await send.write(b".")
         await send.flush()
@@ -657,23 +684,23 @@ async def test_datagram_grants_reuse_queued_stream_root() -> None:
         view = memoryview(original)[101:140]
         other = memoryview(original).tobytes()
         options = zmux.DatagramSendOptions(copies="single")
-        await client.wait_quiescent()
-        await peer.wait_quiescent()
+        await quiesce(client, peer)
         budget.set_limit(budget.used() + size + size // 2)
         try:
             writer = zmux.StreamPairWriter(send, high_water=0)
             writer.write(original)
             # The root is only in the asyncio queue at admission.
-            client.send_datagram_with(view, options=options)
+            client.try_send_datagram(view, options=options)
             await writer.drain()
-            assert await peer.read_datagram() == view
+            assert await peer.receive_datagram() == view
             # Remaining views now share the core's unsent root.
-            send.send_datagram_with(view, context=64, options=options)
-            assert await recv.read_datagram() == zmux.StreamDatagram(64, bytes(view))
+            send.try_send_datagram(view, context=64, options=options)
+            assert await recv.receive_datagram() == zmux.StreamDatagram(64, bytes(view))
             await client.send_datagram_wait(view)
-            assert await peer.read_datagram() == view
-            with pytest.raises(zmux.MemoryBudgetError):
-                client.send_datagram(memoryview(other)[101:140])
+            assert await peer.receive_datagram() == view
+            # The unrelated root is too large. Rust can fund just its compact slice.
+            client.try_send_datagram(memoryview(other)[101:140])
+            assert await peer.receive_datagram() == view
             writer.abort(7)
             await writer.wait_closed()
         finally:
@@ -684,24 +711,29 @@ async def test_add_pipe_preserves_pending_root_and_releases_last_view() -> None:
     clock = manual_clock()
     budget = zmux.MemoryBudget(None)
     cfg = zmux.Config(
-        clock_domain=clock.domain,
-        liveness=QUIET_LIVENESS,
         memory_budget=budget,
-        session_policy=zmux.SessionPolicy(
-            limits=zmux.CapacityLimits(steady_attachments=4)
-        ),
-        pipe_auth=zmux.PipeAuth.psk(secrets.token_bytes(32)).with_end_to_end(),
         enable_datagrams=True,
-        initial_stream_receive_window=4096,
-        max_stream_receive_window=4096,
+        runtime=zmux.RuntimeConfig(clock_domain=clock.domain),
+        scheduling=zmux.Scheduling(liveness=QUIET_LIVENESS),
+        multipath=zmux.MultipathConfig(
+            steady_attachments=4,
+            pipe_auth=zmux.PipeAuth(psk=secrets.token_bytes(32), end_to_end=True),
+        ),
+        windows=zmux.Windows(
+            initial_stream_receive_window=4096, max_stream_receive_window=4096
+        ),
     )
-    async with tcp_pair(cfg, cfg) as (client, peer, listener):
+    async with tcp_pair(cfg, cfg.replace(memory_budget=None)) as (
+        client,
+        peer,
+        listener,
+    ):
         send = await client.open_uni()
         await send.flush()
         recv = await peer.accept_uni()
         root = bytes(range(256)) * 4096
-        adopted, copied = client._test_write_bytes()
-        grant = send._test_reserve_chunk(root)
+        adopted, copied = native_hooks.session(client)._test_write_bytes()
+        grant = native_hooks.send(send)._test_reserve_chunk(root)
         try:
             outgoing, incoming = zmux._zmux._footprint_pair()
             async with asyncio.TaskGroup() as tasks:
@@ -710,18 +742,18 @@ async def test_add_pipe_preserves_pending_root_and_releases_last_view() -> None:
                     outgoing,
                     options=zmux.PipeOptions(send_standby=True, receive_standby=True),
                 )
-                await pipe.joined()
+                await pipe.wait_joined()
             assert pipe.session is client and pipe.id != 0
             assert budget.snapshot().asyncio_committed == sys.getsizeof(root)
             # A second root cannot fit. The new attachment must still see
             # the session's existing payment for both streams and packets.
             budget.set_limit(budget.used() + len(root) // 2)
             view = memoryview(root)[16:48]
-            client.send_datagram(view)
-            assert await peer.read_datagram() == view
+            client.try_send_datagram(view)
+            assert await peer.receive_datagram() == view
             assert grant.commit() == len(root)
             assert send.try_write(view) == len(view)
-            assert client._test_write_bytes() == (
+            assert native_hooks.session(client)._test_write_bytes() == (
                 adopted + len(root) + len(view),
                 copied,
             )
@@ -742,11 +774,13 @@ async def test_add_pipe_preserves_pending_root_and_releases_last_view() -> None:
 async def test_atomic_copy_prefix_matches_quote(vector: bool) -> None:
     clock = manual_clock()
     cfg = zmux.Config(
-        clock_domain=clock.domain,
-        liveness=QUIET_LIVENESS,
-        send_buffer=16384,
-        initial_stream_receive_window=4096,
-        max_stream_receive_window=4096,
+        runtime=zmux.RuntimeConfig(clock_domain=clock.domain),
+        scheduling=zmux.Scheduling(liveness=QUIET_LIVENESS),
+        windows=zmux.Windows(
+            send_buffer=16384,
+            initial_stream_receive_window=4096,
+            max_stream_receive_window=4096,
+        ),
     )
     async with tcp_pair(cfg, cfg) as (client, peer, _):
         send = await client.open_uni()
@@ -754,15 +788,15 @@ async def test_atomic_copy_prefix_matches_quote(vector: bool) -> None:
         recv = await peer.accept_uni()
         # Consuming the preamble restores its credit asynchronously.
         # Fill the entire payload window and wait for that restoration.
-        padding = bytes(cfg.initial_stream_receive_window)
+        padding = bytes(cfg.windows.initial_stream_receive_window)
         await send.write(padding)
         await until(client, lambda: send.stats().send_buffered == 0)
-        await client.wait_quiescent()
-        fill = bytes((await send.writable()) - 6)
+        await native_hooks.session(client).wait_quiescent()
+        fill = bytes((await send.wait_writable()) - 6)
         await send.write(fill)
-        assert await send.writable() == 6
+        assert await send.wait_writable() == 6
         data = memoryview(bytearray(range(20)))[::2]
-        accepted = send.try_writev([data]) if vector else send.try_write(data)
+        accepted = send.try_write_vectored([data]) if vector else send.try_write(data)
         assert accepted == 6
         assert send.try_write(data) == 0
         assert (
@@ -777,24 +811,23 @@ async def test_shared_head_can_progress_without_copy_room() -> None:
     clock = manual_clock()
     budget = zmux.MemoryBudget(None)
     cfg = zmux.Config(
-        clock_domain=clock.domain,
-        liveness=QUIET_LIVENESS,
         memory_budget=budget,
-        send_buffer=16384,
+        runtime=zmux.RuntimeConfig(clock_domain=clock.domain),
+        scheduling=zmux.Scheduling(liveness=QUIET_LIVENESS),
+        windows=zmux.Windows(send_buffer=16384),
     )
-    async with tcp_pair(cfg, cfg) as (client, peer, _):
+    async with tcp_pair(cfg, cfg.replace(memory_budget=None)) as (client, peer, _):
         send = await client.open_uni()
         await send.flush()
         recv = await peer.accept_uni()
-        await client.wait_quiescent()
-        await peer.wait_quiescent()
+        await quiesce(client, peer)
         root = bytes(range(256)) * 32
-        held = send._test_reserve_chunk(root)
+        held = native_hooks.send(send)._test_reserve_chunk(root)
         head = memoryview(root)[5:15]
         budget.set_limit(budget.used())
         try:
             assert send.try_write(bytearray(1)) == 0
-            waiter = await start_pending(send.writable)
+            waiter = await start_pending(send.wait_writable)
             try:
                 await send._wait_write_input(head)
                 assert not waiter.done()

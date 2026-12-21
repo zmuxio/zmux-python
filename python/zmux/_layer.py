@@ -17,9 +17,17 @@ class LayerWriter(Protocol):
     """The writing half a layer returns: an `asyncio.StreamWriter`, or any
     object with these methods."""
 
-    def write(self, data: bytes) -> None: ...
-    async def drain(self) -> None: ...
-    def close(self) -> None: ...
+    def write(self, data: bytes) -> None:
+        """Buffer bytes for the layer."""
+        ...
+
+    async def drain(self) -> None:
+        """Wait for write pressure to subside."""
+        ...
+
+    def close(self) -> None:
+        """Start closing the layer."""
+        ...
 
 
 Layer = Callable[

@@ -436,7 +436,9 @@ async def _writev(send: SendStream, buffers: Iterable[Any]) -> int:
         return 0
     # On zero progress only this item was visited. Replay it on retry,
     # even for one-shot iterators.
-    return await _write_ready(send, first, lambda: send.try_writev(chain((first,), it)))
+    return await _write_ready(
+        send, first, lambda: send.try_write_vectored(chain((first,), it))
+    )
 
 
 async def _write_ready(send: SendStream, head: Any, write: Callable[[], int]) -> int:

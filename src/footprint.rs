@@ -70,7 +70,7 @@ pub(crate) fn native_large_blocks() -> usize {
 #[pyo3::pyfunction]
 #[pyo3(name = "_native_pool_bytes")]
 pub(crate) fn native_pool_bytes() -> usize {
-    zmux::test_hooks::read_pool_idle_bytes()
+    zmux::__private::test_hooks::read_pool_idle_bytes()
 }
 
 /// Both endpoints of the same in-memory carrier as the Rust standby row.

@@ -32,10 +32,10 @@ async def test_bound_join_with_go_over_http2_tls() -> None:
             assert ready[0] == b"READY"
             port = int(ready[1].rsplit(b":", 1)[1])
             cfg = zmux.Config(
-                session_policy=zmux.SessionPolicy(
-                    limits=zmux.CapacityLimits(steady_attachments=4)
-                ),
-                pipe_auth=zmux.PipeAuth.psk(b"\x07" * 32).with_end_to_end(),
+                multipath=zmux.MultipathConfig(
+                    steady_attachments=4,
+                    pipe_auth=zmux.PipeAuth(psk=b"\x07" * 32, end_to_end=True),
+                )
             )
             conn = await zmux.Http2Connection.dial(
                 "127.0.0.1",
@@ -43,12 +43,14 @@ async def test_bound_join_with_go_over_http2_tls() -> None:
                 tls=zmux.TlsConfig(verify=False),
                 server_name="localhost",
             )
-            async with await zmux.Session.connect(
-                await conn.open_pipe(), config=cfg
+            async with await zmux.Session.start(
+                await conn.open_pipe(zmux.OpenRequest()),
+                role=zmux.Role.CLIENT,
+                config=cfg,
             ) as c:
                 assert await ping(c) == b"ping"
                 pipe = await c.add_pipe(
-                    await conn.open_pipe(),
+                    await conn.open_pipe(zmux.OpenRequest()),
                     options=zmux.PipeOptions(record_mode=zmux.RecordMode.BOUND),
                 )
                 stats = pipe.stats()

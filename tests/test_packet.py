@@ -83,7 +83,7 @@ async def test_fallback_to_capsules() -> None:
     # for DatagramOnly.
     async with pair(DGRAM, DGRAM) as (c, s, _l):
         send, recv = await c.open_bi()
-        limit = send.max_datagram_size()
+        limit = send.max_datagram_payload()
         assert limit is not None
         a = PacketStream(send, recv)
         big = b"z" * (limit + 1)
@@ -216,7 +216,7 @@ async def test_splice_counts_a_datagram_too_large_for_the_downstream() -> None:
     ):
         send_out, recv_out = await relay_out.open_bi()
         await send_out.flush()
-        down = send_out.max_datagram_size(0)
+        down = send_out.max_datagram_payload(0)
         assert down is not None
 
         async def relay() -> zmux.helpers.SpliceResult:
@@ -227,8 +227,8 @@ async def test_splice_counts_a_datagram_too_large_for_the_downstream() -> None:
         (send, _recv), up = await upstream_stream(c)
         assert down < up
         q = await accept_relayed(server)
-        send.send_datagram(b"s" * down, 0)
-        send.send_datagram(b"L" * (down + 1), 0)
+        send.try_send_datagram(b"s" * down, context=0)
+        send.try_send_datagram(b"L" * (down + 1), context=0)
         assert await asyncio.wait_for(q.recv(), 5) == Packet(0, b"s" * down)
         await send.finish()
         assert await asyncio.wait_for(q.recv(), 5) is None
@@ -258,7 +258,7 @@ async def relayed(
     ID 0 there."""
     send, recv = await downstream.open_bi()
     await send.flush()
-    down = send.max_datagram_size(0)
+    down = send.max_datagram_payload(0)
     assert down is not None
 
     async def relay() -> zmux.helpers.SpliceResult:
@@ -286,7 +286,7 @@ async def upstream_stream(c: zmux.Session) -> tuple[zmux.BiStream, int]:
     stream = await c.open_bi()
     await stream.send.flush()
     assert stream.send.id == 0
-    up = stream.send.max_datagram_size(0)
+    up = stream.send.max_datagram_payload(0)
     assert up is not None
     return stream, up
 
@@ -303,8 +303,8 @@ async def test_datagram_only_relay_drops_what_exceeds_the_record_limit() -> None
         )
         (send, recv), _up = await upstream_stream(c)
         q = await accept_relayed(server)
-        send.send_datagram(b"L" * (down + 1), 0)
-        send.send_datagram(b"s" * down, 0)
+        send.try_send_datagram(b"L" * (down + 1), context=0)
+        send.try_send_datagram(b"s" * down, context=0)
         assert await asyncio.wait_for(q.recv(), 5) == Packet(0, b"s" * down)
         await send.finish()
         assert await asyncio.wait_for(q.recv(), 5) is None
@@ -328,9 +328,9 @@ async def test_relay_converts_what_exceeds_only_the_record_limit() -> None:
         (send, recv), up = await upstream_stream(c)
         assert down < up
         q = await accept_relayed(server)
-        send.send_datagram(b"s" * down, 0)
+        send.try_send_datagram(b"s" * down, context=0)
         assert await asyncio.wait_for(q.recv(), 5) == Packet(0, b"s" * down)
-        send.send_datagram(b"L" * (down + 1), 0)
+        send.try_send_datagram(b"L" * (down + 1), context=0)
         assert await asyncio.wait_for(q.recv(), 5) == Packet(0, b"L" * (down + 1))
         await send.finish()
         assert await asyncio.wait_for(q.recv(), 5) is None

@@ -930,7 +930,7 @@ where
 
 #[pyclass(frozen)]
 struct Withdraw {
-    gate: zmux::adapter::SetupCancellation,
+    gate: zmux::__private::SetupCancellation,
     waiter: OnCancel,
 }
 
@@ -948,7 +948,7 @@ impl Withdraw {
 pub(crate) fn setup_future_into_py<F>(
     py: Python<'_>,
     fut: F,
-    withdrawal: zmux::adapter::SetupCancellation,
+    withdrawal: zmux::__private::SetupCancellation,
 ) -> PyResult<Bound<'_, PyAny>>
 where
     F: Future<Output = PyResult<()>> + Send + 'static,
@@ -965,7 +965,7 @@ fn operation<F, T, G>(
     py: Python<'_>,
     fut: F,
     undo: Option<Py<PyAny>>,
-    withdrawal: Option<zmux::adapter::SetupCancellation>,
+    withdrawal: Option<zmux::__private::SetupCancellation>,
 ) -> PyResult<Bound<'_, PyAny>>
 where
     F: Future<Output = PyResult<(T, G)>> + Send + 'static,
@@ -1023,7 +1023,7 @@ fn start_future<F, T, G>(
     py: Python<'_>,
     fut: F,
     undo: Option<Py<PyAny>>,
-    withdrawal: Option<zmux::adapter::SetupCancellation>,
+    withdrawal: Option<zmux::__private::SetupCancellation>,
 ) -> PyResult<Py<PyAny>>
 where
     F: Future<Output = PyResult<(T, G)>> + Send + 'static,

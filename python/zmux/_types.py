@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import enum
 import logging
@@ -9,6 +10,7 @@ import math
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from datetime import timedelta
+from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -20,12 +22,14 @@ from typing import (
     NotRequired,
     Protocol,
     TypedDict,
+    Unpack,
     runtime_checkable,
 )
 
 from . import _zmux
 from ._errors import (
     CredentialsFailedError,
+    InvalidArgumentError,
     RefusalError,
     VerifyRejectedError,
     VerifyUnavailableError,
@@ -268,7 +272,7 @@ class PipeHalf(_Enum):
 
 
 class Multipath(_Enum):
-    """`Session.multipath`: what became of multipath."""
+    """`Session.info.multipath`: what became of multipath."""
 
     OFF = "off"
     """This endpoint did not offer it, or the session is not established yet."""
@@ -301,6 +305,7 @@ class PrioritySource(_Enum):
 class ErrorKind(_Enum):
     """`ZmuxError.kind`: the native error variant. Unknown variants stay plain `str`."""
 
+    DRAIN_INCOMPLETE = "DrainIncomplete"
     APPLICATION_CLOSED = "ApplicationClosed"
     CONNECTION_REFUSED = "ConnectionRefused"
     TRANSPORT_CLOSED = "TransportClosed"
@@ -413,7 +418,7 @@ class BiStream(NamedTuple):
 
 
 class StreamDatagram(NamedTuple):
-    """A datagram of a stream (`RecvStream.read_datagram`): its context ID
+    """A datagram of a stream (`RecvStream.receive_datagram`): its context ID
     and payload."""
 
     context: int
@@ -472,7 +477,7 @@ class KeyGroup(enum.IntEnum):
 class SessionCrypto:
     """An endpoint's Join Suites and key groups, each ascending, holding
     Suite 1 and `KeyGroup.X25519_MLKEM768`, with no zero and no duplicate
-    (`Config.session_crypto`; the default `SessionCrypto.LOCAL` is every
+    (`Config.security.session_crypto`; the default `SessionCrypto.LOCAL` is every
     Suite and key group of this build)."""
 
     suites: tuple[int, ...]
@@ -520,7 +525,7 @@ class RejectInfo:
 @dataclass(frozen=True, kw_only=True)
 class RecordPolicy:
     """How a joiner chooses the record mode of a pipe it adds
-    (`Config.record_policy`), when the pipe's options name none: the mode
+    (`Config.security.record_policy`), when the pipe's options name none: the mode
     `by_label` gives the pipe's label, else `secure` for a carrier declared
     secure (`PipeIo.declare_carrier_secure`) when given, else `default`. It is data,
     chosen in the call that adds the pipe; an unmanaged mode raises
@@ -536,7 +541,7 @@ class RecordPolicy:
 
 @dataclass(frozen=True, slots=True)
 class RecordPolicyInput:
-    """What `Config.allow_record_mode` knows of a carrier."""
+    """What `Config.security.allow_record_mode` knows of a carrier."""
 
     has_exporter: bool
     secure: bool
@@ -721,19 +726,31 @@ type DeliveryLoad = Literal[
     "LocallyLimited",
     "Unknown",
 ]
-"""How much of an ACK interval's limits the sender could establish:
-`Backlogged` a credited, queued byte was available to the unrestricted pipe
-throughout; `ApplicationLimited` the delivery interval was limited by the
-sender's data; `CreditLimited` the peer's receive credit constrained it;
-`LocallyLimited` shaping or another local limit did; `Unknown` at least one
-of credit, shaping, backlog or scheduling share was unproven."""
+"""How much of a delivery window's limits the sender could establish:
+`Backlogged` stream data was sent on the pipe throughout the window and no
+batch it acknowledges was held back by an application-limited moment, peer
+credit, local shaping or a scheduling share the pipe does not hold;
+`ApplicationLimited` a batch it acknowledges was sent in an
+application-limited moment and nothing waits now; `CreditLimited` the peer's
+receive credit constrained it; `LocallyLimited` shaping or another local
+limit did; `Unknown` at least one of credit, shaping, backlog or scheduling
+share was unproven."""
 
 
 class AckDelivery(NamedTuple):
-    """Outbound ACK interval, with monotonic times and validity in seconds."""
+    """An outbound delivery window: the bytes the peer acknowledged between
+    two acknowledgements at least one round trip and the peer's maximum ACK
+    delay apart and at most 1 s, never across an idle gap or a stall of the
+    pipe. `start` and `end` are monotonic times on the local clock, the
+    peer's receipt of the bytes of the first and of the last
+    acknowledgement; `interval` is the window's duration in seconds, on the
+    peer's clock when both acknowledgements carry ACK Time, else
+    `end - start`. `bytes_per_second` is `delivered` over `interval`, and
+    `valid_for` the longest age of the observation in seconds."""
 
     start: float
     end: float
+    interval: float
     delivered: int
     bytes_per_second: int
     load: DeliveryLoad
@@ -765,7 +782,10 @@ class PeerDelivery(NamedTuple):
     """Delivery on a receive direction as reported by the peer."""
 
     start: float
-    """Monotonic start of the reconstructed interval."""
+    """Monotonic start of the reconstructed interval on the local clock."""
+    interval: float
+    """The interval the peer reported, in seconds: the delivery windows it
+    merged since its previous report."""
     bytes: int
     """Delivered zmux bytes."""
     bytes_per_second: int
@@ -773,16 +793,24 @@ class PeerDelivery(NamedTuple):
 
 class PeerPhysicalLoss(NamedTuple):
     """Physical loss the peer reported for the carrier connection of a
-    receive direction."""
+    receive direction: what its counters gained between two of its samples."""
 
-    connection: int
+    connection: int | None
     """The process-local identity of the carrier connection
-    (`CarrierLoss.connection`)."""
+    (`CarrierLoss.connection`); `None` scopes the observation to this pipe."""
     batch_sequence: int
     """The report batch that held it, shared by the attachments of the
     connection."""
+    start: float
+    """Monotonic start of the reconstructed interval on the local clock."""
+    interval: float
+    """The time between the peer's two counter samples, in seconds. The
+    interval and the observation's validity are independent of any delivery
+    observation."""
     sent: int
+    """Physical units the peer sent over the interval."""
     lost: int
+    """Physical units lost over the interval."""
 
     @property
     def rate(self) -> float | None:
@@ -813,7 +841,7 @@ class ReceiveQuality:
     rtt: QualityObservation[float] | None
     """The latest protocol SRTT of the path, in seconds."""
     queue_delay: tuple[QualityObservation[ReceiveQueueDelay], ...]
-    """The queue delay of each inbound lane (`Config.queue_delay_window`)."""
+    """The queue delay of each inbound lane (`Config.scheduling.queue_delay_window`)."""
     delivery: QualityObservation[PeerDelivery] | None
     load: QualityObservation[DeliveryLoad] | None
     """The load of the same interval as `delivery`, as the peer classified it."""
@@ -865,7 +893,7 @@ class PipeStats:
     """The attachment is held by either end: joined and probed, carrying no
     traffic."""
     held_by: frozenset[Literal["local", "peer"]]
-    """Who holds it: this endpoint (`Pipe.set_hold`, `PipeOptions.hold`)
+    """Who holds it: this endpoint (`Pipe.update(hold=...)`, `PipeOptions.hold`)
     and/or the peer."""
     hold_settled: bool
     """This end's hold settled: the peer applied it and every record already
@@ -1188,18 +1216,89 @@ class TlsState:
 
 
 @dataclass(frozen=True, slots=True)
-class SessionCarrier:
-    """What `ListenerConfig(session_config=...)` knows of a carrier that starts a
-    session: `source` and `peer` as `(host, port)`, the handshake this
-    process ran for it, the admission's value, and `psk_identity`: the Handle
-    of the secure-carrier Establish the carrier ran (Profiles 1 and 3), known
-    before the server's parameters are written, else `None`."""
+class CarrierIdentity:
+    """Who a new carrier comes from, as the hooks of its setup see it: built
+    once per carrier, so `offer_config`, `session_config` and `on_abandon`
+    are given the same view.
 
-    source: tuple[str, int] | None
-    peer: tuple[str, int] | None
-    tls: TlsState | None
+    `info` is the outer carrier as the admission saw it: source, peer, the
+    server name and the application protocol of a TLS or QUIC handshake this
+    process ran, and the request head of an HTTP carrier. An inbound
+    transform changes nothing here; while an outer handshake still runs
+    (parameters in TLS 1.3 half-RTT data) `info` holds the source, the peer,
+    the server name and the application protocol only. `entry` is the value
+    of the admission that accepted the carrier (`None`: none). `admitted` is
+    who the carrier authenticated as, such as the value a secure carrier's
+    gate committed; otherwise `entry`."""
+
+    info: CarrierInfo
+    entry: Any
     admitted: Any
-    psk_identity: bytes | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SecureLayer:
+    """What a secure carrier's handshake knows of its client when its answer
+    carries the session's transport parameters: the Handle of the client's
+    pre-shared key, the Profile, the record mode and the identifier of the
+    server's static key in use."""
+
+    handle: bytes
+    profile: int
+    record_mode: RecordMode
+    server_key_id: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class OfferRequest:
+    """What `ListenerConfig(offer_config=...)` is asked about: `carrier`, with
+    nobody authenticated yet (`carrier.admitted` is `carrier.entry`), and
+    `layer`, the secure handshake whose answer carries the parameters, or
+    `None` when they are a record of their own."""
+
+    carrier: CarrierIdentity
+    layer: SecureLayer | None
+
+
+@dataclass(frozen=True, slots=True)
+class SessionRequest:
+    """What `ListenerConfig(session_config=...)` is asked about: a carrier
+    identified as a new session. `offered` is a copy of the `Config` whose
+    transport parameters were planned or sent on it, the one `offer_config`
+    returned or else the listener's, and `None` when none were offered. The
+    copy keeps the same configuration snapshot, including its read-only
+    mappings and shared budgets and hooks. The returned
+    `Config` must agree with it (`request.offered.replace(...)`); returning
+    `None` selects it."""
+
+    carrier: CarrierIdentity
+    offered: Config | None
+
+
+class AbandonReason(_Enum):
+    """Why a new session never reached `Listener.accept`
+    (`ListenerConfig(on_abandon=...)`)."""
+
+    REJECTED = "rejected"
+    """Closed for a reason it does not tell, such as an invalid
+    configuration."""
+    HOST_REFUSED = "host_refused"
+    """`session_config` refused it: it raised `RefusalError`,
+    `VerifyRejectedError` or `VerifyUnavailableError`."""
+    HOST_FAILED = "host_failed"
+    """The host's own code failed: `session_config` raised another exception
+    or returned what is no `Config`."""
+    REFUSED = "refused"
+    """The listener was draining or closing, or a listener or session
+    limit was reached."""
+    TIMED_OUT = "timed_out"
+    """A bound of the listener passed."""
+    SETUP_FAILED = "setup_failed"
+    """The carrier's setup did not complete."""
+    NOT_ADMITTED = "not_admitted"
+    """The admission closed or stalled it."""
+    FALLBACK = "fallback"
+    """The fallback of the listener failed."""
 
 
 class CandidateOutcome(_Enum):
@@ -1446,6 +1545,8 @@ class SessionStats:
     `datagram_bytes_*`) are the session's totals. Durations in seconds;
     the RTT fields are `None` before the first sample."""
 
+    drain_outcome: str
+    """Local handoff result frozen at termination, independent of the peer close code."""
     memory: SessionMemory
     """Ledger attribution at the session statistics cut."""
     record_splits: int
@@ -2078,13 +2179,13 @@ def _preamble(
 @dataclass(frozen=True, slots=True)
 class EpochPolicy:
     """When a multipath session starts an epoch exchange on its own
-    (`Config.epoch_policy`): after `period` seconds in the stable state
+    (`Config.security.epoch_policy`): after `period` seconds in the stable state
     (one hour by default; `None`: never by time; a carrier lives at most
     twice as long before a new join replaces it), after `joins` joins in the
     epoch (2**16 by default; `None`: never by count), once after the first
     Sealed or Bound pipe of a session whose secret is a TLS exporter's or a
     pre-shared key's, and once after a suspension. `EpochPolicy.MANUAL`
-    starts none: only `Session.advance_epoch` and `Session.replace_pipes`
+    starts none: only `Session.security.advance_epoch` and `Session.membership.begin_change`
     do. A `period` or `joins` of zero raises `ValueError`."""
 
     period: float | None = _DEFAULTS["epoch_policy"][0]
@@ -2233,7 +2334,7 @@ class ShapingMeters(TypedDict):
     the initial pipe, and the proved outbound volume."""
 
     accounts: dict[str, ShapingAccountMeter]
-    """The accounts of the budget in force (`Session.shaping_budget`), by name."""
+    """The accounts of the budget in force (`Session.shaping.budget`), by name."""
     stall_left: int
     stall_spent: int
     earned_bytes: int
@@ -2364,6 +2465,22 @@ class ShapingLimits:
         object.__setattr__(self, "require", tuple(self.require))
 
 
+def _freeze_config_value(value: Any) -> Any:
+    """Snapshot configuration data while preserving handles and callbacks."""
+    if isinstance(value, Mapping):
+        return MappingProxyType({k: _freeze_config_value(v) for k, v in value.items()})
+    if isinstance(value, tuple):
+        return tuple(_freeze_config_value(v) for v in value)
+    if isinstance(value, RecordPolicy | ShapingLimits):
+        snapshot = copy.copy(value)
+        for f in dataclasses.fields(value):
+            object.__setattr__(
+                snapshot, f.name, _freeze_config_value(getattr(value, f.name))
+            )
+        return snapshot
+    return value
+
+
 @dataclass(frozen=True, kw_only=True)
 class ShapingBudget:
     """What a shaping configuration allows for one sending direction of a
@@ -2373,7 +2490,8 @@ class ShapingBudget:
     pays all of it, the accounts of a chain in order) and the default charge
     of each unit class (a class without one has no optional bytes). At most 64
     accounts and 64 charges; an invalid budget raises `ValueError` at
-    construction. `ShapingBudget.lightweight()` is the built-in one."""
+    construction. The mappings are read-only. `ShapingBudget.lightweight()`
+    is the built-in one."""
 
     accounts: Mapping[str, ShapingAccount] = field(hash=False)
     """The accounts, by name."""
@@ -2390,10 +2508,10 @@ class ShapingBudget:
 
     def __post_init__(self) -> None:
         _zmux._check_shaping_budget(self)
-        object.__setattr__(self, "accounts", dict(self.accounts))
+        object.__setattr__(self, "accounts", _freeze_config_value(self.accounts))
         chains = {k: tuple(tuple(c) for c in v) for k, v in self.charges.items()}
-        object.__setattr__(self, "charges", chains)
-        object.__setattr__(self, "defaults", dict(self.defaults))
+        object.__setattr__(self, "charges", _freeze_config_value(chains))
+        object.__setattr__(self, "defaults", _freeze_config_value(self.defaults))
 
     @classmethod
     def lightweight(cls) -> ShapingBudget:
@@ -2452,127 +2570,14 @@ class ShapingSizeLimits:
         _count("max_slots", self.max_slots)
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
 class PipeAuth:
-    """Join credentials for multipath, immutable: `PipeAuth.exporter()`
-    (the exporter of the innermost end-to-end handshake, today TLS that
-    this process terminates), `PipeAuth.psk(key)` (a
-    pre-shared key of at least 16 bytes), and `auth.with_psk(key)`, a new
-    value that adds a key. A session whose first pipe comes from `establish`
-    takes its Join secret from that handshake and ignores the configured
-    pre-shared key and exporter.
-    `auth.with_end_to_end()` states in advance what `Session.declare_end_to_end`
-    states; without it, a first pipe not on the secure carrier has no join
-    keys. It is no source of its own, and on a secure first pipe it has no
-    effect. `PipeAuth.deferred_psk()` offers a pre-shared key given later with
-    `Session.set_join_secret`; `auth.with_deferred_psk()` adds that to the
-    exporter. It excludes a static key (`ValueError` when the session
-    starts). Multipath or resume without a source raises `ValueError`."""
+    """Join key sources. A deferred PSK is installed later through session.security."""
 
-    __slots__ = ("_deferred", "_end_to_end", "_exporter", "_psk")
-    _exporter: bool
-    _psk: bytes | None
-    _end_to_end: bool
-    _deferred: bool
-
-    def __init__(
-        self,
-        *,
-        exporter: bool = False,
-        psk: bytes | None = None,
-        end_to_end: bool = False,
-        deferred_psk: bool = False,
-    ) -> None:
-        object.__setattr__(self, "_exporter", exporter)
-        object.__setattr__(self, "_psk", None if psk is None else bytes(psk))
-        object.__setattr__(self, "_end_to_end", end_to_end)
-        object.__setattr__(self, "_deferred", deferred_psk)
-
-    def __setattr__(self, name: str, value: object) -> None:
-        raise AttributeError("PipeAuth is immutable")
-
-    @staticmethod
-    def exporter() -> PipeAuth:
-        """The exporter of the innermost end-to-end handshake of the
-        bootstrap carriers."""
-        return PipeAuth(exporter=True)
-
-    @staticmethod
-    def psk(key: bytes) -> PipeAuth:
-        """A pre-shared key."""
-        return PipeAuth(psk=key)
-
-    @staticmethod
-    def deferred_psk() -> PipeAuth:
-        """A pre-shared key given later with `Session.set_join_secret`, for
-        example once the application authenticated the peer. Until then
-        local joins fail with `JoinPendingError` and the
-        peer's are held for at most the handshake timeout."""
-        return PipeAuth(deferred_psk=True)
-
-    def with_psk(self, key: bytes) -> PipeAuth:
-        """These credentials with the pre-shared key `key` added."""
-        return PipeAuth(
-            exporter=self._exporter,
-            psk=key,
-            end_to_end=self._end_to_end,
-            deferred_psk=self._deferred,
-        )
-
-    def with_end_to_end(self) -> PipeAuth:
-        """These credentials, with pipe 0 stated to be proven end to end."""
-        return PipeAuth(
-            exporter=self._exporter,
-            psk=self._psk,
-            end_to_end=True,
-            deferred_psk=self._deferred,
-        )
-
-    def with_deferred_psk(self) -> PipeAuth:
-        """These credentials with a deferred pre-shared key added."""
-        return PipeAuth(
-            exporter=self._exporter,
-            psk=self._psk,
-            end_to_end=self._end_to_end,
-            deferred_psk=True,
-        )
-
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, PipeAuth):
-            return NotImplemented
-        return (
-            self._exporter,
-            self._psk,
-            self._end_to_end,
-            self._deferred,
-        ) == (
-            other._exporter,
-            other._psk,
-            other._end_to_end,
-            other._deferred,
-        )
-
-    def __hash__(self) -> int:
-        return hash(
-            (
-                self._exporter,
-                self._psk,
-                self._end_to_end,
-                self._deferred,
-            )
-        )
-
-    def __repr__(self) -> str:
-        parts = [
-            n
-            for n, on in (
-                ("exporter", self._exporter),
-                ("psk", self._psk is not None),
-                ("end_to_end", self._end_to_end),
-                ("deferred_psk", self._deferred),
-            )
-            if on
-        ]
-        return f"PipeAuth({', '.join(parts) or 'none'})"
+    psk: bytes | None = field(default=None, repr=False)
+    deferred_psk: bool = False
+    exporter: bool = False
+    end_to_end: bool = False
 
 
 _LIVENESS: Final[dict[str, Any]] = _DEFAULTS["liveness"]
@@ -2580,8 +2585,8 @@ _LIVENESS: Final[dict[str, Any]] = _DEFAULTS["liveness"]
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Liveness:
-    """A session's liveness settings (`Config.liveness`), replaced as a whole
-    by assigning `Session.liveness` (`dataclasses.replace(session.liveness,
+    """A session's liveness settings (`Config.scheduling.liveness`), replaced as a whole
+    by assigning `Session.tuning.liveness` (`dataclasses.replace(session.tuning.liveness,
     ...)` changes some). Durations are seconds; invalid values raise
     `ValueError` where they are used.
 
@@ -2655,12 +2660,12 @@ class PipeOptions:
 
     Fixed when the pipe is added: `direction` (`Direction.BIDI`), the
     directions the pipe carries; `record_mode` (`INHERIT`:
-    `Config.record_policy`, else sealed); `key_group` (`INHERIT`: the local
+    `Config.security.record_policy`, else sealed); `key_group` (`INHERIT`: the local
     preference), the key group of the join; `label`, the application's name
     for the pipe (`None`: none); `fate_group` (0: independent), pipes that
     fail together; `hold` (`False`), join the attachment held: its Hello
     carries no first batch and it carries only keep-alive frames until
-    released with `Pipe.set_hold(False)`; `NotNegotiatedError` when multipath
+    released with `Pipe.update(hold=False)`; `NotNegotiatedError` when multipath
     is not in use.
 
     Changeable on a live pipe with `Pipe.update`: each is `INHERIT`, the
@@ -2680,6 +2685,9 @@ class PipeOptions:
     `quality_band` (a `QualityBand`; `INHERIT`: the session's; `None`: no
     reports for this pipe whatever the session's band is)."""
 
+    return_on_reply: bool = _PIPE_DEFAULTS["return_on_reply"]
+    """Return from direct Join after a verified Reply. Use Pipe.wait_joined
+    for peer confirmation. The default waits for confirmation before returning."""
     direction: Direction = _PIPE_DEFAULTS["direction"]
     record_mode: RecordMode | str | Inherit = _PIPE_DEFAULTS["record_mode"]
     key_group: KeyGroup | int | Inherit = _PIPE_DEFAULTS["key_group"]
@@ -2954,7 +2962,7 @@ class CarrierScore(NamedTuple):
 @dataclass(frozen=True, slots=True)
 class ActivePoint:
     """An accepted pipe that is attached and has no engine I/O released yet,
-    as `Config.before_active` receives it."""
+    as `Config.hooks.before_active` receives it."""
 
     session: SessionId
     """The local session."""
@@ -2972,7 +2980,7 @@ class ActivePoint:
 @dataclass(frozen=True, slots=True)
 class InboundJoin:
     """The terminal result of one inbound Join that passed `authorize_join`,
-    as `Config.inbound_join` receives it."""
+    as `Config.hooks.inbound_join` receives it."""
 
     pipe: PipeId
     """The Hello's pipe."""
@@ -2999,7 +3007,7 @@ class CarrierCacheStats(NamedTuple):
 class DatagramPath(NamedTuple):
     """Current original-copy payload and native channel bounds in bytes."""
 
-    payload: int | None
+    path_payload: int | None
     native_payload: int | None
     native_room: int | None
 
@@ -3139,15 +3147,28 @@ class AttemptCause(_Enum):
     REPLACE = "replace"
 
 
-class OpenRequest(NamedTuple):
-    """The actual carrier opener invocation and its reserved layout."""
+@dataclass(frozen=True, slots=True, kw_only=True)
+class OpenRequest:
+    """Open a duplex pipe by default. A private request transfers the connection to the pipe.
 
-    attempt: int
-    cause: AttemptCause
-    need: Directions
-    stage: str
-    layout: tuple[AttachmentSpec, ...]
-    deadline: float
+    HTTP/2 also accepts split bootstrap and directional requests. Capacity
+    openers receive the attempt, cause, reserved layout and monotonic deadline.
+    An explicit credential overrides the connection setting. A credential
+    supplied by the opener is the fallback when neither is set.
+    """
+
+    attempt: int = 0
+    cause: AttemptCause = AttemptCause.INITIAL
+    need: Directions = Directions.BOTH
+    stage: str = "Bootstrap"
+    layout: tuple[AttachmentSpec, ...] = ()
+    deadline: float = math.inf
+    credential: CarrierCredential | _zmux.PrefixAuth | None = field(
+        default=None, repr=False, compare=False
+    )
+    direction: Direction = field(default=Direction.BIDI, kw_only=True)
+    split: bool = field(default=False, kw_only=True)
+    private: bool = field(default=False, kw_only=True)
 
 
 class AttemptResult(NamedTuple):
@@ -3338,11 +3359,11 @@ class CarrierObservation:
 class CapacityLimits:
     """Local attachment and carrier limits."""
 
-    steady_attachments: int = 1
-    join_headroom: int = 8
-    local_carriers: int | None = None
-    pending_peer_joins: int = 4
-    recovery_burst: int = 4
+    steady_attachments: int = _DEFAULTS["steady_attachments"]
+    join_headroom: int = _DEFAULTS["join_headroom"]
+    local_carriers: int | None = _DEFAULTS["local_carriers"]
+    pending_peer_joins: int = _DEFAULTS["pending_peer_joins"]
+    recovery_burst: int = _DEFAULTS["recovery_burst"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -3365,6 +3386,7 @@ class CapacitySnapshot:
     required: Directions
     covered: Directions
     stable: Directions
+    members: tuple[MemberSnapshot, ...] = ()
     held_attachments: int
     """Held attachments, counted apart: they cover no direction."""
 
@@ -3373,7 +3395,7 @@ class CapacitySnapshot:
 class SessionPolicy:
     """Versioned local limits and authenticated Join authorization."""
 
-    revision: int = 0
+    revision: int = _DEFAULTS["revision"]
     limits: CapacityLimits = CapacityLimits()
     authorize_join: Callable[[JoinAuthorization], bool | Awaitable[bool]] | None = (
         field(default=None, compare=False, repr=False)
@@ -3576,6 +3598,9 @@ class SessionTarget:
     revision: int = 0
     groups: tuple[GroupTarget, ...] = field(default=(), kw_only=True)
     replace: tuple[ReplaceIntent, ...] = field(default=(), kw_only=True)
+    credential: CarrierCredential | _zmux.PrefixAuth | None = field(
+        default=None, repr=False, compare=False, kw_only=True
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -3604,6 +3629,9 @@ class ChangeRequest:
     add: tuple[MemberSpec, ...] = ()
     drain: tuple[int, ...] = ()
     min_epoch: int = 0
+    credential: CarrierCredential | _zmux.PrefixAuth | None = field(
+        default=None, repr=False, compare=False, kw_only=True
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -3639,12 +3667,18 @@ class DatagramConfig:
     direction (512 KiB; 0 is the default; `None` is unlimited). Session
     datagrams are sent at the fixed urgency 3."""
 
+    queue_delay: float | None = _DEFAULTS["datagram_queue_delay"]
+    receive_bytes: int = _DEFAULTS["datagram_receive_bytes"]
+    receive_queue: int = _DEFAULTS["datagram_receive_queue"]
+    send_bytes: int = _DEFAULTS["datagram_send_bytes"]
+    send_queue: int = _DEFAULTS["datagram_send_queue"]
+    stream_queue: int | None = _DEFAULTS["datagram_stream_queue"]
     dedup_window: int = _DATAGRAM["dedup_window"]
     stream_receive_bytes: int | None = _DATAGRAM["stream_receive_bytes"]
     hold_packets: int | None = _DATAGRAM["hold_packets"]
     hold_time: float | None = _DATAGRAM["hold_time"]
     copy_limit: int = _DATAGRAM["copy_limit"]
-    replica_percent: int = _DATAGRAM["replica_percent"]
+    copy_budget_percent: int = _DATAGRAM["copy_budget_percent"]
     replica_standby: bool = _DATAGRAM["replica_standby"]
     defaults: DatagramSendOptions = DatagramSendOptions()
 
@@ -4073,7 +4107,7 @@ class Resolved:
 
 
 class Scheduler(_Enum):
-    """A built-in scheduling policy (`Config.scheduler`; its value, a
+    """A built-in scheduling policy (`Config.scheduling.scheduler`; its value, a
     string, is accepted too). The binding takes no policy written in
     Python: one would run on the driver's decision path under the
     interpreter lock."""
@@ -4086,7 +4120,7 @@ class Scheduler(_Enum):
 
 
 class Redundancy(_Enum):
-    """`Config.redundancy` (its value, a string, is accepted too): `URGENT`
+    """`Config.scheduling.redundancy` (its value, a string, is accepted too): `URGENT`
     sends the stream directions of urgency 0 to 2 and the first chunk after
     an idle period redundantly on a second pipe; `OFF` sends nothing
     redundantly."""
@@ -4137,194 +4171,296 @@ _DEFAULT_SCHEDULER = _enum_of(Scheduler, _DEFAULTS["scheduler"])
 _DEFAULT_REDUNDANCY = _enum_of(Redundancy, _DEFAULTS["redundancy"])
 
 
-@dataclass(frozen=True, kw_only=True)
-class Config:
-    """Session configuration: one field per knob and knob parameter. A
-    keyword left out keeps the library's default (the field's default);
-    `None` is the off, no-timeout or unlimited setting of a field that has
-    one and raises `ValueError` for any other. Durations are seconds.
-
-    Timers: `handshake_timeout` (10 s; `None`: none) bounds establishment;
-    `join_timeout` (10 s, positive, at most 60) bounds every join and
-    `Session.add_pipe`; `max_idle_timeout` (30 s, at least 0.001; `None`
-    announces none). `liveness` holds the keep-alive and probe settings.
-
-    Windows and memory: `initial_stream_receive_window` (256 KiB, at least
-    1), `max_stream_receive_window` (`AUTO`, or a fixed cap),
-    `latency_budget` (100 us), `initial_connection_receive_window` (1 MiB,
-    at least 1), `max_connection_receive_window` (`AUTO`, or a fixed
-    cap), `memory_budget` (a shared `MemoryBudget` or a private 1 GiB
-    per standalone session), `send_buffer` (4 MiB of unsent stream data).
-    `max_send_record` (16382, one TLS record) is the largest Frames field
-    of the records this endpoint sends before the peer's `max_record_size`
-    caps it: at least 8192, the carrier record floor, with no upper bound.
-
-    Streams: `max_incoming_streams` (256; 0: the peer may open none, else at most `MAX_STREAM_CREDIT`), `max_incoming_uni_streams`
-    (`STAGED`: 16 at first and 256 once the application accepts one; or a
-    count, 0 for none, at most `MAX_STREAM_CREDIT`).
-
-    `before_active(point)` is called once for each accepted pipe (a Join
-    acceptor's, and the first pipe of a session the responder accepts),
-    after its attachment and before the first active record, with an
-    `ActivePoint`. It may be `async`, runs on the configuration's event
-    loop, and writes the host's own bytes below the carrier the engine sees.
-    While it runs the engine reads and writes nothing on that carrier, the
-    pipe is not sendable and the session's close does not wait for it;
-    returning releases the pipe. An exception retires a Join pipe (the
-    Join ends as `JoinRefusedError`) or ends the session being accepted, and
-    is reported as unraisable. `point.cancel` fires when the session ends
-    or `before_active_timeout` (10 s; `None`: unbounded) passes; neither stops
-    the wait for the return. `inbound_join(join)` is called once for every
-    inbound Join that passed `authorize_join`, with an `InboundJoin`: its
-    `error` is `None` once the pipe is released, else why the Join ended.
-    It runs on the event loop, after the release.
-
-    Enable datagrams with `enable_datagrams`. `datagram` configures the
-    local send defaults, per-flow limits and receive deduplication.
-    CoDel uses `datagram_queue_delay` for standing queue delay.
-    `datagram_send_bytes` bounds queued and in-flight outgoing datagram bytes;
-    it is positive, with no unbounded setting (0 raises ValueError).
-
-    `session_policy` sets local attachment limits, direction exclusions
-    and authenticated Join authorization. Its `stability_hold` is the
-    continuous healthy interval required to replace a member.
-    `accounting` opts into live record totals and final accounting tickets
-    on attachments. `accounting_tickets` collects tickets from attachment
-    handoff, including bootstrap. `resume_timeout` allows the session to rejoin after
-    losing all carriers. A `SessionController` can restore coverage.
-
-    `scheduler`, `probation`, `overflow_delay` and `redundancy` govern local
-    streams and pipes. Set `carrier_early_data` to allow replayable
-    transport early data on carriers that support it (only a plain QMux peer
-    receives application early data; a server needs the carrier's plain QMux
-    evidence for it: `Listener.serve_quic(..., plain_qmux_resumption=True)`).
-    `hold_first_flight`
-    stages a flight before it is released. The session's `protocols` are
-    the supported application protocols.
-
-    The `shaping_limits` and `shaping_budget` bound the effect of the
-    configured shaping programs; without a `shaping_budget`, a session of a
-    `shaping_bundle` takes the bundle's budget for the direction its role
-    sends: a client up, a server down. A `Tracer` and logger observe activity
-    on the configuration's event loop.
-    """
+@dataclass(frozen=True, kw_only=True, slots=True)
+class Timeouts:
+    """Session timeouts settings. Durations are seconds."""
 
     handshake_timeout: float | None = _DEFAULTS["handshake_timeout"]
     join_timeout: float = _DEFAULTS["join_timeout"]
     max_idle_timeout: float | None = _DEFAULTS["max_idle_timeout"]
-    liveness: Liveness = Liveness()
-    rtt_evidence_validity: float | None = None
-    """Lifetime of current protocol RTT evidence in seconds (default 30)."""
-    min_rtt_evidence_validity: float | None = None
-    """Lifetime of minimum protocol RTT evidence in seconds (default 300)."""
-    peer_quality: bool = _DEFAULTS["peer_quality"]
-    """Advertise peer-reported receive quality (`zmux_peer_quality`; off by
-    default). It is in use when both endpoints advertise it and the session
-    has pipe acknowledgements. Each endpoint then reports its own outbound
-    deliveries and measures the ACK-timing queue delay of the receive
-    direction (`PipeStats.receive_quality`)."""
-    queue_delay_window: float = _DEFAULTS["queue_delay_window"]
-    """Sliding window of the receive queue delay, in seconds: 0 selects the
-    30-second default, a positive value sets it, and a negative one raises
-    `ValueError`."""
-    peer_quality_max_age: float | None = None
-    """Maximum age of a peer-reported delivery observation in seconds,
-    counted from the end of its interval (default 60)."""
-    initial_stream_receive_window: int = _DEFAULTS["initial_stream_receive_window"]
-    max_stream_receive_window: int | Auto = _DEFAULTS["max_stream_receive_window"]
-    latency_budget: float = _DEFAULTS["latency_budget"]
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class Windows:
+    """Session windows settings. Durations are seconds."""
+
     initial_connection_receive_window: int = _DEFAULTS[
         "initial_connection_receive_window"
     ]
+    initial_stream_receive_window: int = _DEFAULTS["initial_stream_receive_window"]
+    latency_budget: float = _DEFAULTS["latency_budget"]
     max_connection_receive_window: int | Auto = _DEFAULTS[
         "max_connection_receive_window"
     ]
-    memory_budget: _zmux.MemoryBudget | None = _DEFAULTS["memory_budget"]
-    """Shared budget for standalone sessions. `None` gives each its own 1 GiB.
-    Pass `MemoryBudget(None)` for unlimited memory. Accepted sessions use
-    their listener's budget."""
-    max_incoming_streams: int = _DEFAULTS["max_incoming_streams"]
-    max_incoming_uni_streams: int | Staged = _DEFAULTS["max_incoming_uni_streams"]
-    enable_datagrams: bool = _DEFAULTS["enable_datagrams"]
-    datagram_send_queue: int = _DEFAULTS["datagram_send_queue"]
-    datagram_receive_queue: int = _DEFAULTS["datagram_receive_queue"]
-    datagram_stream_queue: int | None = _DEFAULTS["datagram_stream_queue"]
-    """Datagram entries held per stream and direction (32; 0 is the default; `None` is unlimited)."""
-    datagram: DatagramConfig | None = None
-    datagram_receive_bytes: int = _DEFAULTS["datagram_receive_bytes"]
-    """Byte limit across all session and stream datagram receive queues."""
-    datagram_send_bytes: int = _DEFAULTS["datagram_send_bytes"]
-    """Bound on queued and in-flight outgoing datagram bytes, copies included (1 MiB)."""
-    datagram_queue_delay: float | None = _DEFAULTS["datagram_queue_delay"]
-    before_active: Callable[[ActivePoint], Awaitable[None] | None] | None = field(
-        default=None, compare=False
-    )
-    before_active_timeout: float | None = _DEFAULTS["before_active_timeout"]
-    inbound_join: Callable[[InboundJoin], None] | None = field(
-        default=None, compare=False
-    )
-    send_buffer: int = _DEFAULTS["send_buffer"]
-    """Unsent bytes shared fairly across sending directions in this session."""
     max_send_record: int = _DEFAULTS["max_send_record"]
+    max_stream_receive_window: int | Auto = _DEFAULTS["max_stream_receive_window"]
+    send_buffer: int = _DEFAULTS["send_buffer"]
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class MultipathConfig:
+    """Initial attachment limits and Join authorization.
+    Set steady_attachments to the number of concurrent paths. Leave
+    local_carriers unset to follow the initial protocol envelope. Inspect
+    membership.capacity().local_carrier_limit for the effective count.
+    Install a newer membership.session_policy to change limits or revoke
+    previously granted authorization. Durations are seconds."""
+
+    join_early_hello: int | None = _DEFAULTS["join_early_hello"]
     max_lanes: int = _DEFAULTS["max_lanes"]
     resume_timeout: float | None = _DEFAULTS["resume_timeout"]
-    session_policy: SessionPolicy = SessionPolicy()
-    clock_domain: _zmux.ClockDomain | None = None
-    accounting: AccountingPolicy = AccountingPolicy()
-    accounting_tickets: _zmux.AccountingTickets | None = field(
-        default=None, repr=False, compare=False
-    )
-    scheduler: Scheduler | str = _DEFAULT_SCHEDULER
-    spread_chunk: int = _DEFAULTS["spread_chunk"]
-    probation: float | Auto | None = _DEFAULTS["probation"]
-    overflow_delay: float = _DEFAULTS["overflow_delay"]
-    redundancy: Redundancy | str = _DEFAULT_REDUNDANCY
     pipe_auth: PipeAuth | None = field(default=None, repr=False)
-    join_early_hello: int | None = _DEFAULTS["join_early_hello"]
-    session_crypto: SessionCrypto = SessionCrypto.LOCAL
-    epoch_policy: EpochPolicy = EpochPolicy()
-    record_policy: RecordPolicy | None = None
+    steady_attachments: int = _DEFAULTS["steady_attachments"]
+    join_headroom: int = _DEFAULTS["join_headroom"]
+    local_carriers: int | None = _DEFAULTS["local_carriers"]
+    pending_peer_joins: int = _DEFAULTS["pending_peer_joins"]
+    recovery_burst: int = _DEFAULTS["recovery_burst"]
+    revision: int = _DEFAULTS["revision"]
+    authorize_join: Callable[[JoinAuthorization], bool | Awaitable[bool]] | None = (
+        field(default=None, compare=False, repr=False)
+    )
+    join_source_routes: tuple[str, ...] | None = None
+    candidate_exclusions: tuple[tuple[str, Directions], ...] = ()
+    stability_hold: float = _DEFAULTS["stability_hold"]
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class EarlyData:
+    """Session early data settings. Durations are seconds."""
+
+    carrier_early_data: bool = _DEFAULTS["carrier_early_data"]
+    hold_first_flight: bool = _DEFAULTS["hold_first_flight"]
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class SecurityConfig:
+    """Session security settings. Durations are seconds."""
+
     allow_record_mode: (
         Callable[[RecordPolicyInput, RecordMode, Any], bool | Awaitable[bool]] | None
     ) = field(default=None, compare=False)
+    epoch_policy: EpochPolicy = EpochPolicy()
+    record_policy: RecordPolicy | None = None
+    session_crypto: SessionCrypto = SessionCrypto.LOCAL
+    early_data: EarlyData = EarlyData()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "record_policy", _freeze_config_value(self.record_policy)
+        )
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class Scheduling:
+    """Session scheduling settings. Durations are seconds."""
+
+    liveness: Liveness = Liveness()
+    min_rtt_evidence_validity: float | None = None
+    overflow_delay: float = _DEFAULTS["overflow_delay"]
+    peer_quality_max_age: float | None = None
+    peer_quality: bool = _DEFAULTS["peer_quality"]
+    probation: float | Auto | None = _DEFAULTS["probation"]
+    queue_delay_window: float = _DEFAULTS["queue_delay_window"]
+    redundancy: Redundancy | str = _DEFAULT_REDUNDANCY
+    rtt_evidence_validity: float | None = None
+    scheduler: Scheduler | str = _DEFAULT_SCHEDULER
+    spread_chunk: int = _DEFAULTS["spread_chunk"]
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class Hooks:
+    """Callbacks run on the asyncio loop bound to this configuration.
+    Create the configuration on that loop or let its first use bind it.
+    A before_active hook can reject activation by raising. Its timeout
+    is in seconds. Keep synchronous callbacks short so they do not delay IO."""
+
     allow_connection_window_increase: Callable[[int], bool | Awaitable[bool]] | None = (
         field(default=None, compare=False)
     )
-    carrier_early_data: bool = _DEFAULTS["carrier_early_data"]
-    hold_first_flight: bool = _DEFAULTS["hold_first_flight"]
-    protocols: tuple[str, ...] | None = None
+    before_active_timeout: float | None = _DEFAULTS["before_active_timeout"]
+    before_active: Callable[[ActivePoint], Awaitable[None] | None] | None = field(
+        default=None, compare=False
+    )
+    inbound_join: Callable[[InboundJoin], None] | None = field(
+        default=None, compare=False
+    )
     logger: logging.Logger | None = field(default=None, repr=False, compare=False)
     tracer: Tracer | None = field(default=None, repr=False, compare=False)
-    shaping_limits: ShapingLimits | None = None
-    shaping_budget: ShapingBudget | None = None
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class ShapingConfig:
+    """Session shaping settings. Durations are seconds."""
+
+    budget: ShapingBudget | None = None
+    bundle: ShapingBundle | None = field(default=None, repr=False, compare=False)
+    by_carrier: Mapping[CarrierKind | str | None, str] | None = field(
+        default=None, compare=False
+    )
+    by_variant: Mapping[str, str] | None = field(default=None, compare=False)
     handshake_shaper: ShapingBundle | None = field(
         default=None, repr=False, compare=False
     )
-    shaping_bundle: ShapingBundle | None = field(
+    limits: ShapingLimits | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "limits", _freeze_config_value(self.limits))
+        object.__setattr__(self, "by_carrier", _freeze_config_value(self.by_carrier))
+        object.__setattr__(self, "by_variant", _freeze_config_value(self.by_variant))
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class RuntimeConfig:
+    """Session runtime settings. Durations are seconds."""
+
+    accounting_tickets: _zmux.AccountingTickets | None = field(
         default=None, repr=False, compare=False
     )
-    shaping: Mapping[CarrierKind | str | None, str] | None = field(
-        default=None, compare=False
-    )
-    shaping_by_variant: Mapping[str, str] | None = field(default=None, compare=False)
+    accounting: AccountingPolicy = AccountingPolicy()
+    clock_domain: _zmux.ClockDomain | None = None
+    protocols: tuple[str, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if self.protocols is not None:
+            object.__setattr__(self, "protocols", tuple(self.protocols))
+
+
+class _ConfigChanges(TypedDict, total=False):
+    enable_datagrams: bool
+    max_incoming_streams: int
+    max_incoming_uni_streams: int | Staged
+    memory_budget: _zmux.MemoryBudget | None
+    timeouts: Timeouts
+    windows: Windows
+    datagram: DatagramConfig
+    multipath: MultipathConfig
+    security: SecurityConfig
+    scheduling: Scheduling
+    hooks: Hooks
+    shaping: ShapingConfig
+    runtime: RuntimeConfig
+
+
+@dataclass(frozen=True, kw_only=True)
+class Config:
+    """Immutable session settings. Omission keeps the Rust defaults. Durations are seconds.
+    Listener sessions draw from the listener budget. Standalone sessions can share a MemoryBudget.
+    Datagram queue settings do not enable the service. Set enable_datagrams explicitly.
+    """
+
+    enable_datagrams: bool = _DEFAULTS["enable_datagrams"]
+    max_incoming_streams: int = _DEFAULTS["max_incoming_streams"]
+    """Concurrent peer bidirectional streams. When credit runs out, the peer's
+    open_bi waits and try_open_bi raises a retryable StreamError. Use
+    session.tuning.raise_incoming_streams(bidi=...) to raise the limit.
+    """
+    max_incoming_uni_streams: int | Staged = _DEFAULTS["max_incoming_uni_streams"]
+    memory_budget: _zmux.MemoryBudget | None = _DEFAULTS["memory_budget"]
+    timeouts: Timeouts = Timeouts()
+    windows: Windows = Windows()
+    datagram: DatagramConfig = DatagramConfig()
+    multipath: MultipathConfig = MultipathConfig()
+    security: SecurityConfig = SecurityConfig()
+    scheduling: Scheduling = Scheduling()
+    hooks: Hooks = Hooks()
+    shaping: ShapingConfig = ShapingConfig()
+    runtime: RuntimeConfig = RuntimeConfig()
     _native: Any = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        kw = {f.name: getattr(self, f.name) for f in dataclasses.fields(self) if f.init}
-        if kw["protocols"] is not None:
-            object.__setattr__(self, "protocols", tuple(kw["protocols"]))
-            kw["protocols"] = list(kw["protocols"])
-        if kw["shaping"] is not None:
-            kw["shaping"] = dict(kw["shaping"])
-            object.__setattr__(self, "shaping", kw["shaping"])
-        if kw["shaping_by_variant"] is not None:
-            kw["shaping_by_variant"] = dict(kw["shaping_by_variant"])
-            object.__setattr__(self, "shaping_by_variant", kw["shaping_by_variant"])
-        object.__setattr__(self, "_native", _zmux.Config(**kw))
+        # Check the Python containers before accessing their fields. Rust owns
+        # the settings themselves, including cross-field and range validation.
+        for name, group in _CONFIG_GROUPS:
+            if not isinstance(getattr(self, name), group):
+                raise _group_error(name, group)
+        if not isinstance(self.security.early_data, EarlyData):
+            raise _group_error("security.early_data", EarlyData)
+        paths = {
+            "datagram": self.datagram,
+            "datagram.queue_delay": self.datagram.queue_delay,
+            "datagram.receive_bytes": self.datagram.receive_bytes,
+            "datagram.receive_queue": self.datagram.receive_queue,
+            "datagram.send_bytes": self.datagram.send_bytes,
+            "datagram.send_queue": self.datagram.send_queue,
+            "datagram.stream_queue": self.datagram.stream_queue,
+            "enable_datagrams": self.enable_datagrams,
+            "hooks.allow_connection_window_increase": self.hooks.allow_connection_window_increase,
+            "hooks.before_active_timeout": self.hooks.before_active_timeout,
+            "hooks.before_active": self.hooks.before_active,
+            "hooks.inbound_join": self.hooks.inbound_join,
+            "hooks.logger": self.hooks.logger,
+            "hooks.tracer": self.hooks.tracer,
+            "max_incoming_streams": self.max_incoming_streams,
+            "max_incoming_uni_streams": self.max_incoming_uni_streams,
+            "memory_budget": self.memory_budget,
+            "multipath.join_early_hello": self.multipath.join_early_hello,
+            "multipath.max_lanes": self.multipath.max_lanes,
+            "multipath.resume_timeout": self.multipath.resume_timeout,
+            "runtime.accounting_tickets": self.runtime.accounting_tickets,
+            "runtime.accounting": self.runtime.accounting,
+            "runtime.clock_domain": self.runtime.clock_domain,
+            "runtime.protocols": self.runtime.protocols,
+            "scheduling.liveness": self.scheduling.liveness,
+            "scheduling.min_rtt_evidence_validity": self.scheduling.min_rtt_evidence_validity,
+            "scheduling.overflow_delay": self.scheduling.overflow_delay,
+            "scheduling.peer_quality_max_age": self.scheduling.peer_quality_max_age,
+            "scheduling.peer_quality": self.scheduling.peer_quality,
+            "scheduling.probation": self.scheduling.probation,
+            "scheduling.queue_delay_window": self.scheduling.queue_delay_window,
+            "scheduling.redundancy": self.scheduling.redundancy,
+            "scheduling.rtt_evidence_validity": self.scheduling.rtt_evidence_validity,
+            "scheduling.scheduler": self.scheduling.scheduler,
+            "scheduling.spread_chunk": self.scheduling.spread_chunk,
+            "security.allow_record_mode": self.security.allow_record_mode,
+            "security.early_data.carrier_early_data": self.security.early_data.carrier_early_data,
+            "security.early_data.hold_first_flight": self.security.early_data.hold_first_flight,
+            "security.epoch_policy": self.security.epoch_policy,
+            "multipath.pipe_auth": self.multipath.pipe_auth,
+            "security.record_policy": self.security.record_policy,
+            "security.session_crypto": self.security.session_crypto,
+            "shaping.budget": self.shaping.budget,
+            "shaping.bundle": self.shaping.bundle,
+            "shaping.by_carrier": self.shaping.by_carrier,
+            "shaping.by_variant": self.shaping.by_variant,
+            "shaping.handshake_shaper": self.shaping.handshake_shaper,
+            "shaping.limits": self.shaping.limits,
+            "timeouts.handshake_timeout": self.timeouts.handshake_timeout,
+            "timeouts.join_timeout": self.timeouts.join_timeout,
+            "timeouts.max_idle_timeout": self.timeouts.max_idle_timeout,
+            "windows.initial_connection_receive_window": self.windows.initial_connection_receive_window,
+            "windows.initial_stream_receive_window": self.windows.initial_stream_receive_window,
+            "windows.latency_budget": self.windows.latency_budget,
+            "windows.max_connection_receive_window": self.windows.max_connection_receive_window,
+            "windows.max_send_record": self.windows.max_send_record,
+            "windows.max_stream_receive_window": self.windows.max_stream_receive_window,
+            "windows.send_buffer": self.windows.send_buffer,
+            "multipath": self.multipath,
+        }
+        object.__setattr__(self, "_native", _zmux.Config(**paths))
 
-    def replace(self, **changes: Any) -> Config:
+    def replace(self, **changes: Unpack[_ConfigChanges]) -> Config:
         """A copy with `changes` applied."""
         return dataclasses.replace(self, **changes)
+
+
+_CONFIG_GROUPS = tuple(
+    (item.name, type(item.default))
+    for item in dataclasses.fields(Config)
+    if dataclasses.is_dataclass(item.default)
+)
+
+
+def _group_error(name: str, group: type) -> InvalidArgumentError:
+    error = InvalidArgumentError(
+        f"invalid {name}: pass {group.__name__} or omit the group"
+    )
+    error.kind = ErrorKind.INVALID_CONFIG
+    return error
+
+
+def _offered_copy(config: Config) -> Config:
+    """Copy the already snapshotted configuration without rebuilding it."""
+    return copy.copy(config)
 
 
 _LISTENER: Final[dict[str, Any]] = _zmux._listener_defaults()
@@ -4332,7 +4468,7 @@ _LISTENER: Final[dict[str, Any]] = _zmux._listener_defaults()
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class ListenerLimits:
-    """The bounds of a `Listener` that `Listener.set_limits` changes while it
+    """The bounds of a `Listener` that `Listener.limits` changes while it
     runs; `ListenerConfig.limits` gives the initial values, and the listener
     holds the live ones. `max_pending` (1024; `None`: unlimited) bounds every
     carrier before it enters a session, from its source slot through the
@@ -4342,9 +4478,21 @@ class ListenerLimits:
     bounds those of one source (counted as `source_prefix_v4` and
     `source_prefix_v6` say). `max_pending_per_session` (4) bounds the
     pending joins of one session. `max_suspended` (1024) bounds the
-    suspended sessions. `first_record_timeout` (2 s; no off setting) bounds
-    a carrier's first record. Change these limits with
-    `listener.set_limits(dataclasses.replace(listener.limits(), ...))`.
+    suspended sessions. `handshake_timeout` (10 s; `None`: no bound) bounds
+    each handshake of a carrier: its outer handshake, its admission response
+    and a handshake an inbound transform runs, from its arrival, a split
+    half's wait for its partner, and the new session's exchange of
+    transport parameters; an incoming session takes it from here, so the
+    `Config.timeouts.handshake_timeout` of the listener and of every configuration
+    its hooks select must stay at its default. `first_record_timeout`
+    (2 s; no off setting) bounds a carrier's first record.
+    `pending_join_timeout` (`DEFAULT_JOIN_TIMEOUT`; positive, at most
+    `MAX_JOIN_TIMEOUT`) bounds a join that names a session whose parameters
+    went out before it was published, from the lookup of its locator to its
+    end; a join to a published session has that session's
+    `Config.timeouts.join_timeout`. A carrier takes its timeouts once, when it
+    arrives; a change applies to the carriers after it. Change these limits with
+    `listener.limits = dataclasses.replace(listener.limits, ...)`.
     The listener's shared budget has its own `MemoryBudget.set_limit` method.
 
     A source is counted by its first `source_prefix_v4` bits (0 to 32;
@@ -4361,7 +4509,9 @@ class ListenerLimits:
     max_pending: int | None = _LISTENER["max_pending"]
     max_pending_per_source: int = _LISTENER["max_pending_per_source"]
     max_suspended: int = _LISTENER["max_suspended"]
+    handshake_timeout: float | None = _LISTENER["handshake_timeout"]
     first_record_timeout: float = _LISTENER["first_record_timeout"]
+    pending_join_timeout: float = _LISTENER["pending_join_timeout"]
     session_receive_growth_limit: int = _LISTENER["session_receive_growth_limit"]
     """Additional physical receive bytes per session above its bootstrap grant.
     Zero uses a quarter of the listener budget, or unlimited with no budget.
@@ -4377,10 +4527,9 @@ class ListenerConfig:
     the library's default; durations are seconds.
 
     Bounds: `limits` (a `ListenerLimits`) holds the initial values of the
-    bounds `Listener.set_limits` changes while it runs, the source prefixes
-    among them.
-    `handshake_timeout` (10 s) bounds carriers that have not proved
-    anything; it has no off setting. `max_record_size` (65535),
+    bounds `Listener.limits` changes while it runs: the source prefixes,
+    the handshake, first-record and pending-join timeouts among them.
+    `max_record_size` (65535),
     `accept_sessions` (`True`). `max_unaccepted` (1024; `None`: unlimited;
     0 refuses every session) bounds the sessions that completed
     establishment and wait for `Listener.accept`: sessions still
@@ -4448,27 +4597,53 @@ class ListenerConfig:
     refuses at once), until a use from a running loop binds the listener
     to that loop. `secure_server` runs Establish on
     every new carrier; it is a transform, so not together with
-    `inbound_transform`; its handshakes pay under the shaping budget of the
-    listener's `Config`, drawn once when the listener is made and shared by
-    the sessions reusing its shaping configuration. A `session_config` answer
-    with different shaping must still be able to accept the handshake's
-    receipts. `session_config(carrier)` runs once for every
-    carrier that starts a session, never for a join, and returns its
-    `Config`, or `None` for the listener's (or is `async` and resolves to
-    one within the handshake timeout); joins verify with the session's own. The
-    listener's memory budget and carrier-level bounds stay its own. An
-    invalid configuration, an exception or another value closes the carrier
-    without a byte, counted as `rejected`. `logger` receives the failures of
-    the listener's own callbacks that it contains; its sessions log through
-    their `Config.logger`. The listener's logger runs on its event loop.
-    A warning reports lines dropped when the log queue fills."""
+    `inbound_transform`; its handshakes pay under the budget of
+    `SecureServer(shaping_budget=...)`, the built-in lightweight one when
+    that is unset, apart from every session's.
+
+    Setup: three hooks see a carrier through its `CarrierIdentity`.
+    `offer_config(request)` is a plain callable that answers at once, on a
+    thread of the library and not on the event loop, so it must be quick,
+    must not block, and has no effect to undo: most carriers it is asked
+    for become no session. It returns the `Config` whose transport
+    parameters the carrier is sent before the listener knows what it
+    becomes, or `None` for the listener's. It is asked once whenever a shared
+    carrier or a secure handshake offers early parameters, including while
+    draining. The peer may act on the parameters it was sent: the session's
+    final configuration can only raise the stream limits and the connection
+    window. `session_config(request)` runs once for every carrier that
+    the listener decides to take as a new session (after it receives the
+    peer's parameters or the secure handshake commits). Drain refusals, joins
+    and lanes skip it. It returns its `Config`, or `None` for the offered one,
+    else the listener's (or is `async` and resolves to one within the
+    handshake timeout); joins verify with the session's own. The listener's
+    memory budget, its clock and the bounds of the setup stay its own.
+    `on_abandon(carrier, reason)` is a plain callable run on the event loop
+    exactly once for each carrier identified as a new session by the peer's
+    parameters or a successful secure handshake commit that never reaches
+    `accept`. This includes drain refusals and sessions still queued when
+    the listener closes. The host can release its state using the carrier
+    identity and `AbandonReason`.
+
+    `session_config` refuses a session by raising, as a gate's `commit`
+    does: `RefusalError(code, reason=...)` closes it with that application
+    close, `VerifyRejectedError` and `VerifyUnavailableError` with
+    `CONNECTION_REFUSED`. Any other exception, or a result that is neither a
+    `Config` nor `None`, is a failure of the host: reported as unraisable,
+    and the close is `INTERNAL_ERROR`. An invalid configuration, or one that
+    changes parameters the peer was sent, refuses with `CONNECTION_REFUSED`.
+    A carrier that was not sent parameters closes without a byte instead,
+    so every exception of `offer_config` does. All count as `rejected`. The hooks may call the listener, `close` included.
+    `logger` receives the failures of the listener's own callbacks that it
+    contains; its sessions log through their `Config.hooks.logger`. The
+    listener's logger runs on its event loop. A warning reports lines
+    dropped when the log queue fills."""
 
     limits: ListenerLimits = ListenerLimits()
     memory_budget: _zmux.MemoryBudget | None = _LISTENER["memory_budget"]
     """Budget shared by all sessions of this listener. `None` gives each
     listener its own 1 GiB. Pass `MemoryBudget(None)` for unlimited memory.
     Change a shared limit with `MemoryBudget.set_limit`."""
-    handshake_timeout: float = _LISTENER["handshake_timeout"]
     max_record_size: int = _LISTENER["max_record_size"]
     accept_sessions: bool = _LISTENER["accept_sessions"]
     max_unaccepted: int | None = _LISTENER["max_unaccepted"]
@@ -4491,20 +4666,26 @@ class ListenerConfig:
     fallback: Callable[[Takeover], Awaitable[None] | None] | None = field(
         default=None, compare=False
     )
+    offer_config: Callable[[OfferRequest], Config | None] | None = field(
+        default=None, compare=False
+    )
     session_config: (
-        Callable[[SessionCarrier], Config | Awaitable[Config | None] | None] | None
+        Callable[[SessionRequest], Config | Awaitable[Config | None] | None] | None
     ) = field(default=None, compare=False)
+    on_abandon: Callable[[CarrierIdentity, AbandonReason], object] | None = field(
+        default=None, compare=False
+    )
     logger: logging.Logger | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, kw_only=True)
 class Shaper:
-    """What `Session.shaper` is assigned to shape every outbound pipe: either
+    """What `Session.shaping.shaper` is assigned to shape every outbound pipe: either
     the JSON `definition`, or `by_kind` (definitions by carrier kind, the
     `None` key the default, for a pipe of no kind or of a kind not listed)
     and `by_variant` (by carrier variant, which come first; a pipe without a
     definition is not shaped); not both, and one of them (assign `None` to
-    `Session.shaper` to disable shaping). `limits` bounds the definitions,
+    `Session.shaping.shaper` to disable shaping). `limits` bounds the definitions,
     `seed` (for tests) makes every pipe draw the same deterministic sequence
     instead of the operating system's generator (never use it for real
     traffic), and `budget` is the spending budget (`None`: the built-in

@@ -14,10 +14,9 @@ PSK = bytes(32)
 
 def multipath(psk: bytes = PSK) -> zmux.Config:
     return zmux.Config(
-        session_policy=zmux.SessionPolicy(
-            limits=zmux.CapacityLimits(steady_attachments=4)
-        ),
-        pipe_auth=zmux.PipeAuth.psk(psk).with_end_to_end(),
+        multipath=zmux.MultipathConfig(
+            steady_attachments=4, pipe_auth=zmux.PipeAuth(psk=psk, end_to_end=True)
+        )
     )
 
 
@@ -41,7 +40,9 @@ async def publish(
     near, far = await connected_carriers()
     handling = asyncio.ensure_future(listener.handle_pipe(far))
     try:
-        return await zmux.Session.connect(near, config=config), handling
+        return await zmux.Session.start(
+            near, role=zmux.Role.CLIENT, config=config
+        ), handling
     except zmux.SessionClosedError as refused:
         return refused, handling
 
@@ -185,7 +186,7 @@ async def test_a_failing_pipe_attached_callback_leaves_the_session_alone(
             await handling
             error = await reported.get()
             assert isinstance(error, RuntimeError)
-            await client.ping()
+            await client.observation.ping()
 
 
 async def test_pipe_attached_covers_quic_connections(tls: Tls) -> None:
@@ -292,7 +293,9 @@ async def test_accept_releases_the_pending_slot_before_the_next_carrier() -> Non
     ):
         near, far = await connected_carriers()
         handling = asyncio.ensure_future(listener.handle_pipe(far))
-        client = await zmux.Session.connect(near, config=multipath())
+        client = await zmux.Session.start(
+            near, role=zmux.Role.CLIENT, config=multipath()
+        )
         # `accept` returns only once the bootstrap carrier gave its slots
         # back, whether or not its own setup call has returned yet, so a
         # carrier of the same session can take the one slot at once.

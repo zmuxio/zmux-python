@@ -6,9 +6,9 @@ import asyncio
 import contextlib
 import sys
 import textwrap
-from typing import Any
 
 import pytest
+import dataclasses
 import zmux
 from support import LOOPBACK, QUIET_LIVENESS, TEST_HOOKS, WATCHDOG, manual_clock
 from support import start_pending, tcp_pair, until
@@ -16,20 +16,20 @@ from support import start_pending, tcp_pair, until
 KEY = b"close-handoff---0123456789abcdef"
 
 
-def config(**kw: Any) -> zmux.Config:
+def config() -> zmux.Config:
     return zmux.Config(
-        session_policy=zmux.SessionPolicy(
-            limits=zmux.CapacityLimits(steady_attachments=6)
+        multipath=zmux.MultipathConfig(
+            steady_attachments=6, pipe_auth=zmux.PipeAuth(psk=KEY, end_to_end=True)
         ),
-        pipe_auth=zmux.PipeAuth.psk(KEY).with_end_to_end(),
-        **kw,
     )
 
 
 async def test_a_process_that_exits_after_wait_closed_reaches_the_peer() -> None:
     # The peer holds a session whose carrier ended for its resume timeout:
     # only the CONNECTION_CLOSE that the exiting process handed off ends it.
-    c = config(resume_timeout=60.0)
+    c = config().replace(
+        multipath=dataclasses.replace(config().multipath, resume_timeout=60.0)
+    )
     async with zmux.Listener(config=c) as listener:
         addr = await listener.serve_tcp("127.0.0.1", 0)
         for _ in range(3):
@@ -37,9 +37,8 @@ async def test_a_process_that_exits_after_wait_closed_reaches_the_peer() -> None
                 f"""
                 import asyncio, zmux
                 async def main():
-                    c = zmux.Config(session_policy=zmux.SessionPolicy(limits=zmux.CapacityLimits(steady_attachments=6)), resume_timeout=60.0,
-                                    pipe_auth=zmux.PipeAuth.psk({KEY!r}).with_end_to_end())
-                    s = await zmux.connect_tcp(*{addr!r}, config=c)
+                    c = zmux.Config(multipath=zmux.MultipathConfig(steady_attachments=6,resume_timeout=60.0,pipe_auth=zmux.PipeAuth(psk={KEY!r},end_to_end=True)))
+                    s = await zmux.Session.start(await zmux.dial_tcp(*{addr!r}),role=zmux.Role.CLIENT, config=c)
                     send, _ = await s.open_bi()
                     await send.write(b"hello")
                     s.abort(7, b"bye")
@@ -57,7 +56,9 @@ async def test_a_process_that_exits_after_wait_closed_reaches_the_peer() -> None
 async def test_close_does_not_block_and_wait_closed_follows_the_hand_off() -> None:
     async with zmux.Listener(config=config()) as listener:
         addr = await listener.serve_tcp("127.0.0.1", 0)
-        session = await zmux.connect_tcp(*addr, config=config())
+        session = await zmux.Session.start(
+            await zmux.dial_tcp(*addr), role=zmux.Role.CLIENT, config=config()
+        )
         server = await asyncio.wait_for(listener.accept(), 5)
         closing = await start_pending(session.wait_closed)
         session.abort(3, b"x")
@@ -78,7 +79,9 @@ async def test_a_graceful_close_reaches_the_peer_and_async_with_aborts_on_error(
 ):
     async with zmux.Listener(config=config()) as listener:
         addr = await listener.serve_tcp("127.0.0.1", 0)
-        session = await zmux.connect_tcp(*addr, config=config())
+        session = await zmux.Session.start(
+            await zmux.dial_tcp(*addr), role=zmux.Role.CLIENT, config=config()
+        )
         server = await asyncio.wait_for(listener.accept(), 5)
         session.close()
         session.close()
@@ -88,11 +91,15 @@ async def test_a_graceful_close_reaches_the_peer_and_async_with_aborts_on_error(
         assert peer.remote is True and peer.code == info.code
 
         # A normal exit closes and waits; an exception exit closes with ZMUX_CANCELLED.
-        async with await zmux.connect_tcp(*addr, config=config()):
+        async with await zmux.Session.start(
+            await zmux.dial_tcp(*addr), role=zmux.Role.CLIENT, config=config()
+        ):
             ok_server = await asyncio.wait_for(listener.accept(), 5)
         await asyncio.wait_for(ok_server.wait_closed(), 3)
         with pytest.raises(RuntimeError):
-            async with await zmux.connect_tcp(*addr, config=config()) as bad:
+            async with await zmux.Session.start(
+                await zmux.dial_tcp(*addr), role=zmux.Role.CLIENT, config=config()
+            ) as bad:
                 bad_server = await asyncio.wait_for(listener.accept(), 5)
                 raise RuntimeError("boom")
         peer = await asyncio.wait_for(bad_server.wait_closed(), 3)
@@ -120,13 +127,18 @@ async def test_failed_add_pipe_leaves_no_live_pipe(cancel: bool) -> None:
     join_timeout = 7
     async with asyncio.timeout(WATCHDOG), zmux.Listener(config=config()) as listener:
         addr = await listener.serve_tcp(LOOPBACK, 0)
-        c = config(
-            handshake_timeout=None,
-            join_timeout=60 if cancel else join_timeout,
-            clock_domain=clock.domain if clock else None,
-            liveness=QUIET_LIVENESS,
+        c = config().replace(
+            timeouts=zmux.Timeouts(
+                handshake_timeout=None, join_timeout=60 if cancel else join_timeout
+            ),
+            runtime=zmux.RuntimeConfig(clock_domain=clock.domain if clock else None),
+            scheduling=dataclasses.replace(
+                config().scheduling, liveness=QUIET_LIVENESS
+            ),
         )
-        async with await zmux.connect_tcp(*addr, config=c) as session:
+        async with await zmux.Session.start(
+            await zmux.dial_tcp(*addr), role=zmux.Role.CLIENT, config=c
+        ) as session:
             pipe, silent = zmux.adapter.pipe_pair()
             joining = asyncio.create_task(session.add_pipe(pipe))
             try:
@@ -151,9 +163,10 @@ async def test_failed_add_pipe_leaves_no_live_pipe(cancel: bool) -> None:
                 assert await silent.read() == b""
                 live = (zmux.OutboundState.JOINING, zmux.OutboundState.ACTIVE)
                 assert all(
-                    s.pipe == 0 or s.outbound not in live for s in session.pipe_stats()
+                    s.pipe == 0 or s.outbound not in live
+                    for s in session.observation.pipe_stats()
                 )
-                await session.ping()
+                await session.observation.ping()
             finally:
                 joining.cancel()
                 await asyncio.gather(joining, return_exceptions=True)
@@ -174,14 +187,26 @@ async def test_add_pipe_reports_the_settled_reason(
     limits = zmux.CapacityLimits(
         steady_attachments=4, local_carriers=1 if queued else None
     )
-    cfg = config(clock_domain=clock.domain, liveness=QUIET_LIVENESS)
-    client_cfg = cfg.replace(session_policy=zmux.SessionPolicy(limits=limits))
+    cfg = config().replace(
+        runtime=zmux.RuntimeConfig(clock_domain=clock.domain),
+        scheduling=dataclasses.replace(config().scheduling, liveness=QUIET_LIVENESS),
+    )
+    client_cfg = cfg.replace(
+        multipath=dataclasses.replace(
+            cfg.multipath,
+            steady_attachments=limits.steady_attachments,
+            join_headroom=limits.join_headroom,
+            local_carriers=limits.local_carriers,
+            pending_peer_joins=limits.pending_peer_joins,
+            recovery_burst=limits.recovery_burst,
+        )
+    )
     async with tcp_pair(client_cfg, cfg) as (client, peer, _):
         carrier, silent = zmux.adapter.pipe_pair()
         joining = await start_pending(lambda: client.add_pipe(carrier))
         try:
             if queued:
-                cap = client.capacity()
+                cap = client.membership.capacity()
                 assert cap.local_carriers == cap.local_carrier_limit == 1
             else:
                 # The Hello fixes the distinction between an admission
@@ -190,7 +215,9 @@ async def test_add_pipe_reports_the_settled_reason(
             if close:
                 client.abort(7)
             else:
-                client.set_session_policy(zmux.SessionPolicy(limits=limits, revision=1))
+                client.membership.session_policy = zmux.SessionPolicy(
+                    limits=limits, revision=1
+                )
             with pytest.raises(zmux.CapacityChangeError) as failure:
                 await joining
             error = failure.value
@@ -207,18 +234,31 @@ async def test_add_pipe_reports_the_settled_reason(
 
 async def test_capacity_exhaustion_and_queued_join_deadline() -> None:
     clock = manual_clock()
-    cfg = config(clock_domain=clock.domain, join_timeout=7, liveness=QUIET_LIVENESS)
+    cfg = config().replace(
+        runtime=zmux.RuntimeConfig(clock_domain=clock.domain),
+        timeouts=zmux.Timeouts(join_timeout=7),
+        scheduling=dataclasses.replace(config().scheduling, liveness=QUIET_LIVENESS),
+    )
     limits = zmux.CapacityLimits(steady_attachments=4, local_carriers=1)
-    client_cfg = cfg.replace(session_policy=zmux.SessionPolicy(limits=limits))
+    client_cfg = cfg.replace(
+        multipath=dataclasses.replace(
+            cfg.multipath,
+            steady_attachments=limits.steady_attachments,
+            join_headroom=limits.join_headroom,
+            local_carriers=limits.local_carriers,
+            pending_peer_joins=limits.pending_peer_joins,
+            recovery_burst=limits.recovery_burst,
+        )
+    )
     async with tcp_pair(client_cfg, cfg) as (client, peer, _):
-        cap = client.capacity()
+        cap = client.membership.capacity()
         request = zmux.ChangeRequest(
             observed=cap.observed,
             policy_revision=cap.policy_revision,
             add=(zmux.MemberSpec((zmux.AttachmentSpec(zmux.Directions.BOTH),)),),
         )
         with pytest.raises(zmux.JoinPendingError) as refused:
-            client.begin_change(request)
+            client.membership.begin_change(request)
         assert refused.value.kind == "Capacity"
         assert refused.value.retryable and refused.value.code is None
 
@@ -242,14 +282,26 @@ async def test_capacity_exhaustion_and_queued_join_deadline() -> None:
 
 async def test_add_pipe_keeps_authenticated_refusal_as_cause() -> None:
     clock = manual_clock()
-    cfg = config(clock_domain=clock.domain, liveness=QUIET_LIVENESS)
+    cfg = config().replace(
+        runtime=zmux.RuntimeConfig(clock_domain=clock.domain),
+        scheduling=dataclasses.replace(config().scheduling, liveness=QUIET_LIVENESS),
+    )
     limits = zmux.CapacityLimits(steady_attachments=2, join_headroom=0)
-    server_cfg = cfg.replace(session_policy=zmux.SessionPolicy(limits=limits))
+    server_cfg = cfg.replace(
+        multipath=dataclasses.replace(
+            cfg.multipath,
+            steady_attachments=limits.steady_attachments,
+            join_headroom=limits.join_headroom,
+            local_carriers=limits.local_carriers,
+            pending_peer_joins=limits.pending_peer_joins,
+            recovery_burst=limits.recovery_burst,
+        )
+    )
     async with tcp_pair(cfg, server_cfg) as (client, peer, listener):
         try:
             address = await listener.serve_tcp(LOOPBACK, 0)
             first = await client.add_pipe(await zmux.dial_tcp(*address))
-            await first.joined()
+            await first.wait_joined()
             with pytest.raises(zmux.JoinRefusedError) as refused:
                 await client.add_pipe(await zmux.dial_tcp(*address))
             error = refused.value
@@ -267,7 +319,9 @@ async def test_add_pipe_keeps_authenticated_refusal_as_cause() -> None:
 async def test_close_takes_a_code_and_reason_and_the_first_call_decides() -> None:
     async with zmux.Listener(config=config()) as listener:
         addr = await listener.serve_tcp("127.0.0.1", 0)
-        session = await zmux.connect_tcp(*addr, config=config())
+        session = await zmux.Session.start(
+            await zmux.dial_tcp(*addr), role=zmux.Role.CLIENT, config=config()
+        )
         server = await asyncio.wait_for(listener.accept(), 5)
         session.close(0x2A, b"replaced")
         session.close(5, b"later")  # the first call decides
@@ -278,7 +332,9 @@ async def test_close_takes_a_code_and_reason_and_the_first_call_decides() -> Non
         assert (peer.code, peer.reason, peer.remote) == (0x2A, b"replaced", True)
 
         # A plain close is the coded one with code 0 and an empty reason.
-        session = await zmux.connect_tcp(*addr, config=config())
+        session = await zmux.Session.start(
+            await zmux.dial_tcp(*addr), role=zmux.Role.CLIENT, config=config()
+        )
         server = await asyncio.wait_for(listener.accept(), 5)
         session.close()
         peer = await asyncio.wait_for(server.wait_closed(), 3)
@@ -292,7 +348,9 @@ async def test_close_takes_a_code_and_reason_and_the_first_call_decides() -> Non
 async def test_wait_closed_is_bounded_by_the_callers_timeout() -> None:
     async with zmux.Listener(config=config()) as listener:
         addr = await listener.serve_tcp("127.0.0.1", 0)
-        async with await zmux.connect_tcp(*addr, config=config()) as session:
+        async with await zmux.Session.start(
+            await zmux.dial_tcp(*addr), role=zmux.Role.CLIENT, config=config()
+        ) as session:
             server = await asyncio.wait_for(listener.accept(), 5)
             loop = asyncio.get_running_loop()
             scheduled: asyncio.Future[asyncio.Timeout] = loop.create_future()
@@ -308,7 +366,7 @@ async def test_wait_closed_is_bounded_by_the_callers_timeout() -> None:
                 with pytest.raises(TimeoutError):
                     await waiting
             # The timeout changed nothing: the session is usable.
-            assert await session.ping() >= 0
+            assert await session.observation.ping() >= 0
             session.close(7)
             async with asyncio.timeout(3):
                 info = await session.wait_closed()
@@ -322,7 +380,9 @@ async def test_a_slow_reader_still_reads_everything_ahead_of_the_close() -> None
     data = bytes(range(256)) * 1024  # 256 KiB
     async with zmux.Listener(config=config()) as listener:
         addr = await listener.serve_tcp("127.0.0.1", 0)
-        session = await zmux.connect_tcp(*addr, config=config())
+        session = await zmux.Session.start(
+            await zmux.dial_tcp(*addr), role=zmux.Role.CLIENT, config=config()
+        )
         server = await asyncio.wait_for(listener.accept(), 5)
         send, _ = await session.open_bi()
         await send.write(b"x")
@@ -349,7 +409,9 @@ async def test_stop_and_reset_in_the_read_drain_raise_exits_stay_quiet() -> None
     # session error, while the automatic cleanup of `async with` swallows it.
     async with zmux.Listener(config=config()) as listener:
         addr = await listener.serve_tcp("127.0.0.1", 0)
-        session = await zmux.connect_tcp(*addr, config=config())
+        session = await zmux.Session.start(
+            await zmux.dial_tcp(*addr), role=zmux.Role.CLIENT, config=config()
+        )
         server = await asyncio.wait_for(listener.accept(), 5)
         opened = []
         kept = []
@@ -363,7 +425,7 @@ async def test_stop_and_reset_in_the_read_drain_raise_exits_stay_quiet() -> None
         for _, recv in opened:
             await recv.wait_readable()
         server.close(0x2A, b"done")
-        await until(session, lambda: session.state is zmux.SessionState.CLOSING)
+        await until(session, lambda: session.info.state is zmux.SessionState.CLOSING)
         (send_a, recv_a), (send_b, recv_b) = opened
         with pytest.raises(zmux.ZmuxError):
             send_a.reset(1)
@@ -387,7 +449,9 @@ async def test_an_unread_fin_keeps_the_read_drain_open_for_a_late_read() -> None
     # with EOF, not with the session's error.
     async with zmux.Listener(config=config()) as listener:
         addr = await listener.serve_tcp("127.0.0.1", 0)
-        session = await zmux.connect_tcp(*addr, config=config())
+        session = await zmux.Session.start(
+            await zmux.dial_tcp(*addr), role=zmux.Role.CLIENT, config=config()
+        )
         server = await asyncio.wait_for(listener.accept(), 5)
         send, recv = await session.open_bi()
         await send.write(b"x")
@@ -396,7 +460,7 @@ async def test_an_unread_fin_keeps_the_read_drain_open_for_a_late_read() -> None
         await asyncio.wait_for(reply.finish(), 5)
         await recv.wait_readable()
         server.close(0x2A, b"done")
-        await until(session, lambda: session.state is zmux.SessionState.CLOSING)
+        await until(session, lambda: session.info.state is zmux.SessionState.CLOSING)
         assert await asyncio.wait_for(recv.read(4096), 5) == b""
         await asyncio.wait_for(server.wait_closed(), 5)
         await asyncio.wait_for(session.wait_closed(), 5)

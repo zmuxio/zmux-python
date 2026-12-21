@@ -247,9 +247,10 @@ async def test_controlled_splice_counts_late_grant_before_admission() -> None:
 
 async def test_splice_refunds_accepted_bytes_before_first_handoff() -> None:
     config = zmux.Config(
-        pipe_auth=zmux.PipeAuth.psk(bytes(32)).with_end_to_end(),
-        liveness=QUIET_LIVENESS,
-        resume_timeout=60,
+        multipath=zmux.MultipathConfig(
+            pipe_auth=zmux.PipeAuth(psk=bytes(32), end_to_end=True), resume_timeout=60
+        ),
+        scheduling=zmux.Scheduling(liveness=QUIET_LIVENESS),
     )
     limiter = Recording()
     async with (
@@ -259,7 +260,9 @@ async def test_splice_refunds_accepted_bytes_before_first_handoff() -> None:
     ):
         address = await listener.serve_tcp(LOOPBACK, 0)
         async with (
-            await zmux.connect_tcp(*address, config=config) as relay_out,
+            await zmux.Session.start(
+                await zmux.dial_tcp(*address), role=zmux.Role.CLIENT, config=config
+            ) as relay_out,
             await listener.accept() as sink,
         ):
             try:
@@ -270,7 +273,7 @@ async def test_splice_refunds_accepted_bytes_before_first_handoff() -> None:
                 await outbound.send.flush()
                 server = await sink.accept_bi()
                 assert server.recv.id == outbound.send.id
-                await relay_out.ping()
+                await relay_out.observation.ping()
                 relay_out.pipes()[0].abort()
                 async for event in relay_out.events():
                     if isinstance(event, zmux.SessionSuspended):
@@ -359,10 +362,10 @@ async def test_unready_datagram_can_be_overtaken() -> None:
         first = await ctl.a_to_b.inject(b"first", kind="datagram", context=1)
         second = await ctl.a_to_b.inject(b"second", kind="datagram", context=2)
         assert (await second.disposition()).enqueued_items == 1
-        assert await b.recv.read_datagram() == (2, b"second")
+        assert await b.recv.receive_datagram() == (2, b"second")
         resume.resume()
         assert (await first.disposition()).enqueued_items == 1
-        assert await b.recv.read_datagram() == (1, b"first")
+        assert await b.recv.receive_datagram() == (1, b"first")
         await finish(a, b)
         assert await a.recv.read_to_end() == await b.recv.read_to_end() == b""
         await relay

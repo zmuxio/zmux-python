@@ -28,14 +28,14 @@ const DEPTH: usize = 8;
 /// carrier. Bytes a listener already read from the carrier come first.
 #[pyclass(frozen, module = "zmux")]
 pub(crate) struct CarrierStream {
-    r: Arc<Mutex<Option<ReadHalf<zmux::PipeStream>>>>,
-    w: Arc<Mutex<Option<WriteHalf<zmux::PipeStream>>>>,
+    r: Arc<Mutex<Option<ReadHalf<zmux::adapter::PipeStream>>>>,
+    w: Arc<Mutex<Option<WriteHalf<zmux::adapter::PipeStream>>>>,
     /// Bytes of reads cancelled as they completed, shared by the handles.
     unread: Arc<Returned<Bytes>>,
 }
 
 impl CarrierStream {
-    pub(crate) fn new(s: zmux::PipeStream) -> Self {
+    pub(crate) fn new(s: zmux::adapter::PipeStream) -> Self {
         let (r, w) = tokio::io::split(s);
         Self {
             r: Arc::new(Mutex::new(Some(r))),

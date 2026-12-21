@@ -90,7 +90,9 @@ async def test_inbound_transform_wraps_and_sees_the_admitted_value() -> None:
         pipe = await zmux.dial_tcp(*addr, carrier_credential=Cred())
         pipe = await pipe.wrap(xor_layer(0x5A))
         async with asyncio.timeout(10):
-            client_task = asyncio.ensure_future(zmux.Session.connect(pipe))
+            client_task = asyncio.ensure_future(
+                zmux.Session.start(pipe, role=zmux.Role.CLIENT)
+            )
             server = await listener.accept()
             client = await client_task
             assert server.admitted == {"user": "u"} and client.admitted is None
@@ -115,7 +117,7 @@ async def test_websocket_dials_validate_the_same_request_target(url: str) -> Non
     with pytest.raises(zmux.InvalidArgumentError) as direct:
         await zmux.dial_websocket(url)
     with pytest.raises(zmux.InvalidArgumentError) as candidate:
-        zmux.Candidate.websocket(url)
+        zmux.control.Candidate.websocket(url)
     assert str(direct.value) == str(candidate.value)
 
 
@@ -126,13 +128,16 @@ async def test_a_failing_transform_is_a_setup_failure() -> None:
 
     async with zmux.Listener(
         listener_config=zmux.ListenerConfig(
-            inbound_transform=transform, handshake_timeout=2
+            inbound_transform=transform,
+            limits=zmux.ListenerLimits(handshake_timeout=2),
         )
     ) as listener:
         addr = await listener.serve_tcp("127.0.0.1", 0)
         with pytest.raises(zmux.ZmuxError):
             async with asyncio.timeout(10):
-                await zmux.connect_tcp(*addr)
+                await zmux.Session.start(
+                    await zmux.dial_tcp(*addr), role=zmux.Role.CLIENT
+                )
         # Counted once the listener's handling returned, which may follow
         # the client's view of the close.
         await until(listener, lambda: listener.stats().setup_failures >= 1)
@@ -152,7 +157,9 @@ def test_a_listener_made_without_a_loop_binds_its_hooks_at_first_use() -> None:
     async def main() -> None:
         async with listener:
             addr = await listener.serve_tcp("127.0.0.1", 0)
-            async with await zmux.connect_tcp(*addr):
+            async with await zmux.Session.start(
+                await zmux.dial_tcp(*addr), role=zmux.Role.CLIENT
+            ):
                 async with asyncio.timeout(5):
                     async with await listener.accept():
                         pass
@@ -199,10 +206,10 @@ def test_write_overhead_bounds() -> None:
 
 async def test_an_unknown_join_goes_to_on_reject() -> None:
     config = zmux.Config(
-        session_policy=zmux.SessionPolicy(
-            limits=zmux.CapacityLimits(steady_attachments=8)
-        ),
-        pipe_auth=zmux.PipeAuth.psk(b"k" * 32).with_end_to_end(),
+        multipath=zmux.MultipathConfig(
+            steady_attachments=8,
+            pipe_auth=zmux.PipeAuth(psk=b"k" * 32, end_to_end=True),
+        )
     )
     asked: list[zmux.RejectInfo] = []
 
@@ -224,7 +231,9 @@ async def test_an_unknown_join_goes_to_on_reject() -> None:
         server = asyncio.ensure_future(echo(home))
         async with (
             asyncio.timeout(10),
-            await zmux.connect_tcp(*addr, config=config) as session,
+            await zmux.Session.start(
+                await zmux.dial_tcp(*addr), role=zmux.Role.CLIENT, config=config
+            ) as session,
         ):
             with pytest.raises(zmux.ZmuxError):
                 await session.add_pipe(await zmux.dial_tcp(*other_addr))
@@ -240,9 +249,11 @@ async def test_pipe_loss_statistics() -> None:
     async with zmux.Listener() as listener:
         addr = await listener.serve_tcp("127.0.0.1", 0)
         server = asyncio.ensure_future(echo(listener))
-        async with await zmux.connect_tcp(*addr) as session:
+        async with await zmux.Session.start(
+            await zmux.dial_tcp(*addr), role=zmux.Role.CLIENT
+        ) as session:
             await round_trip(session)
-            (st,) = session.pipe_stats()
+            (st,) = session.observation.pipe_stats()
             assert st.bytes_lost in (0, None) and st.records_lost in (0, None)
             sample = st.carrier_sample
             # A native provider begins reading on demand. Its first snapshot
@@ -259,7 +270,7 @@ async def test_pipe_loss_statistics() -> None:
                 elif sample.source is zmux.CarrierSource.LINUX_TCP_INFO:
                     assert isinstance(sample.counts, zmux.TcpSegmentCounters)
                     assert sample.counts.data_segs_out >= 0
-                assert session.pipe_stats()[0].carrier_sample == sample
+                assert session.observation.pipe_stats()[0].carrier_sample == sample
         server.cancel()
 
 
@@ -285,9 +296,9 @@ EXIT_SCRIPT = textwrap.dedent(
     async def main():
         listener = zmux.Listener(listener_config=zmux.ListenerConfig(admission=zmux.Admission(decide, peek=0), inbound_transform=transform))
         addr = await listener.serve_tcp("127.0.0.1", 0)
-        first = asyncio.create_task(zmux.connect_tcp(*addr))
+        first = asyncio.create_task(zmux.Session.start(await zmux.dial_tcp(*addr),role=zmux.Role.CLIENT))
         await transforming.wait()
-        second = asyncio.create_task(zmux.connect_tcp(*addr))
+        second = asyncio.create_task(zmux.Session.start(await zmux.dial_tcp(*addr),role=zmux.Role.CLIENT))
         await deciding.wait()
         assert not first.done() and not second.done()
         globals()["held"] = (listener, first, second)
@@ -353,7 +364,7 @@ async def test_a_tls_layer(tmp_path: Path) -> None:
         server = asyncio.ensure_future(echo(listener))
         async with asyncio.timeout(10):
             pipe = await (await zmux.dial_tcp(*addr)).wrap(client_tls)
-            async with await zmux.Session.connect(pipe) as session:
+            async with await zmux.Session.start(pipe, role=zmux.Role.CLIENT) as session:
                 await round_trip(session, b"t" * 300_000)
         server.cancel()
 

@@ -40,7 +40,7 @@ fn admission_error(error: ReserveError, handle: &zmux::StreamHandle) -> PyErr {
     use std::task::{Context, Poll, Waker};
     if matches!(error, ReserveError::Closed)
         && let Poll::Ready(Err(cause)) =
-            std::pin::pin!(handle.writable()).poll(&mut Context::from_waker(Waker::noop()))
+            std::pin::pin!(handle.wait_writable()).poll(&mut Context::from_waker(Waker::noop()))
     {
         return stream_err(cause);
     }
@@ -117,7 +117,8 @@ fn try_shared(stream: &mut zmux::SendStream, mut view: Chunk) -> PyResult<usize>
     if view.len() == 1 {
         return stream.try_write_chunk(&mut view).map_err(stream_err);
     }
-    match stream.try_reserve_chunk_prefix(&view, 1, 0, Attribution::Core) {
+    let options = zmux::WriteOptions::default();
+    match stream.try_reserve_chunk_prefix(&view, 1, 0, Attribution::Core, &options) {
         Ok(ticket) => {
             let len = ticket.len();
             accepted(ticket.commit_chunk(view.slice(..len)))
@@ -128,7 +129,8 @@ fn try_shared(stream: &mut zmux::SendStream, mut view: Chunk) -> PyResult<usize>
 }
 
 fn prefix(stream: &zmux::SendStream, len: usize) -> PyResult<Option<WriteReservation>> {
-    match stream.try_reserve_prefix(len, 1, 0, Attribution::Core) {
+    let options = zmux::WriteOptions::default();
+    match stream.try_reserve_prefix(len, 1, 0, Attribution::Core, &options) {
         Ok(grant) => Ok(Some(grant)),
         Err(ReserveError::Exhausted) => Ok(None),
         Err(e) => Err(admission_error(e, &stream.handle())),
@@ -144,17 +146,15 @@ pub(super) fn wait_input<'py>(
     let input = Input::new(data)?;
     rt::future_into_py(data.py(), async move {
         let stream = part.get().0.acquire().await?;
-        let copy = stream.reserve(1, 0, Attribution::Core);
-        let result = if let Input::Shared(chunk) = input {
-            let first = chunk.slice(..1);
-            let shared = stream.reserve_chunk(&first, 0, Attribution::Core);
-            tokio::pin!(copy, shared);
-            tokio::select! {
-                r = &mut shared => if matches!(r, Err(ReserveError::Impossible)) { copy.await } else { r },
-                r = &mut copy => if matches!(r, Err(ReserveError::Impossible)) { shared.await } else { r },
+        let options = zmux::WriteOptions::default();
+        // A single Rust writer ticket prices both a shared root and its compact prefix.
+        let result = match input {
+            Input::Shared(chunk) => {
+                stream
+                    .reserve_chunk(&chunk.slice(..1), 0, Attribution::Core, &options)
+                    .await
             }
-        } else {
-            copy.await
+            Input::Copy(_) => stream.reserve(1, 0, Attribution::Core, &options).await,
         };
         result
             .map(drop)
@@ -195,11 +195,12 @@ pub(super) fn all<'py>(
     rt::future_on_loop(py, async move {
         let stream = part.get().0.acquire().await?;
         let mut offset = 0;
+        let options = zmux::WriteOptions::default();
         while offset < input.len {
             let grant = match prefix(&stream, input.len - offset)? {
                 Some(grant) => grant,
                 None => stream
-                    .reserve(1, 0, Attribution::Core)
+                    .reserve(1, 0, Attribution::Core, &options)
                     .await
                     .map_err(|e| admission_error(e, &stream.handle()))?,
             };
@@ -305,12 +306,7 @@ impl WriteBatch {
             Input::Shared(view) => {
                 let ticket = py
                     .detach(|| {
-                        handle.try_reserve_chunk_with(
-                            &view,
-                            metadata,
-                            Attribution::Asyncio,
-                            &options,
-                        )
+                        handle.try_reserve_chunk(&view, metadata, Attribution::Asyncio, &options)
                     })
                     .map_err(|e| admission_error(e, handle))?;
                 (Payload::Shared(view), ticket)
@@ -318,12 +314,7 @@ impl WriteBatch {
             Input::Copy(export) => {
                 let ticket = py
                     .detach(|| {
-                        handle.try_reserve_with(
-                            export.len,
-                            metadata,
-                            Attribution::Asyncio,
-                            &options,
-                        )
+                        handle.try_reserve(export.len, metadata, Attribution::Asyncio, &options)
                     })
                     .map_err(|e| admission_error(e, handle))?;
                 // Freeze synchronously in one unique exact-size root.
@@ -434,7 +425,7 @@ impl WriteBatch {
 #[pyclass(frozen, module = "zmux._zmux", name = "_TestChunkGrant")]
 pub(super) struct TestChunkGrant {
     pending: StdMutex<Option<(Chunk, WriteReservation)>>,
-    root: zmux::WeakChunk,
+    root: zmux::adapter::WeakChunk,
 }
 
 #[cfg(feature = "test-hooks")]
@@ -444,7 +435,12 @@ impl TestChunkGrant {
             return Err(PyTypeError::new_err("expected an immutable bytes root"));
         };
         let mut ticket = handle
-            .try_reserve_chunk(&view, 0, Attribution::Asyncio)
+            .try_reserve_chunk(
+                &view,
+                0,
+                Attribution::Asyncio,
+                &zmux::WriteOptions::default(),
+            )
             .map_err(|e| admission_error(e, handle))?;
         ticket.mark_queued();
         Ok(Self {

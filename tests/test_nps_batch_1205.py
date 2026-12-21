@@ -50,13 +50,13 @@ async def test_wait_held_settles_and_a_release_clears_it() -> None:
     async with multipath() as (client, _server, addr):
         pipe = await client.add_pipe(await zmux.dial_tcp(*addr))
         await pipe.wait_attached()
-        pipe.set_hold(True)
+        pipe.update(hold=True)
         async with asyncio.timeout(5):
             await pipe.wait_held()
         assert pstats(pipe).hold_settled is True
         event = await next_event(client, zmux.PipeHoldSettled)
         assert event.pipe == pipe.id and event.held_by == frozenset({"local"})
-        pipe.set_hold(False)
+        pipe.update(hold=False)
         assert pstats(pipe).hold_settled is False
         with pytest.raises(zmux.PipeNotHeldError):
             await pipe.wait_held()
@@ -66,7 +66,7 @@ async def test_wait_held_is_cancel_safe_and_a_release_ends_the_wait() -> None:
     async with multipath() as (client, _server, addr):
         pipe = await client.add_pipe(await zmux.dial_tcp(*addr))
         await pipe.wait_attached()
-        pipe.set_hold(True)
+        pipe.update(hold=True)
         waiting = asyncio.ensure_future(pipe.wait_held())
         waiting.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -74,7 +74,7 @@ async def test_wait_held_is_cancel_safe_and_a_release_ends_the_wait() -> None:
         assert pstats(pipe).held_by == frozenset({"local"})
         async with asyncio.timeout(5):
             await pipe.wait_held()
-        pipe.set_hold(False)
+        pipe.update(hold=False)
         with pytest.raises(zmux.PipeNotHeldError):
             await pipe.wait_held()
 
@@ -99,11 +99,11 @@ async def test_pipe_stats_carry_the_latest_rtt_and_the_member() -> None:
 # ---- B: candidate rekeying -----------------------------------------------------------------------
 
 
-def candidate(identity: str, key: str) -> zmux.Candidate:
+def candidate(identity: str, key: str) -> zmux.control.Candidate:
     async def dial(request: zmux.OpenRequest) -> tuple[zmux.PipeIo]:
         raise OSError("not dialled")
 
-    return zmux.Candidate.custom(
+    return zmux.control.Candidate.custom(
         "streaming",
         layout=(zmux.AttachmentSpec(zmux.Directions.BOTH),),
         open=dial,
@@ -111,27 +111,27 @@ def candidate(identity: str, key: str) -> zmux.Candidate:
 
 
 async def test_rekey_candidates_is_atomic_and_validated() -> None:
-    controller = zmux.SessionController(
+    controller = zmux.control.SessionController(
         "rekey", candidates=[candidate("one", "net-a"), candidate("two", "net-a")]
     )
     controller.rekey_candidates({"one": "net-b", "two": "net-b"})
-    with pytest.raises(zmux.SessionControllerError):
+    with pytest.raises(zmux.control.SessionControllerError):
         controller.rekey_candidates({"one": "net-c", "missing": "net-c"})
-    with pytest.raises(zmux.SessionControllerError):
+    with pytest.raises(zmux.control.SessionControllerError):
         controller.rekey_candidates({"one": ""})
     controller.rekey_candidates({})
     controller.close()
-    with pytest.raises(zmux.SessionControllerError):
+    with pytest.raises(zmux.control.SessionControllerError):
         controller.rekey_candidates({"one": "net-d"})
 
 
 async def test_rekey_candidates_moves_the_experience_namespace() -> None:
-    cache = zmux.CarrierCache()
-    controller = zmux.SessionController(
+    cache = zmux.control.CarrierCache()
+    controller = zmux.control.SessionController(
         "rekey-cache", candidates=[candidate("one", "net-a")], cache=cache
     )
     source = cache.register_report_source("net-a", kind="streaming")
-    assert cache.report(source, sequence=1, outcome=zmux.CacheOutcome.FAILED)
+    assert cache.report(source, sequence=1, outcome=zmux.control.CacheOutcome.FAILED)
     controller.rekey_candidates({"one": "net-b"})
     assert cache.score("net-a", kind="streaming").attempts == 1
     assert cache.score("net-b", kind="streaming").attempts == 0
@@ -143,13 +143,13 @@ async def test_rekey_candidates_moves_the_experience_namespace() -> None:
 
 
 def scored(quantizer: Callable[[float], float] | None, rtt: float) -> float:
-    cache = zmux.CarrierCache(rtt_quantizer=quantizer)
+    cache = zmux.control.CarrierCache(rtt_quantizer=quantizer)
     source = cache.register_report_source("key", kind="streaming")
-    observation = zmux.CarrierObservation(rtt=rtt, valid_for=60.0)
+    observation = zmux.control.CarrierObservation(rtt=rtt, valid_for=60.0)
     assert cache.report(
         source,
         sequence=1,
-        outcome=zmux.CacheOutcome.PERFORMANCE,
+        outcome=zmux.control.CacheOutcome.PERFORMANCE,
         observation=observation,
     )
     return cache.score("key", kind="streaming").score
@@ -171,7 +171,7 @@ def test_rtt_quantizer_failures_score_the_rtt_unchanged() -> None:
 
     assert scored(broken, 0.061) == scored(None, 0.061)
     with pytest.raises(TypeError):
-        zmux.CarrierCache(rtt_quantizer=5)  # type: ignore[arg-type]
+        zmux.control.CarrierCache(rtt_quantizer=5)  # type: ignore[arg-type]
 
 
 # ---- E: per-Handle server keys -------------------------------------------------------------------
@@ -281,7 +281,11 @@ async def test_without_a_default_key_a_handle_needs_its_own() -> None:
                     handle=HANDLE_B,
                     psk=PSK_B,
                 )
-    assert [r.reason for r in rejected] == ["no_static_key"]
+    # A Handle whose resolution names no key, with no default, is a gate error
+    # that keeps its cause.
+    assert [r.reason for r in rejected] == ["gate_error"]
+    assert isinstance(rejected[0].error, ValueError)
+    assert "no static key" in str(rejected[0].error)
 
 
 def test_a_default_key_is_required_for_a_profile_without_handle() -> None:
@@ -296,8 +300,8 @@ def test_a_default_key_is_required_for_a_profile_without_handle() -> None:
 def test_datagram_send_bytes_and_copy_counters() -> None:
     import zmux
 
-    assert zmux.Config().datagram_send_bytes == 1 << 20
-    assert "send_bytes" not in zmux.DatagramConfig.__dataclass_fields__
+    assert zmux.Config().datagram.send_bytes == 1 << 20
+    assert "send_bytes" in zmux.DatagramConfig.__dataclass_fields__
     assert "open_fence" not in zmux.DatagramReplicaDegradation._fields
     fields = zmux.SessionStats.__annotations__
     for name in (

@@ -1211,11 +1211,10 @@ fn splice_start<'p>(
         policy.forwarding = opts;
         let (ctl, future): (_, Pin<Box<dyn Future<Output = core::SpliceResult> + Send>>) =
             if packets {
-                let (ctl, fut) =
-                    core::controlled_splice_packets(a, b, policy).map_err(value_err)?;
+                let (ctl, fut) = core::start_splice_packets(a, b, policy).map_err(value_err)?;
                 (ctl, Box::pin(fut))
             } else {
-                let (ctl, fut) = core::controlled_splice(a, b, policy).map_err(value_err)?;
+                let (ctl, fut) = core::start_splice(a, b, policy).map_err(value_err)?;
                 (ctl, Box::pin(fut))
             };
         for claim in [&mut ab, &mut ba].into_iter().flatten() {

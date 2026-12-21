@@ -63,7 +63,7 @@ async def test_blocked_splice_limiter_leaves_other_sessions_alive() -> None:
             await send.finish()
             await limiter.entered.wait()
             assert not relaying.done()
-            await x.ping()
+            await x.observation.ping()
             limiter.released.set()
             assert await sinking == 50_000
             assert await recv.read_to_end() == b""
@@ -75,7 +75,7 @@ if sys.platform != "win32":
     @pytest.mark.filterwarnings("ignore::DeprecationWarning")
     async def test_a_child_forked_after_use_raises() -> None:
         async with pair() as (c, _s):
-            await c.ping()
+            await c.observation.ping()
             r, w = os.pipe()
             pid = os.fork()
             if pid == 0:  # pragma: no cover - the child
@@ -122,9 +122,9 @@ def test_exit_with_sessions_open_and_hooks_firing() -> None:
                 pass
 
         async def main():
-            listener = zmux.Listener(config=zmux.Config(logger=Log()))
+            listener = zmux.Listener(config=zmux.Config(hooks=zmux.Hooks(logger=Log())))
             addr = await listener.serve_tcp("127.0.0.1", 0)
-            c = await zmux.Session.connect(await zmux.dial_tcp(*addr))
+            c = await zmux.Session.start(await zmux.dial_tcp(*addr),role=zmux.Role.CLIENT)
             s = await listener.accept()
             send, recv = await c.open_bi()
             await send.write(b"x" * 100000)
@@ -145,7 +145,7 @@ def test_exit_with_operations_pending() -> None:
         async def main():
             listener = zmux.Listener()
             addr = await listener.serve_tcp("127.0.0.1", 0)
-            c = await zmux.Session.connect(await zmux.dial_tcp(*addr))
+            c = await zmux.Session.start(await zmux.dial_tcp(*addr),role=zmux.Role.CLIENT)
             s = await listener.accept()
             loop = asyncio.get_running_loop()
             original = loop.create_future
@@ -199,7 +199,7 @@ def test_loops_on_threads_of_their_own() -> None:
     async def work() -> int:
         async with pair() as (c, s):
             for _ in range(20):
-                await c.ping()
+                await c.observation.ping()
             send, _ = await c.open_bi()
             await send.write(b"t" * 1000)
             await send.finish()
@@ -225,7 +225,7 @@ async def test_metadata_while_a_read_waits() -> None:
         out, recv = await asyncio.wait_for(s.accept_bi(), 5)
         assert await recv.read(1) == b"x"
         reading = await start_pending(recv.read)
-        writing = asyncio.ensure_future(out.writable())
+        writing = asyncio.ensure_future(out.wait_writable())
         assert not reading.done()
         assert recv.id == out.id is not None
         assert recv.stats().bytes_read == 1
@@ -245,7 +245,7 @@ async def test_try_write_right_after_cancelled_waits() -> None:
         out, inbound = await asyncio.wait_for(s.accept_bi(), 5)
         await inbound.read(1)
         reading = await start_pending(recv.read)
-        waiting = asyncio.ensure_future(send.writable())
+        waiting = asyncio.ensure_future(send.wait_writable())
         reading.cancel()
         await asyncio.gather(reading, waiting, return_exceptions=True)
         # Nothing is busy: the cancelled read and the readiness wait hold no part.

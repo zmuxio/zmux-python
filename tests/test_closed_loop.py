@@ -12,15 +12,16 @@ from zmux._zmux import pipe_pair
 
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
 def test_a_decider_of_a_closed_loop_refuses_at_once() -> None:
-    calls: list[zmux.SessionCarrier] = []
+    calls: list[zmux.SessionRequest] = []
 
-    def session_config(carrier: zmux.SessionCarrier) -> zmux.Config | None:
-        calls.append(carrier)
+    def session_config(request: zmux.SessionRequest) -> zmux.Config | None:
+        calls.append(request)
         return None
 
     li = zmux.Listener(
         listener_config=zmux.ListenerConfig(
-            session_config=session_config, handshake_timeout=30
+            session_config=session_config,
+            limits=zmux.ListenerLimits(handshake_timeout=30),
         )
     )
 
@@ -32,11 +33,20 @@ def test_a_decider_of_a_closed_loop_refuses_at_once() -> None:
 
     async def refused() -> None:
         pipe = await zmux.dial_tcp(*addr)
-        with pytest.raises(zmux.ZmuxError):
-            async with asyncio.timeout(5):
-                await zmux.Session.connect(
-                    pipe, config=zmux.Config(handshake_timeout=20)
+        # The listener's parameters went out; its hook then failed, and that
+        # close may arrive before `connect` returns, or after.
+        async with asyncio.timeout(5):
+            closed: zmux.SessionClosedError | None
+            try:
+                session = await zmux.Session.start(
+                    pipe,
+                    role=zmux.Role.CLIENT,
+                    config=zmux.Config(timeouts=zmux.Timeouts(handshake_timeout=20)),
                 )
+                closed = await session.wait_closed()
+            except zmux.TransportClosedError as e:
+                closed = e
+        assert isinstance(closed, zmux.TransportClosedError)
 
     asyncio.run(refused())
     assert calls == []
@@ -45,7 +55,9 @@ def test_a_decider_of_a_closed_loop_refuses_at_once() -> None:
         async with li:
             async with asyncio.timeout(5):
                 async with (
-                    await zmux.connect_tcp(*addr) as _c,
+                    await zmux.Session.start(
+                        await zmux.dial_tcp(*addr), role=zmux.Role.CLIENT
+                    ) as _c,
                     await li.accept() as _s,
                 ):
                     pass
@@ -71,13 +83,15 @@ def test_events_of_a_closed_loop_are_dropped_and_not_reported() -> None:
             seen.append(("closed", session))
             notifications.notify()
 
-    config = zmux.Config(tracer=Trace())
+    config = zmux.Config(hooks=zmux.Hooks(tracer=Trace()))
     li = zmux.Listener()
     held: dict[str, zmux.Session] = {}
 
     async def first() -> tuple[str, int]:
         address = await li.serve_tcp(LOOPBACK, 0)
-        held["c"] = await zmux.connect_tcp(*address, config=config)
+        held["c"] = await zmux.Session.start(
+            await zmux.dial_tcp(*address), role=zmux.Role.CLIENT, config=config
+        )
         held["s"] = await asyncio.wait_for(li.accept(), 5)
         await until(notifications, lambda: seen)
         return address
@@ -96,7 +110,9 @@ def test_events_of_a_closed_loop_are_dropped_and_not_reported() -> None:
         # `li` first: its use binds it to this loop.
         async with (
             li,
-            await zmux.connect_tcp(*addr, config=config) as c,
+            await zmux.Session.start(
+                await zmux.dial_tcp(*addr), role=zmux.Role.CLIENT, config=config
+            ) as c,
             await asyncio.wait_for(li.accept(), 5),
         ):
             await until(notifications, lambda: ("established", c.id) in seen)

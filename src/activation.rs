@@ -1,5 +1,5 @@
 //! The acceptor's activation hook, the inbound Join report and the listener's
-//! attachment callback (`Config.before_active`, `Config.inbound_join`,
+//! attachment callback (`Config.hooks.before_active`, `Config.hooks.inbound_join`,
 //! `ListenerConfig.on_pipe_attached`).
 
 use std::sync::Arc;

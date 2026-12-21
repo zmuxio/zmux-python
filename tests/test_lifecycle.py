@@ -48,12 +48,14 @@ async def test_read_datagram_lets_a_read_go_on() -> None:
     config = zmux.Config(enable_datagrams=True)
     async with zmux.Listener(config=config) as listener:
         addr = await listener.serve_tcp("127.0.0.1", 0)
-        c = await zmux.Session.connect(await zmux.dial_tcp(*addr), config=config)
+        c = await zmux.Session.start(
+            await zmux.dial_tcp(*addr), role=zmux.Role.CLIENT, config=config
+        )
         s = await listener.accept()
         send, _ = await c.open_bi()
         await send.flush()
         _, recv = await s.accept_bi()
-        waiting = await start_pending(recv.read_datagram)
+        waiting = await start_pending(recv.receive_datagram)
         await send.write(b"data")
         assert await asyncio.wait_for(recv.read(4), 5) == b"data"
         waiting.cancel()
@@ -79,13 +81,17 @@ async def test_a_cancelled_read_leaves_the_stream_usable() -> None:
 
 async def test_a_cancelled_blocked_write_releases_the_part() -> None:
     config = zmux.Config(
-        initial_stream_receive_window=4096,
-        max_stream_receive_window=4096,
-        send_buffer=4096,
+        windows=zmux.Windows(
+            initial_stream_receive_window=4096,
+            max_stream_receive_window=4096,
+            send_buffer=4096,
+        )
     )
     async with zmux.Listener(config=config) as listener:
         addr = await listener.serve_tcp("127.0.0.1", 0)
-        c = await zmux.Session.connect(await zmux.dial_tcp(*addr), config=config)
+        c = await zmux.Session.start(
+            await zmux.dial_tcp(*addr), role=zmux.Role.CLIENT, config=config
+        )
         s = await listener.accept()
         send, _ = await c.open_bi()
         blocked = await start_pending(lambda: send.write(bytes(1 << 22)))
@@ -148,15 +154,14 @@ async def test_dropped_streams_are_released_after_pipe_0_went() -> None:
 
     key = b"lifecycle-drops-0123456789abcdef"
     c = zmux.Config(
-        session_policy=zmux.SessionPolicy(
-            limits=zmux.CapacityLimits(steady_attachments=4)
-        ),
-        pipe_auth=zmux.PipeAuth.psk(key).with_end_to_end(),
+        multipath=zmux.MultipathConfig(
+            steady_attachments=4, pipe_auth=zmux.PipeAuth(psk=key, end_to_end=True)
+        )
     )
     async with zmux.Listener(config=c) as listener:
         addr = await listener.serve_tcp("127.0.0.1", 0)
-        async with await zmux.Session.connect(
-            await zmux.dial_tcp(*addr), config=c
+        async with await zmux.Session.start(
+            await zmux.dial_tcp(*addr), role=zmux.Role.CLIENT, config=c
         ) as client:
             server = await asyncio.wait_for(listener.accept(), 5)
             await asyncio.wait_for(client.add_pipe(await zmux.dial_tcp(*addr)), 10)

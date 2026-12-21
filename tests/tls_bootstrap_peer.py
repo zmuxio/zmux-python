@@ -21,7 +21,7 @@ async def exchange(session: zmux.Session, *, client: bool) -> None:
     actual = await recv.read_to_end(len(PAYLOAD))
     if actual != PAYLOAD:
         raise ValueError(f"unexpected TLS bootstrap payload: {actual!r}")
-    if session.tls is None or [pipe.id for pipe in session.pipes()] != [0]:
+    if session.info.tls is None or [pipe.id for pipe in session.pipes()] != [0]:
         raise ValueError("expected one TLS bootstrap pipe")
     if not client:
         await send.write(actual)
@@ -53,7 +53,7 @@ async def main(args: list[str]) -> None:
         elif role == "client":
             tls = zmux.TlsConfig(ca=cert)
             pipe = await zmux.dial_tls(LOOPBACK, int(port), tls=tls)
-            async with await zmux.Session.connect(pipe) as session:
+            async with await zmux.Session.start(pipe, role=zmux.Role.CLIENT) as session:
                 await exchange(session, client=True)
                 print("PASS client", flush=True)
         else:

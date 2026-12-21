@@ -125,7 +125,7 @@ class SpliceCommandError(ZmuxError, ValueError):
 
 
 class DeadlineExceededError(ZmuxError, TimeoutError):
-    """A bound the library applies expired, such as `Config.join_timeout` for
+    """A bound the library applies expired, such as `Config.timeouts.join_timeout` for
     `Session.add_pipe`; the object stays usable. It is never the end of a
     session: a caller's own `asyncio.timeout` raises its own `TimeoutError`."""
 
@@ -163,6 +163,10 @@ class SessionClosedError(ZmuxError, ConnectionError):
     remote: bool | None = None
 
 
+class DrainIncompleteError(SessionClosedError):
+    """Shutdown ended with reliable output still pending."""
+
+
 class ApplicationClosedError(SessionClosedError):
     """Closed or aborted by either application."""
 
@@ -176,7 +180,8 @@ class TransportClosedError(SessionClosedError):
 
 
 class ConnectionRefusedError(TransportClosedError, builtins.ConnectionRefusedError):
-    """The listener refused a new session with its drain reason."""
+    """The listener refused a new session. For drain and shutdown,
+    `reason` carries the listener's reason bytes."""
 
 
 class IdleTimeoutError(SessionClosedError):
@@ -409,7 +414,9 @@ class VerifyRejectedError(ZmuxError):
 
 
 class RefusalError(VerifyRejectedError):
-    """An application close requested by a secure server's `Gate.commit`."""
+    """A refusal of a new session with an application close, raised by a
+    secure server's `Gate.commit` or `ListenerConfig(session_config=...)`. The
+    peer sees it if it was sent the session's parameters."""
 
     code: int = 0
     """Application error code."""
@@ -417,9 +424,14 @@ class RefusalError(VerifyRejectedError):
     """Reason sent to the peer, truncated by Rust at a UTF-8 boundary."""
 
     def __init__(self, code: int, *, reason: str = "") -> None:
-        """Creates a refusal with a 62-bit application error code."""
+        """Creates a refusal with a 62-bit application error code and UTF-8
+        reason text. A non-string reason raises `TypeError`. An unpaired
+        surrogate raises `UnicodeEncodeError`."""
         if type(code) is not int or not 0 <= code < 2**62:
             raise ValueError("code must be an integer in [0, 2**62)")
+        if not isinstance(reason, str):
+            raise TypeError("reason must be a string")
+        str.encode(reason, "utf-8")
         super().__init__(reason)
         self.code = code
         self.reason = reason
@@ -467,6 +479,10 @@ class BootstrapError(SessionControllerError):
 
 
 for _cls in list(globals().values()):
-    if isinstance(_cls, type) and issubclass(_cls, ZmuxError):
+    if _cls is SessionControllerError or (
+        isinstance(_cls, type) and issubclass(_cls, CarrierCacheError)
+    ):
+        _cls.__module__ = "zmux.control"
+    elif isinstance(_cls, type) and issubclass(_cls, ZmuxError):
         _cls.__module__ = "zmux"
 del _cls

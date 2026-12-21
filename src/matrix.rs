@@ -16,13 +16,13 @@ use pyo3::prelude::*;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
+use zmux::__private::frame::{DatagramChannelKind, Frame, Gates, channel};
+use zmux::__private::ident::SESSION_PREFIX;
+use zmux::__private::params::ZMUX_MAX_RECORD_SIZE;
+use zmux::__private::payload::Flow;
+use zmux::__private::record::{Event, Framing, RecordReader};
+use zmux::__private::seal::{self, Suite, join};
 use zmux::adapter::{ChannelReceiver, ChannelRegistration, DatagramChannel, DatagramChannelPrefix};
-use zmux::proto::frame::{DatagramChannelKind, Frame, Gates, channel};
-use zmux::proto::ident::SESSION_PREFIX;
-use zmux::proto::params::ZMUX_MAX_RECORD_SIZE;
-use zmux::proto::payload::Flow;
-use zmux::proto::record::{Event, Framing, RecordReader};
-use zmux::proto::seal::{self, Suite, join};
 
 use crate::rt::Bin;
 use crate::{Listener, PipeIo, Session, future_into_py, host_port, io_err, lock, value_err};
@@ -64,7 +64,7 @@ impl Traffic {
 
 // Discard the acceptor's provisional parameters before a bidirectional Join Reply.
 fn provisional_parameters(bytes: &[u8]) -> Result<usize, seal::Error> {
-    let (size, width) = zmux::proto::varint::decode(bytes).ok_or(seal::Error::Incomplete {
+    let (size, width) = zmux::__private::varint::decode(bytes).ok_or(seal::Error::Incomplete {
         need: bytes.len() + 1,
     })?;
     let body = &bytes[width..];
@@ -211,7 +211,7 @@ impl Direction {
                         Frame::Padding(padding) => self.padding += padding.len,
                         Frame::Datagram(datagram) => {
                             let (sequence, width) =
-                                zmux::proto::varint::decode(datagram.data).unwrap_or((0, 0));
+                                zmux::__private::varint::decode(datagram.data).unwrap_or((0, 0));
                             self.datagrams.push(sequence);
                             // Plain QMux DATAGRAM data is opaque. Only the count
                             // is used for that family.
@@ -464,7 +464,7 @@ impl Wire {
 
     async fn pipe(self, pipe: zmux::PipeIo) -> PyResult<PipeIo> {
         let wire = self.clone();
-        let pipe = zmux::test_hooks::tap_datagram_channel(pipe, |inner| {
+        let pipe = zmux::__private::test_hooks::tap_datagram_channel(pipe, |inner| {
             Arc::new(NativeTap { inner, wire })
         });
         let pipe = pipe
@@ -690,7 +690,7 @@ fn matrix_tap_pipe<'py>(
 #[pyo3(signature = (session, *, pipes))]
 fn matrix_setup_end(session: &Session, pipes: Vec<u64>) -> Option<Vec<u64>> {
     let pipes: Vec<_> = pipes.into_iter().map(zmux::PipeId::new).collect();
-    zmux::test_hooks::reliable_setup_end(&session.0, &pipes)
+    zmux::__private::test_hooks::reliable_setup_end(&session.0, &pipes)
 }
 
 /// Writes whole messages before returning the carrier for its next operation.
@@ -755,7 +755,7 @@ fn matrix_established<'py>(py: Python<'py>, session: &Session) -> PyResult<Bound
 #[pyfunction(name = "_matrix_stall_evidence")]
 #[pyo3(signature = (session, *, pipe, cost, waiting))]
 fn matrix_stall_evidence(session: &Session, pipe: u64, cost: f64, waiting: bool) -> PyResult<()> {
-    zmux::test_hooks::inject_stall_evidence(
+    zmux::__private::test_hooks::inject_stall_evidence(
         &session.0,
         zmux::PipeId::new(pipe),
         crate::seconds("cost", cost)?,
@@ -767,27 +767,28 @@ fn matrix_stall_evidence(session: &Session, pipe: u64, cost: f64, waiting: bool)
 /// Fires the ordinary session timers at the current fixture-clock instant.
 #[pyfunction(name = "_matrix_fire_timers")]
 fn matrix_fire_timers(session: &Session) {
-    zmux::test_hooks::fire_session_timers(&session.0);
+    zmux::__private::test_hooks::fire_session_timers(&session.0);
 }
 
 #[pyfunction(name = "_matrix_seed_sequence")]
 #[pyo3(signature = (session, *, sequence))]
 fn matrix_seed_sequence(session: &Session, sequence: u64) {
-    zmux::test_hooks::seed_datagram_sequence(&session.0, sequence);
+    zmux::__private::test_hooks::seed_datagram_sequence(&session.0, sequence);
 }
 
 #[pyfunction(name = "_matrix_expire_blocked")]
 #[pyo3(signature = (session, *, pipes))]
 fn matrix_expire_blocked(session: &Session, pipes: Vec<u64>) -> PyResult<(u64, bool)> {
     let pipes: Vec<_> = pipes.into_iter().map(zmux::PipeId::new).collect();
-    zmux::test_hooks::expire_blocked_datagram(&session.0, &pipes).map_err(PyValueError::new_err)
+    zmux::__private::test_hooks::expire_blocked_datagram(&session.0, &pipes)
+        .map_err(PyValueError::new_err)
 }
 
 #[pyfunction(name = "_matrix_pipe_writability")]
 #[pyo3(signature = (session, *, pipes, writable))]
 fn matrix_pipe_writability(session: &Session, pipes: Vec<u64>, writable: bool) {
     let pipes: Vec<_> = pipes.into_iter().map(zmux::PipeId::new).collect();
-    zmux::test_hooks::fixture_pipe_writability(&session.0, &pipes, writable);
+    zmux::__private::test_hooks::fixture_pipe_writability(&session.0, &pipes, writable);
 }
 
 #[pyfunction(name = "_matrix_replica_domain")]
@@ -797,7 +798,10 @@ fn matrix_replica_domain(session: &Session, pipe: u64, domain: NonZeroU64) -> Py
         .0
         .pipe(zmux::PipeId::new(pipe))
         .ok_or_else(|| PyValueError::new_err("missing replica domain pipe"))?
-        .set_replica_domain(Some(domain))
+        .update(&zmux::PipeUpdate {
+            replica_domain: zmux::Change::Set(domain),
+            ..Default::default()
+        })
         .map_err(value_err)
 }
 

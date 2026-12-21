@@ -34,7 +34,7 @@ pub(crate) fn pipe_ids(pipes: &[zmux::PipeId]) -> impl ExactSizeIterator<Item = 
 
 fn source_obj<'py>(
     py: Python<'py>,
-    source: &zmux::CarrierHalfSource,
+    source: &zmux::adapter::CarrierHalfSource,
 ) -> PyResult<Bound<'py, PyAny>> {
     types(py)?.getattr("CarrierHalfSource")?.call1((
         source.connection.as_ref().map(zmux::CarrierConnId::get),
@@ -247,15 +247,25 @@ pub(crate) fn receive_quality<'py>(
             .collect::<PyResult<Vec<_>>>()?,
     )?;
     let delivery = observation_of(py, q.delivery.as_ref(), |v| {
-        t.getattr("PeerDelivery")?
-            .call1((monotonic(py, v.start)?, v.bytes, v.bytes_per_second))
+        t.getattr("PeerDelivery")?.call1((
+            monotonic(py, v.start)?,
+            v.interval.as_secs_f64(),
+            v.bytes,
+            v.bytes_per_second,
+        ))
     })?;
     let load = observation_of(py, q.load.as_ref(), |v| {
         Ok(kind_of(v).into_pyobject(py)?.into_any())
     })?;
     let physical_loss = observation_of(py, q.physical_loss.as_ref(), |v| {
-        t.getattr("PeerPhysicalLoss")?
-            .call1((v.connection.get(), v.batch_sequence, v.sent, v.lost))
+        t.getattr("PeerPhysicalLoss")?.call1((
+            v.connection.as_ref().map(zmux::CarrierConnId::get),
+            v.batch_sequence,
+            monotonic(py, v.start)?,
+            v.interval.as_secs_f64(),
+            v.sent,
+            v.lost,
+        ))
     })?;
     t.getattr("ReceiveQuality")?.call1((
         rtt,
@@ -392,15 +402,17 @@ fn path_samples<'py>(py: Python<'py>, session: &crate::Session) -> PyResult<Boun
 
     let mut stats = session
         .0
+        .observation()
         .pipe_stats()
         .into_iter()
         .next()
         .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("session has no path"))?;
-    let start = session.0.clock_domain().now();
+    let start = session.0.info().clock_domain.now();
     let end = start + Duration::from_millis(250);
     stats.ack_delivery = Some(zmux::AckDelivery {
         start,
         end,
+        interval: Duration::from_millis(250),
         delivered: 1024,
         bytes_per_second: 4096,
         load: zmux::DeliveryLoad::ApplicationLimited,
@@ -421,6 +433,7 @@ fn path_samples<'py>(py: Python<'py>, session: &crate::Session) -> PyResult<Boun
         valid_until,
         zmux::PeerDelivery {
             start,
+            interval: Duration::from_millis(500),
             bytes: 3000,
             bytes_per_second: 12_000,
         },
@@ -436,8 +449,10 @@ fn path_samples<'py>(py: Python<'py>, session: &crate::Session) -> PyResult<Boun
         end,
         valid_until,
         zmux::PeerPhysicalLoss {
-            connection,
+            connection: Some(connection),
             batch_sequence: 7,
+            start,
+            interval: Duration::from_millis(750),
             sent: 100,
             lost: 3,
         },
@@ -458,7 +473,8 @@ fn path_samples<'py>(py: Python<'py>, session: &crate::Session) -> PyResult<Boun
 #[pyfunction(name = "_with_backoff_jitter")]
 #[pyo3(signature = (sample, *, observe))]
 fn with_backoff_jitter(sample: f64, observe: Bound<'_, PyAny>) -> PyResult<(Py<PyAny>, u64)> {
-    let (result, draws) = zmux::test_hooks::with_backoff_jitter(sample, || observe.call0());
+    let (result, draws) =
+        zmux::__private::test_hooks::with_backoff_jitter(sample, || observe.call0());
     Ok((result?.unbind(), draws))
 }
 
@@ -473,7 +489,7 @@ enum RevisionSource {
     Commits(tokio::sync::watch::Receiver<()>),
     /// Controller snapshot publications, which follow the session commits
     /// they observe.
-    Controller(tokio::sync::watch::Receiver<zmux::ControllerSnapshot>),
+    Controller(tokio::sync::watch::Receiver<zmux::control::ControllerSnapshot>),
 }
 
 #[cfg(feature = "test-hooks")]
@@ -483,7 +499,7 @@ impl TestRevision {
     }
 
     pub(crate) fn controller(
-        receiver: tokio::sync::watch::Receiver<zmux::ControllerSnapshot>,
+        receiver: tokio::sync::watch::Receiver<zmux::control::ControllerSnapshot>,
     ) -> Self {
         Self::of(RevisionSource::Controller(receiver))
     }

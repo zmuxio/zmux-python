@@ -24,21 +24,24 @@ from support import (
 )
 
 
-def config(**options: object) -> zmux.Config:
+def config() -> zmux.Config:
     return zmux.Config(
-        session_policy=zmux.SessionPolicy(
-            limits=zmux.CapacityLimits(steady_attachments=4)
+        multipath=zmux.MultipathConfig(
+            steady_attachments=4,
+            pipe_auth=zmux.PipeAuth(psk=bytes(32), end_to_end=True),
         ),
-        pipe_auth=zmux.PipeAuth.psk(bytes(32)).with_end_to_end(),
-        probation=None,
-    ).replace(**options)
+        scheduling=zmux.Scheduling(probation=None),
+    )
 
 
-def addition(session: zmux.Session) -> zmux.CapacityChange:
-    capacity = session.capacity()
-    return session.begin_change(
+def addition(
+    session: zmux.Session, *, credential: zmux.CarrierCredential | None = None
+) -> zmux.CapacityChange:
+    capacity = session.membership.capacity()
+    return session.membership.begin_change(
         zmux.ChangeRequest(
             observed=capacity.observed,
+            credential=credential,
             policy_revision=capacity.policy_revision,
             add=(zmux.MemberSpec((zmux.AttachmentSpec(zmux.Directions.BOTH),)),),
         )
@@ -48,7 +51,7 @@ def addition(session: zmux.Session) -> zmux.CapacityChange:
 @pytest.mark.skipif(not TEST_HOOKS, reason="needs the pending-poll test hook")
 async def test_next_batch_h_attempt_and_final_accounting() -> None:
     tickets = zmux.AccountingTickets()
-    cfg = config(accounting_tickets=tickets)
+    cfg = config().replace(runtime=zmux.RuntimeConfig(accounting_tickets=tickets))
     async with tcp_pair(cfg, cfg) as (client, server, listener):
         addr = await listener.serve_tcp(LOOPBACK, 0)
         entered: asyncio.Future[zmux.OpenRequest] = (
@@ -95,7 +98,7 @@ async def test_next_batch_h_attempt_and_final_accounting() -> None:
             assert result.member is not None
             assert len(result.pipes) == len(result.tickets) == 1
             assert change.commit().draining == ()
-            assert result.member == client.member_for_pipe(result.pipes[0])
+            assert result.member == client.membership.member_of(result.pipes[0])
             joined = next(pipe for pipe in client.pipes() if pipe.id == result.pipes[0])
             health = joined.health()
             assert health is not None and health.peer_attached
@@ -144,9 +147,12 @@ async def test_next_batch_h_attempt_and_final_accounting() -> None:
 @pytest.mark.skipif(not TEST_HOOKS, reason="needs a native monotonic clock domain")
 async def test_next_batch_h_settle_uses_current_round_proof_and_hold() -> None:
     clock = manual_clock()
-    cfg = config(clock_domain=clock.domain, liveness=QUIET_LIVENESS)
+    cfg = config().replace(
+        runtime=zmux.RuntimeConfig(clock_domain=clock.domain),
+        scheduling=dataclasses.replace(config().scheduling, liveness=QUIET_LIVENESS),
+    )
     async with tcp_pair(cfg, cfg) as (client, _, listener):
-        client.subscribe_pipe_health()
+        client.observation.subscribe_pipe_health()
         addr = await listener.serve_tcp(LOOPBACK, 0)
         pipe = await client.add_pipe(await zmux.dial_tcp(*addr))
         initial = pipe.health()
@@ -196,9 +202,12 @@ async def test_next_batch_h_settle_uses_current_round_proof_and_hold() -> None:
 @pytest.mark.skipif(not TEST_HOOKS, reason="needs a native monotonic clock domain")
 async def test_next_batch_h_observation_grace_expires_without_probes() -> None:
     clock = manual_clock()
-    cfg = config(clock_domain=clock.domain, liveness=QUIET_LIVENESS)
+    cfg = config().replace(
+        runtime=zmux.RuntimeConfig(clock_domain=clock.domain),
+        scheduling=dataclasses.replace(config().scheduling, liveness=QUIET_LIVENESS),
+    )
     async with tcp_pair(cfg, cfg) as (client, _, listener):
-        client.subscribe_pipe_health()
+        client.observation.subscribe_pipe_health()
         addr = await listener.serve_tcp(LOOPBACK, 0)
         pipe = await client.add_pipe(await zmux.dial_tcp(*addr))
         initial = pipe.health()
@@ -263,8 +272,16 @@ async def test_next_batch_h_authorization_facts_and_policy_update(
 
     limits = zmux.CapacityLimits(steady_attachments=4)
     client_cfg = config()
-    server_cfg = config(
-        session_policy=zmux.SessionPolicy(limits=limits, authorize_join=authorize)
+    server_cfg = config().replace(
+        multipath=dataclasses.replace(
+            config().multipath,
+            steady_attachments=limits.steady_attachments,
+            join_headroom=limits.join_headroom,
+            local_carriers=limits.local_carriers,
+            pending_peer_joins=limits.pending_peer_joins,
+            recovery_burst=limits.recovery_burst,
+            authorize_join=authorize,
+        )
     )
     async with tcp_pair(client_cfg, server_cfg) as (client, server, listener):
         addr = await listener.serve_tcp(LOOPBACK, 0)
@@ -277,7 +294,11 @@ async def test_next_batch_h_authorization_facts_and_policy_update(
             attempt = change.start_member(0, open=dial)
             facts = await entered
             assert facts.session == server.id
-            assert facts.auth_generation == server.capacity().auth_generation == 0
+            assert (
+                facts.auth_generation
+                == server.membership.capacity().auth_generation
+                == 0
+            )
             assert facts.direction == zmux.Direction.BIDI
             assert facts.record_mode is zmux.RecordMode.SEALED
             assert facts.first_batch == zmux.JoinFirstBatch(0, 0, 0, False)
@@ -286,22 +307,22 @@ async def test_next_batch_h_authorization_facts_and_policy_update(
                 facts.join_epoch += 1  # type: ignore[misc]
             assert len(server.pipes()) == 1
             if action != "deny":
-                server.set_session_policy(
-                    zmux.SessionPolicy(
-                        revision=1,
-                        limits=limits,
-                        authorize_join=authorize if action == "revoke" else deny,
-                        revoke_join_authorization=action == "revoke",
-                    )
+                server.membership.session_policy = zmux.SessionPolicy(
+                    revision=1,
+                    limits=limits,
+                    authorize_join=authorize if action == "revoke" else deny,
+                    revoke_join_authorization=action == "revoke",
                 )
-                assert server.capacity().auth_generation == int(action == "revoke")
+                assert server.membership.capacity().auth_generation == int(
+                    action == "revoke"
+                )
                 with pytest.raises(zmux.SessionPolicyError):
-                    server.set_session_policy(
-                        zmux.SessionPolicy(
-                            revision=1, limits=limits, revoke_join_authorization=True
-                        )
+                    server.membership.session_policy = zmux.SessionPolicy(
+                        revision=1, limits=limits, revoke_join_authorization=True
                     )
-                assert server.capacity().auth_generation == int(action == "revoke")
+                assert server.membership.capacity().auth_generation == int(
+                    action == "revoke"
+                )
             release.set()
             result = await attempt.wait()
             if action == "replace":
@@ -318,16 +339,16 @@ async def test_next_batch_h_authorization_facts_and_policy_update(
                 assert isinstance(result.error, zmux.PipeError)
                 assert not isinstance(result.error, zmux.JoinRefusedError)
                 assert len(server.pipes()) == 1
-            await client.ping()
+            await client.observation.ping()
         finally:
             release.set()
             change.cancel()
 
 
 async def test_next_batch_h_authenticated_reply_reports_join_refused() -> None:
-    server_config = config(
-        session_policy=zmux.SessionPolicy(
-            limits=zmux.CapacityLimits(steady_attachments=2, join_headroom=0)
+    server_config = config().replace(
+        multipath=dataclasses.replace(
+            config().multipath, steady_attachments=2, join_headroom=0
         )
     )
     async with tcp_pair(config(), server_config) as (client, server, listener):
@@ -360,29 +381,29 @@ async def test_next_batch_h_controller_bootstrap_and_revision() -> None:
             requests.append(request)
             return (await zmux.dial_tcp(*address),)
 
-        candidate = zmux.Candidate.custom(
+        candidate = zmux.control.Candidate.custom(
             "streaming",
             layout=(zmux.AttachmentSpec(zmux.Directions.BOTH),),
             open=dial,
         ).with_identity("direct", cache_key="direct")
-        cache = zmux.CarrierCache()
-        ctrl = zmux.SessionController(
+        cache = zmux.control.CarrierCache()
+        ctrl = zmux.control.SessionController(
             "bootstrap-test", candidates=[candidate], cache=cache
         )
-        next_controller = zmux.SessionController(
+        next_controller = zmux.control.SessionController(
             "takeover-test", candidates=[candidate]
         )
-        target = zmux.SessionTarget(
+        target = zmux.control.SessionTarget(
             1,
             groups=(
-                zmux.GroupTarget(
+                zmux.control.GroupTarget(
                     "primary",
                     quotas=(
-                        zmux.MemberQuota(
+                        zmux.control.MemberQuota(
                             "direct",
                             count=1,
                             directions=zmux.Directions.BOTH,
-                            candidates=(zmux.TargetCandidate("direct"),),
+                            candidates=(zmux.control.TargetCandidate("direct"),),
                         ),
                     ),
                 ),
@@ -395,7 +416,7 @@ async def test_next_batch_h_controller_bootstrap_and_revision() -> None:
                 assert [(r.stage, r.cause) for r in requests] == [
                     ("Bootstrap", "Initial")
                 ]
-                assert client.members()[0].candidate == "direct"
+                assert client.membership.capacity().members[0].candidate == "direct"
                 metrics = cache.retry_metrics("direct", kind="streaming")
                 assert metrics.recovery_retry_at is None
                 assert metrics.recovery_nominal == metrics.recovery_sampled == 0
@@ -404,7 +425,7 @@ async def test_next_batch_h_controller_bootstrap_and_revision() -> None:
                 assert control.snapshot().revision == target.revision
                 control.set_target(target)
                 control.set_target(dataclasses.replace(target, revision=2))
-                with pytest.raises(zmux.SessionControllerError) as conflict:
+                with pytest.raises(zmux.control.SessionControllerError) as conflict:
                     control.set_target(target)
                 assert conflict.value.kind == "Conflict"
                 before = control.snapshot()
@@ -428,14 +449,18 @@ async def test_next_batch_h_controller_bootstrap_and_revision() -> None:
                 after = successor.snapshot()
                 assert after.predecessor == before.generation
                 assert after.generation > before.generation
-                with pytest.raises(zmux.SessionControllerError, match="StaleBinding"):
+                with pytest.raises(
+                    zmux.control.SessionControllerError, match="StaleBinding"
+                ):
                     control.release()
-                with pytest.raises(zmux.SessionControllerError, match="StaleDecision"):
+                with pytest.raises(
+                    zmux.control.SessionControllerError, match="StaleDecision"
+                ):
                     successor.set_target(
-                        zmux.SessionTarget(
+                        zmux.control.SessionTarget(
                             4,
                             replace=(
-                                zmux.ReplaceIntent(
+                                zmux.control.ReplaceIntent(
                                     "stale",
                                     members=(path.member,),
                                     observations=(reference,),
@@ -459,17 +484,19 @@ async def test_controller_open_with_empty_target_without_multipath() -> None:
         async def dial(_: zmux.OpenRequest) -> tuple[zmux.PipeIo]:
             return (await zmux.dial_tcp(*address),)
 
-        candidate = zmux.Candidate.custom(
+        candidate = zmux.control.Candidate.custom(
             "streaming",
             layout=(zmux.AttachmentSpec(zmux.Directions.BOTH),),
             open=dial,
         ).with_identity("plain", cache_key="plain")
-        controller = zmux.SessionController("plain-open", candidates=[candidate])
+        controller = zmux.control.SessionController(
+            "plain-open", candidates=[candidate]
+        )
         try:
-            session, control = await controller.open(zmux.SessionTarget())
+            session, control = await controller.open(zmux.control.SessionTarget())
             async with session, await listener.accept():
                 assert control is None
-                await session.ping()
+                await session.observation.ping()
         finally:
             controller.close()
             await controller.done()
@@ -488,29 +515,31 @@ async def test_controller_takeover_fences_an_open_batch() -> None:
             await release_opener.wait()
             raise OSError("scripted opener failure after takeover")
 
-        candidate = zmux.Candidate.custom(
+        candidate = zmux.control.Candidate.custom(
             "streaming",
             layout=(zmux.AttachmentSpec(zmux.Directions.BOTH),),
             open=dial,
         ).with_identity("held", cache_key="held")
-        target = zmux.SessionTarget(
+        target = zmux.control.SessionTarget(
             1,
             groups=(
-                zmux.GroupTarget(
+                zmux.control.GroupTarget(
                     "paths",
                     quotas=(
-                        zmux.MemberQuota(
+                        zmux.control.MemberQuota(
                             "both",
                             count=1,
                             directions=zmux.Directions.BOTH,
-                            candidates=(zmux.TargetCandidate("held"),),
+                            candidates=(zmux.control.TargetCandidate("held"),),
                         ),
                     ),
                 ),
             ),
         )
-        predecessor = zmux.SessionController("batch-before", candidates=[candidate])
-        replacement = zmux.SessionController("batch-after", candidates=[])
+        predecessor = zmux.control.SessionController(
+            "batch-before", candidates=[candidate]
+        )
+        replacement = zmux.control.SessionController("batch-after", candidates=[])
         try:
             control = predecessor.manage(client, target=target)
             request = await opened
@@ -519,7 +548,9 @@ async def test_controller_takeover_fences_an_open_batch() -> None:
             assert before.cleanup_in_flight == before.domain_cleanup
             assert request.stage == "Join" and request.attempt > 0
 
-            successor = replacement.take_over(control, target=zmux.SessionTarget(2))
+            successor = replacement.take_over(
+                control, target=zmux.control.SessionTarget(2)
+            )
             after = successor.snapshot()
             assert after.capacity.covered == zmux.Directions.BOTH
             assert after.domain_openers == after.domain_cleanup == 0
@@ -557,7 +588,7 @@ async def test_controller_takeover_fences_an_open_batch() -> None:
             assert finished.reason == "Cancelled"
             release_opener.set()
             await control.done()
-            assert client.capacity().reserved_attachments == 0
+            assert client.membership.capacity().reserved_attachments == 0
             successor.release()
             await successor.done()
         finally:
@@ -568,42 +599,43 @@ async def test_controller_takeover_fences_an_open_batch() -> None:
 
 
 async def test_next_batch_e1_same_family_datagram_and_flow() -> None:
-    cfg = config(enable_datagrams=True)
+    cfg = config().replace(enable_datagrams=True)
     async with tcp_pair(cfg, cfg) as (client, server, _):
-        client.send_datagram(b"session")
-        assert await server.read_datagram() == b"session"
+        client.try_send_datagram(b"session")
+        assert await server.receive_datagram() == b"session"
         send, _ = await client.open_bi()
         await send.write(b"open")
         _, receive = await server.accept_bi()
         assert await receive.read_exact(4) == b"open"
-        send.send_datagram(b"flow", context=1 << 14)
-        assert await receive.read_datagram() == zmux.StreamDatagram(1 << 14, b"flow")
+        send.try_send_datagram(b"flow", context=1 << 14)
+        assert await receive.receive_datagram() == zmux.StreamDatagram(1 << 14, b"flow")
 
 
 async def test_next_batch_e2_original_path_and_context_varint() -> None:
-    cfg = config(enable_datagrams=True)
+    cfg = config().replace(enable_datagrams=True)
     async with tcp_pair(cfg, cfg) as (client, server, _):
         send, _ = await client.open_bi()
         await send.write(b"open")
         _, receive = await server.accept_bi()
         assert await receive.read_exact(4) == b"open"
-        short = send.max_datagram_size(context=63)
-        long = send.max_datagram_size(context=64)
+        short = send.max_datagram_payload(context=63)
+        long = send.max_datagram_payload(context=64)
         assert short is not None and long == short - 1
         assert client.datagram_path().native_payload is None
-        send.send_datagram_with(b"flow", context=64, options=zmux.DatagramSendOptions())
-        assert await receive.read_datagram() == zmux.StreamDatagram(64, b"flow")
+        send.try_send_datagram(b"flow", context=64, options=zmux.DatagramSendOptions())
+        assert await receive.receive_datagram() == zmux.StreamDatagram(64, b"flow")
         with pytest.raises(zmux.DatagramError) as error:
-            send.send_datagram(bytes(short + 1), context=63)
+            send.try_send_datagram(bytes(short + 1), context=63)
         assert error.value.kind == "TooLarge"
 
 
 @pytest.mark.skipif(not TEST_HOOKS, reason="needs the pending-poll test hook")
 async def test_next_batch_e2_path_during_blocked_stream_write() -> None:
-    cfg = config(
+    cfg = config().replace(
         enable_datagrams=True,
-        initial_stream_receive_window=4096,
-        max_stream_receive_window=4096,
+        windows=zmux.Windows(
+            initial_stream_receive_window=4096, max_stream_receive_window=4096
+        ),
     )
     async with tcp_pair(cfg, cfg) as (client, server, _):
         send, _ = await client.open_bi()
@@ -612,7 +644,7 @@ async def test_next_batch_e2_path_during_blocked_stream_write() -> None:
         assert await receive.read_exact(4) == b"open"
         send.send_buffer = 1
         path = send.datagram_path(context=64)
-        assert path.payload is not None
+        assert path.path_payload is not None
         blocked = await start_pending(lambda: send.write(b"x" * 65536))
         try:
             assert send.datagram_path(context=64) == path
@@ -622,7 +654,7 @@ async def test_next_batch_e2_path_during_blocked_stream_write() -> None:
 
 
 async def test_next_batch_e3_explicit_single_and_hard_limit() -> None:
-    cfg = config(
+    cfg = config().replace(
         enable_datagrams=True,
         datagram=zmux.DatagramConfig(
             copy_limit=1, defaults=zmux.DatagramSendOptions(copies=zmux.Duplicate(2))
@@ -631,34 +663,36 @@ async def test_next_batch_e3_explicit_single_and_hard_limit() -> None:
     async with tcp_pair(cfg, cfg) as (client, server, listener):
         addr = await listener.serve_tcp(LOOPBACK, 0)
         await client.add_pipe(await zmux.dial_tcp(*addr))
-        client.send_datagram_with(
+        client.try_send_datagram(
             b"single",
             options=zmux.DatagramSendOptions(copies=zmux.DatagramCopyPolicy.SINGLE),
         )
-        assert await server.read_datagram() == b"single"
-        client.send_datagram(b"inherited")
-        assert await server.read_datagram() == b"inherited"
-        stats = client.datagram_stats()
+        assert await server.receive_datagram() == b"single"
+        client.try_send_datagram(b"inherited")
+        assert await server.receive_datagram() == b"inherited"
+        stats = client.observation.datagram_stats()
         assert stats.record.replicas == stats.native.replicas == 0
 
 
 async def test_next_batch_e3_duplicate_arrives_once() -> None:
-    cfg = config(enable_datagrams=True)
+    cfg = config().replace(enable_datagrams=True)
     async with tcp_pair(cfg, cfg) as (client, server, listener):
         addr = await listener.serve_tcp(LOOPBACK, 0)
         (original,) = client.pipes()
         extra = await client.add_pipe(await zmux.dial_tcp(*addr))
-        client.send_datagram_with(
+        client.try_send_datagram(
             b"copied", options=zmux.DatagramSendOptions(copies=zmux.Duplicate(2))
         )
-        assert await server.read_datagram() == b"copied"
-        await until(server, lambda: server.datagram_stats().duplicates_dropped == 1)
-        assert client.datagram_stats().record.replicas_accepted == 1
-        assert server.datagram_stats().duplicates_dropped == 1
+        assert await server.receive_datagram() == b"copied"
+        await until(
+            server, lambda: server.observation.datagram_stats().duplicates_dropped == 1
+        )
+        assert client.observation.datagram_stats().record.replicas_accepted == 1
+        assert server.observation.datagram_stats().duplicates_dropped == 1
         for pipe in (original, extra):
-            arrivals = server.datagram_arrivals(pipe.id, native=False)
+            arrivals = server.observation.datagram_arrivals(pipe.id, native=False)
             assert arrivals is not None and arrivals.frames == 1 and arrivals.bytes == 6
-        empty = await start_pending(server.read_datagram)
+        empty = await start_pending(server.receive_datagram)
         empty.cancel()
         await asyncio.gather(empty, return_exceptions=True)
 
@@ -666,25 +700,27 @@ async def test_next_batch_e3_duplicate_arrives_once() -> None:
 @pytest.mark.skipif(not TEST_HOOKS, reason="needs a native monotonic clock domain")
 async def test_next_batch_e4_deadline_and_require_native() -> None:
     clock = manual_clock()
-    cfg = config(enable_datagrams=True, clock_domain=clock.domain)
+    cfg = config().replace(
+        enable_datagrams=True, runtime=zmux.RuntimeConfig(clock_domain=clock.domain)
+    )
     async with tcp_pair(cfg, cfg) as (client, server, _):
         with pytest.raises(zmux.DatagramDroppedError) as expired:
-            client.send_datagram_with(
+            client.try_send_datagram(
                 b"expired", options=zmux.DatagramSendOptions(deadline=0.0)
             )
         assert expired.value.reason is zmux.DatagramDrop.DEADLINE
-        client.send_datagram_with(
+        client.try_send_datagram(
             b"requires native",
             options=zmux.DatagramSendOptions(
                 carrier=zmux.DatagramCarrier.REQUIRE_NATIVE, deadline=1.0
             ),
         )
-        client.send_datagram_with(
+        client.try_send_datagram(
             b"live", options=zmux.DatagramSendOptions(deadline=None)
         )
         clock.advance(1)
-        assert await server.read_datagram() == b"live"
-        stats = client.datagram_stats()
+        assert await server.receive_datagram() == b"live"
+        stats = client.observation.datagram_stats()
         assert stats.drops.deadline == 2
         assert stats.record.originals_accepted == 1
         assert stats.native.originals == 0
@@ -693,7 +729,9 @@ async def test_next_batch_e4_deadline_and_require_native() -> None:
 @pytest.mark.skipif(not TEST_HOOKS, reason="needs a native monotonic clock domain")
 async def test_next_batch_e5_feedback_is_scoped_by_carrier_mode() -> None:
     clock, peer_clock = manual_clock(), manual_clock()
-    cfg = zmux.Config(enable_datagrams=True, clock_domain=clock.domain)
+    cfg = zmux.Config(
+        enable_datagrams=True, runtime=zmux.RuntimeConfig(clock_domain=clock.domain)
+    )
     release_report = asyncio.Event()
     release_report.set()
 
@@ -714,18 +752,26 @@ async def test_next_batch_e5_feedback_is_scoped_by_carrier_mode() -> None:
         up = tasks.create_task(pump(near, far))
         down = tasks.create_task(pump(far, near, gate=release_report))
         accept = tasks.create_task(
-            zmux.Session.accept(
-                server_pipe, config=cfg.replace(clock_domain=peer_clock.domain)
+            zmux.Session.start(
+                server_pipe,
+                role=zmux.Role.SERVER,
+                config=cfg.replace(
+                    runtime=dataclasses.replace(
+                        cfg.runtime, clock_domain=peer_clock.domain
+                    )
+                ),
             )
         )
-        client = await zmux.Session.connect(client_pipe, config=cfg)
+        client = await zmux.Session.start(
+            client_pipe, role=zmux.Role.CLIENT, config=cfg
+        )
         server = await accept
         try:
             pipe = client.pipes()[0]
-            assert client.datagram_feedback(pipe.id, native=False) is None
+            assert client.observation.datagram_feedback(pipe.id, native=False) is None
             release_report.clear()
-            client.send_datagram(b"observed")
-            assert await server.read_datagram() == b"observed"
+            client.try_send_datagram(b"observed")
+            assert await server.receive_datagram() == b"observed"
             # With neither clock advancing, an ACK establishes arrival but
             # supplies no positive RTT sample. Hold it for 125 ms of sender time.
             clock.advance(0.125)
@@ -733,15 +779,19 @@ async def test_next_batch_e5_feedback_is_scoped_by_carrier_mode() -> None:
             await until(
                 client,
                 lambda: (
-                    (report := client.datagram_feedback(pipe.id, native=False))
+                    (
+                        report := client.observation.datagram_feedback(
+                            pipe.id, native=False
+                        )
+                    )
                     is not None
                     and report.arrived == 1
                 ),
             )
-            feedback = client.datagram_feedback(pipe.id, native=False)
+            feedback = client.observation.datagram_feedback(pipe.id, native=False)
             assert feedback is not None
             assert client.stats().datagrams_sent == 1
-            assert client.datagram_feedback(pipe.id, native=True) is None
+            assert client.observation.datagram_feedback(pipe.id, native=True) is None
             assert feedback.tracking == feedback.arrived == 1
             assert feedback.awaiting == feedback.expired == 0
             assert feedback.samples == 1
@@ -749,7 +799,7 @@ async def test_next_batch_e5_feedback_is_scoped_by_carrier_mode() -> None:
             assert feedback.sample_source is zmux.DatagramEvidenceSource.DATAGRAM_ACK
             assert feedback.sampled_at is not None and feedback.sample_age == 0
             clock.advance(10)
-            stale = client.datagram_feedback(pipe.id, native=False)
+            stale = client.observation.datagram_feedback(pipe.id, native=False)
             assert stale is not None and stale.tracking == stale.expired == 1
             assert stale.report_rtt is None
             assert stale.sampled_at is None
@@ -776,7 +826,11 @@ async def test_next_batch_t_tcp_sample_provenance() -> None:
 
 @pytest.mark.parametrize("limit", [0, 1, 2])
 async def test_accounting_source_budget_rejects_excess_attribution(limit: int) -> None:
-    cfg = config(accounting=zmux.AccountingPolicy(enabled=True, source_limit=limit))
+    cfg = config().replace(
+        runtime=zmux.RuntimeConfig(
+            accounting=zmux.AccountingPolicy(enabled=True, source_limit=limit)
+        )
+    )
     async with (
         asyncio.timeout(WATCHDOG),
         AsyncExitStack() as stack,
@@ -787,7 +841,7 @@ async def test_accounting_source_budget_rejects_excess_attribution(limit: int) -
         # Use a carrier without native sampling to isolate the added pipe's budget.
         bootstrap = zmux.pipe_from_streams(*await asyncio.open_connection(*address))
         client = await stack.enter_async_context(
-            await zmux.Session.connect(bootstrap, config=cfg)
+            await zmux.Session.start(bootstrap, role=zmux.Role.CLIENT, config=cfg)
         )
         await stack.enter_async_context(await listener.accept())
         pipe = await zmux.dial_tcp(*address)
@@ -811,11 +865,15 @@ async def test_accounting_source_budget_rejects_excess_attribution(limit: int) -
             (receive,) = stats.accounting.receive
             assert send.source.route == "send"
             assert receive.source.route == "receive"
-        await client.ping()
+        await client.observation.ping()
 
 
 async def test_strict_accounting_requires_a_source_without_a_budget() -> None:
-    cfg = config(accounting=zmux.AccountingPolicy(enabled=True, strict=True))
+    cfg = config().replace(
+        runtime=zmux.RuntimeConfig(
+            accounting=zmux.AccountingPolicy(enabled=True, strict=True)
+        )
+    )
     async with tcp_pair(cfg, config()) as (client, _, _):
         pipe, peer = zmux.adapter.pipe_pair()
         with pytest.raises(zmux.CapacityChangeError) as failed:
@@ -825,21 +883,24 @@ async def test_strict_accounting_requires_a_source_without_a_budget() -> None:
         assert "accounting" in str(failed.value.__cause__)
         assert await peer.read() == b""
         assert len(client.pipes()) == 1
-        await client.ping()
+        await client.observation.ping()
 
 
 async def test_next_batch_t_quic_connection_outlives_its_pipes(tls: Tls) -> None:
     server_tls, client_tls = tls
-    cfg = config(enable_datagrams=True, accounting=zmux.AccountingPolicy(enabled=True))
+    cfg = config().replace(
+        enable_datagrams=True,
+        runtime=zmux.RuntimeConfig(accounting=zmux.AccountingPolicy(enabled=True)),
+    )
     async with asyncio.timeout(WATCHDOG), zmux.Listener(config=cfg) as listener:
         address = await listener.serve_quic(LOOPBACK, 0, tls=server_tls)
         client = zmux.QuicClient(client_tls)
-        connection = await client.open_connection(*address)
+        connection = await client.dial(*address)
 
         async def connect(
             resources: AsyncExitStack, *, route: str | None = None
         ) -> tuple[zmux.Session, zmux.Session]:
-            pipe = await connection.open_pipe()
+            pipe = await connection.open_pipe(zmux.OpenRequest())
             if route is not None:
                 pipe.set_accounting_sources(
                     send=zmux.CarrierHalfAttribution(
@@ -847,12 +908,12 @@ async def test_next_batch_t_quic_connection_outlives_its_pipes(tls: Tls) -> None
                     )
                 )
             session = await resources.enter_async_context(
-                await zmux.Session.connect(pipe, config=cfg)
+                await zmux.Session.start(pipe, role=zmux.Role.CLIENT, config=cfg)
             )
             return session, await resources.enter_async_context(await listener.accept())
 
         def identity(session: zmux.Session, *, route: str | None = None) -> int:
-            totals = session.pipe_stats()[0].accounting
+            totals = session.observation.pipe_stats()[0].accounting
             assert totals is not None
             (send,) = totals.send
             (receive,) = totals.receive
@@ -872,13 +933,13 @@ async def test_next_batch_t_quic_connection_outlives_its_pipes(tls: Tls) -> None
                 first.close()
                 await first.wait_closed()
                 assert second.datagram_path().native_payload is not None
-                second.send_datagram_with(
+                second.try_send_datagram(
                     b"quic",
                     options=zmux.DatagramSendOptions(
                         carrier=zmux.DatagramCarrier.REQUIRE_NATIVE
                     ),
                 )
-                assert await peer.read_datagram() == b"quic"
+                assert await peer.receive_datagram() == b"quic"
                 assert second.stats().datagrams_sent_channel == 1
             async with AsyncExitStack() as stack:
                 third, _ = await connect(stack)
@@ -891,7 +952,10 @@ async def test_h3_requests_share_connection_and_carry_datagrams_in_records(
     tls: Tls,
 ) -> None:
     server_tls, client_tls = tls
-    cfg = config(enable_datagrams=True, accounting=zmux.AccountingPolicy(enabled=True))
+    cfg = config().replace(
+        enable_datagrams=True,
+        runtime=zmux.RuntimeConfig(accounting=zmux.AccountingPolicy(enabled=True)),
+    )
     async with asyncio.timeout(WATCHDOG), zmux.Listener(config=cfg) as listener:
         address = await listener.serve_http3(LOOPBACK, 0, tls=server_tls)
         url = f"https://{LOOPBACK}:{address[1]}/zmux"
@@ -900,8 +964,10 @@ async def test_h3_requests_share_connection_and_carry_datagrams_in_records(
             async with AsyncExitStack() as sessions:
 
                 async def request() -> tuple[zmux.Session, zmux.Session]:
-                    client = await zmux.Session.connect(
-                        await conn.open_pipe(), config=cfg
+                    client = await zmux.Session.start(
+                        await conn.open_pipe(zmux.OpenRequest()),
+                        role=zmux.Role.CLIENT,
+                        config=cfg,
                     )
                     await sessions.enter_async_context(client)
                     peer = await listener.accept()
@@ -910,7 +976,9 @@ async def test_h3_requests_share_connection_and_carry_datagrams_in_records(
 
                 first, _ = await request()
                 second, receiver = await request()
-                stats = [session.pipe_stats()[0] for session in (first, second)]
+                stats = [
+                    session.observation.pipe_stats()[0] for session in (first, second)
+                ]
                 accounting = [stat.accounting for stat in stats]
                 assert all(accounting)
                 identities = {
@@ -923,11 +991,11 @@ async def test_h3_requests_share_connection_and_carry_datagrams_in_records(
                 assert None not in identities
                 first.close()
                 await first.wait_closed()
-                await second.ping()
+                await second.observation.ping()
                 assert conn.http_datagrams
                 assert second.datagram_path().native_payload is None
-                second.send_datagram(b"record")
-                assert await receiver.read_datagram() == b"record"
+                second.try_send_datagram(b"record")
+                assert await receiver.receive_datagram() == b"record"
                 assert second.stats().datagrams_sent_channel == 0
         finally:
             conn.close()
@@ -935,17 +1003,19 @@ async def test_h3_requests_share_connection_and_carry_datagrams_in_records(
 
 async def test_next_batch_h_shaping_profile_bounds_padding() -> None:
     pad = '{"machines":[{"start":0,"states":[{"record":{"pad_to":1000}}]}]}'
-    cfg = config(
-        shaping={None: pad},
-        shaping_limits=zmux.shaping.ShapingLimits(
-            max_added_delay=0,
-            accounts={
-                "host": zmux.shaping.ShapingAccount(
-                    zmux.shaping.ShapingWindow(extra_bytes_ppm=0, floor_bytes=0)
-                )
-            },
-            require=[zmux.shaping.ShapingRequire("host")],
-        ),
+    cfg = config().replace(
+        shaping=zmux.ShapingConfig(
+            by_carrier={None: pad},
+            limits=zmux.shaping.ShapingLimits(
+                max_added_delay=0,
+                accounts={
+                    "host": zmux.shaping.ShapingAccount(
+                        zmux.shaping.ShapingWindow(extra_bytes_ppm=0, floor_bytes=0)
+                    )
+                },
+                require=[zmux.shaping.ShapingRequire("host")],
+            ),
+        )
     )
     async with tcp_pair(cfg, cfg) as (client, server, _):
         tx, _ = await client.open_bi()
@@ -953,7 +1023,7 @@ async def test_next_batch_h_shaping_profile_bounds_padding() -> None:
         await tx.finish()
         _, rx = await server.accept_bi()
         assert await rx.read_to_end() == b"shaped"
-        stats = client.shaping_stats()
+        stats = client.shaping.stats()
         assert stats["baseline_bytes"] > 0
         assert stats["max_added_delay"] == 0
         assert stats["accounts"]["ongoing"]["consumed_bytes"] == 0
@@ -973,21 +1043,24 @@ def gil_check() -> Iterator[None]:
 
 
 async def test_next_batch_f_concurrent_datagrams_copy_reusable_buffers() -> None:
-    cfg = config(enable_datagrams=True)
+    cfg = config().replace(enable_datagrams=True)
     async with tcp_pair(cfg, cfg) as (client, server, _):
         barrier = threading.Barrier(2)
 
         def send(value: bytes) -> None:
             buffer = bytearray(value)
             barrier.wait(timeout=WATCHDOG)
-            client.send_datagram(buffer)
+            client.try_send_datagram(buffer)
             buffer[:] = b"overwritten"
 
         with gil_check():
             async with asyncio.TaskGroup() as tasks:
                 tasks.create_task(asyncio.to_thread(send, b"one"))
                 tasks.create_task(asyncio.to_thread(send, b"two"))
-            assert {await server.read_datagram(), await server.read_datagram()} == {
+            assert {
+                await server.receive_datagram(),
+                await server.receive_datagram(),
+            } == {
                 b"one",
                 b"two",
             }
@@ -998,16 +1071,40 @@ async def test_runtime_policy_stability_hold() -> None:
     limits = zmux.CapacityLimits(steady_attachments=3)
     initial = zmux.SessionPolicy(limits=limits)
     assert initial.stability_hold == 5
-    options = config(clock_domain=clock.domain, session_policy=initial)
-    async with tcp_pair(options, config(session_policy=initial)) as (client, peer, _):
-        try:
-            assert not client.pipe_stats()[0].health.send.settled
-            client.set_session_policy(
-                zmux.SessionPolicy(revision=1, limits=limits, stability_hold=0)
+    options = config().replace(
+        runtime=zmux.RuntimeConfig(clock_domain=clock.domain),
+        multipath=dataclasses.replace(
+            config().multipath,
+            steady_attachments=limits.steady_attachments,
+            join_headroom=limits.join_headroom,
+            local_carriers=limits.local_carriers,
+            pending_peer_joins=limits.pending_peer_joins,
+            recovery_burst=limits.recovery_burst,
+        ),
+    )
+    async with tcp_pair(
+        options,
+        config().replace(
+            multipath=dataclasses.replace(
+                config().multipath,
+                steady_attachments=limits.steady_attachments,
+                join_headroom=limits.join_headroom,
+                local_carriers=limits.local_carriers,
+                pending_peer_joins=limits.pending_peer_joins,
+                recovery_burst=limits.recovery_burst,
             )
-            client.revalidate_pipes()
-            await client.ping()
-            await until(client, lambda: client.pipe_stats()[0].health.send.settled)
+        ),
+    ) as (client, peer, _):
+        try:
+            assert not client.observation.pipe_stats()[0].health.send.settled
+            client.membership.session_policy = zmux.SessionPolicy(
+                revision=1, limits=limits, stability_hold=0
+            )
+            client.membership.revalidate_pipes()
+            await client.observation.ping()
+            await until(
+                client, lambda: client.observation.pipe_stats()[0].health.send.settled
+            )
         finally:
             # Let the live peer close its input before the fixture aborts both ends.
             client.close()
@@ -1015,11 +1112,13 @@ async def test_runtime_policy_stability_hold() -> None:
 
 
 async def test_session_controller_accepts_upgrade_ratio() -> None:
-    with pytest.raises(zmux.SessionControllerError, match="upgrade"):
-        zmux.SessionController("upgrade", candidates=(), upgrade_ratio=1.0)
+    with pytest.raises(zmux.control.SessionControllerError, match="upgrade"):
+        zmux.control.SessionController("upgrade", candidates=(), upgrade_ratio=1.0)
     for controller in (
-        zmux.SessionController("default-upgrade", candidates=()),
-        zmux.SessionController("configured-upgrade", candidates=(), upgrade_ratio=1.5),
+        zmux.control.SessionController("default-upgrade", candidates=()),
+        zmux.control.SessionController(
+            "configured-upgrade", candidates=(), upgrade_ratio=1.5
+        ),
     ):
         controller.close()
         await controller.done()
@@ -1030,7 +1129,7 @@ async def test_path_sample_fields_map_from_rust() -> None:
     async with tcp_pair() as (client, _, _listener):
         stats, start, end = _zmux._path_samples(client)
         assert stats.ack_delivery == zmux.AckDelivery(
-            start, end, 1024, 4096, "ApplicationLimited", 3
+            start, end, 0.25, 1024, 4096, "ApplicationLimited", 3
         )
         assert stats.protocol_rtt == zmux.ProtocolRtt(end, 0.02, 4)
         assert stats.protocol_min_rtt == zmux.ProtocolRtt(start, 0.01, 5)
@@ -1047,30 +1146,36 @@ async def test_replacement_opener_reports_replace_cause() -> None:
             opened.set_result(request)
             raise OSError("scripted replacement opener failure")
 
-        candidate = zmux.Candidate.custom(
+        candidate = zmux.control.Candidate.custom(
             "streaming",
             layout=(zmux.AttachmentSpec(zmux.Directions.BOTH),),
             open=dial,
         ).with_identity("replacement", cache_key="replacement")
-        controller = zmux.SessionController("replace-cause", candidates=[candidate])
+        controller = zmux.control.SessionController(
+            "replace-cause", candidates=[candidate]
+        )
         try:
-            target = zmux.SessionTarget(
+            target = zmux.control.SessionTarget(
                 1,
                 groups=(
-                    zmux.GroupTarget(
+                    zmux.control.GroupTarget(
                         "primary",
                         quotas=(
-                            zmux.MemberQuota(
+                            zmux.control.MemberQuota(
                                 "replacement",
                                 count=1,
                                 directions=zmux.Directions.BOTH,
-                                candidates=(zmux.TargetCandidate("replacement"),),
+                                candidates=(
+                                    zmux.control.TargetCandidate("replacement"),
+                                ),
                             ),
                         ),
                     ),
                 ),
                 replace=(
-                    zmux.ReplaceIntent("replace", members=(client.members()[0].id,)),
+                    zmux.control.ReplaceIntent(
+                        "replace", members=(client.membership.capacity().members[0].id,)
+                    ),
                 ),
             )
             control = controller.manage(client, target=target)
@@ -1092,36 +1197,41 @@ async def test_replacement_opener_reports_replace_cause() -> None:
 async def test_protocol_rtt_evidence_validity(override: bool) -> None:
     clock = manual_clock()
     current, minimum = (2, 4) if override else (30, 300)
-    cfg = config(
-        clock_domain=clock.domain,
-        liveness=dataclasses.replace(QUIET_LIVENESS, suspect_floor=3600),
-        max_idle_timeout=None,
-        rtt_evidence_validity=current if override else None,
-        min_rtt_evidence_validity=minimum if override else None,
+    cfg = config().replace(
+        runtime=zmux.RuntimeConfig(clock_domain=clock.domain),
+        scheduling=dataclasses.replace(
+            config().scheduling,
+            liveness=dataclasses.replace(QUIET_LIVENESS, suspect_floor=3600),
+            rtt_evidence_validity=current if override else None,
+            min_rtt_evidence_validity=minimum if override else None,
+        ),
+        timeouts=zmux.Timeouts(max_idle_timeout=None),
     )
     wire = _zmux._MatrixWire(client=True)
     async with asyncio.timeout(WATCHDOG), zmux.Listener(config=cfg) as listener:
         host, port = await listener.serve_tcp(LOOPBACK, 0)
-        client = await zmux.Session.connect(
-            await _zmux._matrix_dial_tcp(f"{host}:{port}", wire=wire), config=cfg
+        client = await zmux.Session.start(
+            await _zmux._matrix_dial_tcp(f"{host}:{port}", wire=wire),
+            role=zmux.Role.CLIENT,
+            config=cfg,
         )
         server = await listener.accept()
         await _zmux._matrix_established(client)
-        controller = zmux.SessionController(
+        controller = zmux.control.SessionController(
             "rtt-validity", candidates=[], clock_domain=clock.domain
         )
         try:
-            control = controller.manage(client, target=zmux.SessionTarget(1))
+            control = controller.manage(client, target=zmux.control.SessionTarget(1))
             try:
-                await client.ping()
+                await client.observation.ping()
                 # Stop new inbound records while the local evidence ages.
                 wire.hold_reads(True)
                 revision = 1
 
-                async def read_path() -> zmux.ControllerPath:
+                async def read_path() -> zmux.control.ControllerPath:
                     nonlocal revision
                     revision += 1
-                    control.set_target(zmux.SessionTarget(revision))
+                    control.set_target(zmux.control.SessionTarget(revision))
                     while True:
                         snapshot = control.snapshot()
                         if snapshot.revision == revision and snapshot.paths:
@@ -1157,3 +1267,72 @@ async def test_protocol_rtt_evidence_validity(override: bool) -> None:
             client.abort(0)
             server.abort(0)
             await asyncio.gather(client.wait_closed(), server.wait_closed())
+
+
+@pytest.mark.parametrize("http3", [False, True])
+@pytest.mark.parametrize("configured", [False, True])
+async def test_request_credential_precedence(
+    tls: Tls, http3: bool, configured: bool
+) -> None:
+    seen: list[str] = []
+
+    class Token:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def prefix(self, info: zmux.CarrierInfo) -> bytes:
+            if self.name == "refused":
+                raise LookupError("credential unavailable")
+            seen.append(self.name)
+            return b""
+
+        def header(self, info: zmux.CarrierInfo) -> tuple[str, str]:
+            raise AssertionError("expected duplex prefix")
+
+    cfg = config()
+    default = Token("connection") if configured else None
+    async with asyncio.timeout(WATCHDOG), tcp_pair(cfg, cfg) as (client, _, listener):
+        conn: zmux.Http2Connection | zmux.Http3Connection
+        if http3:
+            server_tls, client_tls = tls
+            address = await listener.serve_http3(LOOPBACK, 0, tls=server_tls)
+            conn = await zmux.Http3Connection.dial(
+                f"https://{LOOPBACK}:{address[1]}/zmux",
+                tls=client_tls,
+                addr=address,
+                carrier_credential=default,
+            )
+        else:
+            address = await listener.serve_http(LOOPBACK, 0)
+            conn = await zmux.Http2Connection.dial(*address, carrier_credential=default)
+        try:
+            for _ in range(200):
+                with pytest.raises(LookupError, match="credential unavailable"):
+                    await conn.open_pipe(zmux.OpenRequest(credential=Token("refused")))
+            for override in (True, False):
+
+                async def opener(
+                    request: zmux.OpenRequest, *, override: bool = override
+                ) -> tuple[zmux.PipeIo, ...]:
+                    assert request.credential is not None
+                    if override:
+                        request = dataclasses.replace(
+                            request, credential=Token("explicit")
+                        )
+                    return (await conn.open_pipe(request),)
+
+                change = addition(client, credential=Token("operation"))
+                try:
+                    result = await change.start_member(0, open=opener).wait()
+                    assert result.reason == "Confirmed", (
+                        override,
+                        seen,
+                        result.error,
+                        result.open_error,
+                    )
+                    change.commit()
+                finally:
+                    change.cancel()
+            assert seen == ["explicit", "connection" if configured else "operation"]
+        finally:
+            conn.close()
