@@ -75,7 +75,11 @@ async def run_handoff(path: Path) -> None:
             max_stream_receive_window=4096,
         ),
     )
-    async with tcp_pair(config, config) as (client, peer, _):
+    async with tcp_pair(
+        config,
+        config.replace(memory_budget=None),
+        listener_config=zmux.ListenerConfig(memory_budget=zmux.MemoryBudget(None)),
+    ) as (client, peer, _):
         send = await client.open_uni()
         await send.flush()
         recv = await peer.accept_uni()

@@ -14,6 +14,7 @@ from support import (
     TEST_HOOKS,
     WATCHDOG,
     manual_clock,
+    until,
 )
 
 PSK = b"fault-relay-psk-0123456789abcdef"
@@ -44,6 +45,8 @@ class Relay:
         self.conns: list[_Conn] = []
         self.server: asyncio.Server | None = None
         self.tasks: set[asyncio.Task[None]] = set()
+        self.downlink = asyncio.Event()
+        self.downlink.set()
         self._uplink: tuple[asyncio.Event, asyncio.Event] | None = None
 
     async def start(self) -> tuple[str, int]:
@@ -74,6 +77,8 @@ class Relay:
                                 held, release = self._uplink
                                 held.set()
                                 await release.wait()
+                            if not uplink:
+                                await self.downlink.wait()
                             if not conn["blackhole"]:
                                 w.write(data)
                                 await w.drain()
@@ -94,13 +99,17 @@ class Relay:
         self._uplink = (held, asyncio.Event())
         return held
 
+    def release_uplink(self) -> None:
+        assert self._uplink is not None
+        self._uplink[1].set()
+        self._uplink = None
+
     def cut(self) -> None:
         for c in self.conns:
             for w in c["writers"]:
                 w.transport.abort()
         if self._uplink is not None:
-            self._uplink[1].set()
-            self._uplink = None
+            self.release_uplink()
 
     async def close(self) -> None:
         if self.server is not None:
@@ -122,6 +131,64 @@ async def joined_pipe(session: zmux.Session, first: zmux.PipeId) -> zmux.Pipe:
             await joined.wait_attached()
             return joined
     raise AssertionError("session ended without joining the pool pipe")
+
+
+@pytest.mark.skipif(not TEST_HOOKS, reason="needs a native monotonic clock domain")
+async def test_partial_ack_recovers_without_sending_the_tail_twice() -> None:
+    clock = manual_clock()
+    config = _config().replace(
+        runtime=zmux.RuntimeConfig(clock_domain=clock.domain),
+        scheduling=zmux.Scheduling(
+            probation=None,
+            liveness=dataclasses.replace(
+                QUIET_LIVENESS, suspect_floor=0.25, dead_timeout=None
+            ),
+        ),
+    )
+    async with asyncio.timeout(WATCHDOG), zmux.Listener(config=config) as listener:
+        relay = Relay(await listener.serve_tcp(LOOPBACK, 0))
+        sessions: list[zmux.Session] = []
+        try:
+            addr = await relay.start()
+            client = await zmux.Session.start(
+                await zmux.dial_tcp(*addr), role=zmux.Role.CLIENT, config=config
+            )
+            sessions.append(client)
+            peer = await listener.accept()
+            sessions.append(peer)
+            await client.observation.ping()
+            send = await client.open_uni()
+            # Delay the first ACK and keep the tail behind the relay.
+            # No assumption about how TCP splits or coalesces the writes.
+            relay.downlink.clear()
+            await send.write(b"first")
+            await send.flush()
+            recv = await peer.accept_uni()
+            assert await recv.read_exact(5) == b"first"
+            held = relay.hold_uplink()
+            tail = bytes(range(256)) * 32
+            await send.write(tail)
+            await send.flush()
+            await held.wait()
+            clock.advance(2)
+            await until(
+                client, lambda: client.observation.pipe_stats()[0].suspect_count
+            )
+            relay.downlink.set()
+            await until(client, lambda: send.stats().bytes_acknowledged == 5)
+            await send.finish()
+            relay.release_uplink()
+            assert await recv.read_to_end() == tail
+            assert send.stats().bytes_sent == 5 + len(tail)
+            assert client.stats().bytes_reinjected == 0
+        finally:
+            for session in sessions:
+                for pipe in session.pipes():
+                    with suppress(zmux.PipeGoneError):
+                        pipe.abort()
+                session.abort(0)
+            await relay.close()
+            await asyncio.gather(*(session.wait_closed() for session in sessions))
 
 
 @pytest.mark.skipif(not TEST_HOOKS, reason="needs a native monotonic clock domain")
