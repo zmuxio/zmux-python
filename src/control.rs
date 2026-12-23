@@ -205,6 +205,28 @@ fn affinity_of(value: &Bound<'_, PyAny>) -> PyResult<Option<zmux::control::Quota
     Ok(Some(zmux::control::QuotaAffinity { return_hold }))
 }
 
+fn claim_of(value: &Bound<'_, PyAny>) -> PyResult<zmux::control::MemberClaim> {
+    Ok(zmux::control::MemberClaim::new(
+        value.getattr("candidate")?.extract::<&str>()?,
+        sequence(&value.getattr("pipes")?, |id| {
+            field_count("pipe", id).map(zmux::PipeId::new)
+        })?,
+    )
+    .with_keep(value.getattr("keep")?.extract()?))
+}
+
+/// The `claims` of a binding: any iterable of `MemberClaim`.
+#[derive(Default)]
+struct Claims(Vec<zmux::control::MemberClaim>);
+
+impl<'py> FromPyObject<'_, 'py> for Claims {
+    type Error = PyErr;
+
+    fn extract(value: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
+        sequence(&value, claim_of).map(Self)
+    }
+}
+
 fn member_ids(value: &Bound<'_, PyAny>) -> PyResult<Vec<zmux::MemberId>> {
     sequence(value, |id| field_count("member", id).map(zmux::MemberId))
 }
@@ -373,6 +395,7 @@ pub(crate) fn members_obj<'py>(
             directions_obj(py, m.stable)?,
             m.complete,
             PyTuple::new(py, pipe_ids(&m.held))?,
+            m.kept,
         ))
     })
 }
@@ -478,6 +501,12 @@ fn controller_error(e: zmux::control::ControllerError) -> PyErr {
                 Err(e) => e,
             }
         }),
+        zmux::control::ControllerError::Pipe(e) => {
+            crate::raise("SessionControllerError", &e, false, None)
+        }
+        zmux::control::ControllerError::Change(e) => {
+            crate::raise("SessionControllerError", &e, false, None)
+        }
         _ => crate::raise("SessionControllerError", &e, false, None),
     }
 }
@@ -571,7 +600,9 @@ impl CapacityChange {
     ) -> PyResult<Attempt> {
         let lp = LoopRef::running(py, "start_member")?;
         let action = if let Ok(candidate) = open.bind(py).cast::<Candidate>() {
-            candidate.get().0.opener()
+            candidate.get().0.opener().ok_or_else(|| {
+                PyValueError::new_err("open: a claim-only candidate has no opener")
+            })?
         } else {
             opener(open, lp)
         };
@@ -663,38 +694,38 @@ impl SessionController {
         })
     }
 
-    /// Takes ownership of convergence on an established session.
-    #[pyo3(signature = (session, *, target, bootstrap=None))]
+    /// Takes ownership of convergence on an established session. `claims`
+    /// attributes pipes the controller did not open in the same step.
+    #[pyo3(
+        signature = (session, *, target, claims=Claims::default()),
+        text_signature = "($self, session, *, target, claims=())"
+    )]
     fn manage(
         &self,
         session: &Session,
         target: &Bound<'_, PyAny>,
-        bootstrap: Option<&str>,
+        claims: Claims,
     ) -> PyResult<SessionControl> {
         self.0
-            .manage(
-                &session.0,
-                target_of(target)?,
-                bootstrap.map(Into::into).as_ref(),
-            )
+            .manage(&session.0, target_of(target)?, &claims.0)
             .map(SessionControl)
             .map_err(controller_error)
     }
 
     /// Replaces the exact current binding while retaining the session.
-    #[pyo3(signature = (previous, *, target, bootstrap=None))]
+    /// `claims` applies as in `manage`.
+    #[pyo3(
+        signature = (previous, *, target, claims=Claims::default()),
+        text_signature = "($self, previous, *, target, claims=())"
+    )]
     fn take_over(
         &self,
         previous: &SessionControl,
         target: &Bound<'_, PyAny>,
-        bootstrap: Option<&str>,
+        claims: Claims,
     ) -> PyResult<SessionControl> {
         self.0
-            .take_over(
-                &previous.0,
-                target_of(target)?,
-                bootstrap.map(Into::into).as_ref(),
-            )
+            .take_over(&previous.0, target_of(target)?, &claims.0)
             .map(SessionControl)
             .map_err(controller_error)
     }
@@ -965,6 +996,19 @@ impl SessionControl {
         self.0
             .set_target(target_of(target)?)
             .map_err(controller_error)
+    }
+
+    /// Attributes pipes the controller did not open to one of its
+    /// candidates, or sets `keep` of a member that has it; a rejected claim
+    /// changes nothing.
+    fn claim(&self, claim: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.0.claim(&claim_of(claim)?).map_err(controller_error)
+    }
+
+    /// Returns a member to the host; a rejected call changes nothing.
+    fn unclaim(&self, member: &Bound<'_, PyAny>) -> PyResult<()> {
+        let member = field_count("member", member).map(zmux::MemberId)?;
+        self.0.unclaim(member).map_err(controller_error)
     }
 
     /// Replaces this binding's direction qualifications; a rejected update

@@ -95,7 +95,8 @@ async def test_keep_alive_and_standby_probe_values() -> None:
     c = zmux.Config()
     assert (c.timeouts.handshake_timeout, c.timeouts.max_idle_timeout) == (10, 30)
     lv = c.scheduling.liveness
-    assert (lv.keep_alive_period, lv.standby_probe, lv.probe_interval) == (15, 1, 15)
+    assert (lv.keep_alive_period, lv.standby_probe) == (15, 1)
+    assert lv.probe_interval is zmux.AUTO
     assert lv.dead_timeout is zmux.AUTO
     assert c.windows.max_stream_receive_window is zmux.AUTO
     assert c.max_incoming_uni_streams is zmux.STAGED
@@ -109,8 +110,14 @@ async def test_keep_alive_and_standby_probe_values() -> None:
             )
         ),
     }
-    async with pair(client=zmux.Config(**off)):
-        pass
+    async with pair(client=zmux.Config(**off)) as (client, server, _):
+        # Only the server has an idle timeout.
+        assert client.info.idle_timeout == server.info.idle_timeout == 30
+        assert client.tuning.liveness.probe_interval is None
+        assert server.tuning.liveness.probe_interval is zmux.AUTO
+    endless = zmux.Config(timeouts=zmux.Timeouts(max_idle_timeout=None))
+    async with pair(client=endless, server=endless) as (client, _, _listener):
+        assert client.info.idle_timeout is None
     minimum = zmux.Config(
         scheduling=zmux.Scheduling(liveness=zmux.Liveness(keep_alive_period=1))
     )

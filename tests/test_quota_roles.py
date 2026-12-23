@@ -51,11 +51,7 @@ async def test_roles_follow_percent() -> None:
         async def dial(_: zmux.OpenRequest) -> tuple[zmux.PipeIo]:
             return (await zmux.dial_tcp(*address),)
 
-        candidate = zmux.control.Candidate.custom(
-            "streaming",
-            layout=(zmux.AttachmentSpec(zmux.Directions.BOTH),),
-            open=dial,
-        ).with_identity("x", cache_key="x")
+        candidate = zmux.control.Candidate("x", "streaming", dial)
         controller = zmux.control.SessionController(
             "roles", candidates=[candidate], clock_domain=cfg.runtime.clock_domain
         )

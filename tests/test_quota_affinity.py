@@ -131,15 +131,7 @@ async def harness(
                 starts.append(name)
                 return (await zmux.dial_tcp(*address),)
 
-            return (
-                zmux.control.Candidate.custom(
-                    "streaming",
-                    layout=(zmux.AttachmentSpec(zmux.Directions.BOTH),),
-                    open=dial,
-                )
-                .with_identity(name, cache_key=name)
-                .with_preference(tier)
-            )
+            return zmux.control.Candidate(name, "streaming", dial).with_preference(tier)
 
         cache = zmux.control.CarrierCache(
             backoff=BACKOFF, clock_domain=cfg.runtime.clock_domain

@@ -381,11 +381,7 @@ async def test_next_batch_h_controller_bootstrap_and_revision() -> None:
             requests.append(request)
             return (await zmux.dial_tcp(*address),)
 
-        candidate = zmux.control.Candidate.custom(
-            "streaming",
-            layout=(zmux.AttachmentSpec(zmux.Directions.BOTH),),
-            open=dial,
-        ).with_identity("direct", cache_key="direct")
+        candidate = zmux.control.Candidate("direct", "streaming", dial)
         cache = zmux.control.CarrierCache()
         ctrl = zmux.control.SessionController(
             "bootstrap-test", candidates=[candidate], cache=cache
@@ -484,11 +480,7 @@ async def test_controller_open_with_empty_target_without_multipath() -> None:
         async def dial(_: zmux.OpenRequest) -> tuple[zmux.PipeIo]:
             return (await zmux.dial_tcp(*address),)
 
-        candidate = zmux.control.Candidate.custom(
-            "streaming",
-            layout=(zmux.AttachmentSpec(zmux.Directions.BOTH),),
-            open=dial,
-        ).with_identity("plain", cache_key="plain")
+        candidate = zmux.control.Candidate("plain", "streaming", dial)
         controller = zmux.control.SessionController(
             "plain-open", candidates=[candidate]
         )
@@ -515,11 +507,7 @@ async def test_controller_takeover_fences_an_open_batch() -> None:
             await release_opener.wait()
             raise OSError("scripted opener failure after takeover")
 
-        candidate = zmux.control.Candidate.custom(
-            "streaming",
-            layout=(zmux.AttachmentSpec(zmux.Directions.BOTH),),
-            open=dial,
-        ).with_identity("held", cache_key="held")
+        candidate = zmux.control.Candidate("held", "streaming", dial)
         target = zmux.control.SessionTarget(
             1,
             groups=(
@@ -1146,11 +1134,7 @@ async def test_replacement_opener_reports_replace_cause() -> None:
             opened.set_result(request)
             raise OSError("scripted replacement opener failure")
 
-        candidate = zmux.control.Candidate.custom(
-            "streaming",
-            layout=(zmux.AttachmentSpec(zmux.Directions.BOTH),),
-            open=dial,
-        ).with_identity("replacement", cache_key="replacement")
+        candidate = zmux.control.Candidate("replacement", "streaming", dial)
         controller = zmux.control.SessionController(
             "replace-cause", candidates=[candidate]
         )

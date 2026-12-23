@@ -524,9 +524,8 @@ fn cap_obj(py: Python<'_>, c: zmux::Cap) -> PyResult<Bound<'_, PyAny>> {
     }
 }
 
-/// A probation: `None` off, `zmux.AUTO` derived from the pipe's RTT, else a
-/// base in seconds.
-fn probation_of(name: &str, v: &Bound<'_, PyAny>) -> PyResult<Option<zmux::Cap<Duration>>> {
+/// A period: `None` off, `zmux.AUTO` derived, else a value in seconds.
+fn opt_cap_secs(name: &str, v: &Bound<'_, PyAny>) -> PyResult<Option<zmux::Cap<Duration>>> {
     if v.is_none() {
         return Ok(None);
     }
@@ -536,8 +535,8 @@ fn probation_of(name: &str, v: &Bound<'_, PyAny>) -> PyResult<Option<zmux::Cap<D
     Ok(Some(zmux::Cap::Fixed(field_secs(name, v)?)))
 }
 
-/// The Python value of a probation.
-fn probation_obj(py: Python<'_>, p: Option<zmux::Cap<Duration>>) -> PyResult<Bound<'_, PyAny>> {
+/// The Python value of a period that can be off or derived.
+fn opt_cap_obj(py: Python<'_>, p: Option<zmux::Cap<Duration>>) -> PyResult<Bound<'_, PyAny>> {
     match p {
         None => Ok(py.None().into_bound(py)),
         Some(zmux::Cap::Auto) => setting(py, "AUTO"),
@@ -765,7 +764,7 @@ fn liveness(v: &Bound<'_, PyAny>) -> PyResult<zmux::Liveness> {
         suspect_floor: field_secs("suspect_floor", &v.getattr("suspect_floor")?)?,
         dead_timeout: dead_timeout(&dead)?,
         standby_probe: opt("standby_probe")?,
-        probe_interval: opt("probe_interval")?,
+        probe_interval: opt_cap_secs("probe_interval", &v.getattr("probe_interval")?)?,
         probe_jitter: required("probe_jitter", &v.getattr("probe_jitter")?)?.extract()?,
     })
 }
@@ -777,7 +776,7 @@ fn liveness_fields<'p>(py: Python<'p>, l: &zmux::Liveness) -> PyResult<Bound<'p,
     d.set_item("suspect_floor", l.suspect_floor.as_secs_f64())?;
     d.set_item("dead_timeout", dead_timeout_obj(py, l.dead_timeout)?)?;
     d.set_item("standby_probe", dur(l.standby_probe))?;
-    d.set_item("probe_interval", dur(l.probe_interval))?;
+    d.set_item("probe_interval", opt_cap_obj(py, l.probe_interval)?)?;
     d.set_item("probe_jitter", l.probe_jitter)?;
     Ok(d)
 }
@@ -989,7 +988,7 @@ fn config_defaults(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     d.set_item("join_early_hello", c.multipath.join_early_hello)?;
     d.set_item("scheduler", policy_name(&c.scheduling.scheduler))?;
     d.set_item("spread_chunk", c.scheduling.spread_chunk)?;
-    d.set_item("probation", probation_obj(py, c.scheduling.probation)?)?;
+    d.set_item("probation", opt_cap_obj(py, c.scheduling.probation)?)?;
     d.set_item("overflow_delay", c.scheduling.overflow_delay.as_secs_f64())?;
     d.set_item(
         "redundancy",
@@ -1214,7 +1213,7 @@ impl Config {
                             policy(&required(&k, v)?.str()?.extract::<String>()?)?;
                     }
                     "scheduling.spread_chunk" => c.scheduling.spread_chunk = field_count(&k, v)?,
-                    "scheduling.probation" => c.scheduling.probation = probation_of(&k, v)?,
+                    "scheduling.probation" => c.scheduling.probation = opt_cap_secs(&k, v)?,
                     "scheduling.overflow_delay" => c.scheduling.overflow_delay = field_secs(&k, v)?,
                     "scheduling.redundancy" => {
                         c.scheduling.redundancy =
@@ -2411,7 +2410,9 @@ impl Http2Connection {
                     let tcp = tcp_nodelay(&addr).await.map_err(io_err)?;
                     let io = c.connect(name, tcp).await.map_err(io_err)?;
                     let io = zmux_rustls::TlsConnection::client(io, &host);
-                    zmux_http::Http2Connection::handshake(io, &addr, opts.with_https(true)).await
+                    let info = io.info();
+                    let opts = opts.with_https(true);
+                    zmux_http::Http2Connection::handshake(io, &addr, opts, &info).await
                 }
             }
             .map_err(io_err)?;
@@ -3138,9 +3139,15 @@ fn dial_streaming<'p>(
     future_into_py(py, async move {
         let tcp = tcp_nodelay(&addr).await.map_err(io_err)?;
         Ok(PipeIo::wrap(
-            zmux_http::dial_http1_carrier_over(tcp, &addr, &opts, &request)
-                .await
-                .map_err(io_err)?,
+            zmux_http::dial_http1_carrier_over(
+                tcp,
+                &addr,
+                &opts,
+                &request,
+                &zmux::CarrierInfo::new(),
+            )
+            .await
+            .map_err(io_err)?,
         ))
     })
 }
@@ -3304,16 +3311,20 @@ fn exchange_endpoint(
     let name = rustls::pki_types::ServerName::try_from(host.clone()).map_err(value_err)?;
     let port = addr.rsplit_once(':').map_or("443", |(_, p)| p);
     let authority = if port == "443" {
-        host
+        host.clone()
     } else {
         format!("{host}:{port}")
     };
     Ok(zmux_http::ExchangeEndpoint::new(
         move || {
             let (tls, name, addr) = (tls.clone(), name.clone(), addr.clone());
+            let host = host.clone();
             async move {
                 let tcp = tcp_nodelay(addr).await?;
-                tls.connect(name, tcp).await
+                let io = tls.connect(name, tcp).await?;
+                let io = zmux_rustls::TlsConnection::client(io, &host);
+                let info = io.info();
+                Ok((io, info))
             }
         },
         &authority,
@@ -3663,6 +3674,11 @@ impl SessionInfo {
     /// Current round-trip estimate in seconds, when available.
     fn rtt(&self) -> Option<f64> {
         self.0.rtt.map(|d| d.as_secs_f64())
+    }
+    #[getter]
+    /// The effective idle timeout in seconds, or `None`.
+    fn idle_timeout(&self) -> Option<f64> {
+        dur(self.0.idle_timeout)
     }
     #[getter]
     /// Negotiated application protocol.
@@ -5262,7 +5278,7 @@ pipe_fields! {
         send_standby: pipe_bool, pipe_value;
         receive_standby: pipe_bool, pipe_value;
         weight: field_count, pipe_value;
-        probation: probation_of, probation_obj;
+        probation: opt_cap_secs, opt_cap_obj;
         liveness: |name, v| pipe_liveness(required(name, v)?), |py, l| pipe_liveness_obj(py, &l);
         quality_band: |_, v| pipe_band(v), |py, band| match band {
             Some(b) => quality_band_obj(py, b),

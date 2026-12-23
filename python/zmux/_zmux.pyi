@@ -1034,8 +1034,27 @@ class Candidate:
     """A controller candidate. Each constructor is named
     after the `dial_*` function that opens the same carrier. Carrier
     credentials go on the candidate; the exchange authenticates with its
-    options' PSK."""
+    options' PSK. `Candidate(...)` itself takes the host's own opener."""
 
+    def __init__(
+        self,
+        id: str,
+        kind: _t.CarrierKind | str,
+        opener: Callable[
+            [_t.OpenRequest], Iterable[PipeIo] | Awaitable[Iterable[PipeIo]]
+        ]
+        | None = None,
+        *,
+        layout: Iterable[_t.AttachmentSpec] = (),
+    ) -> None:
+        """Registers a host opener and the exact layout of the members it
+        opens; an empty `layout` is one bidirectional attachment. `id` is
+        also the cache key. With an opener it needs a running event loop.
+
+        Without an `opener` the candidate is claim-only, for connections that
+        only the host or the peer can open: its members come from claims
+        alone (`MemberClaim`). It is listed in quotas and ranked like any
+        other, but nothing is ever started for it."""
     @staticmethod
     def streaming(
         host: _Host,
@@ -1109,15 +1128,6 @@ class Candidate:
     ) -> Candidate:
         """A WebTransport session to an `https://` URL (kind `webtransport`,
         as `dial_webtransport`)."""
-    @staticmethod
-    def custom(
-        kind: _t.CarrierKind | str,
-        *,
-        layout: Iterable[_t.AttachmentSpec],
-        open: Candidate
-        | Callable[[_t.OpenRequest], Iterable[PipeIo] | Awaitable[Iterable[PipeIo]]],
-    ) -> Candidate:
-        """Registers a host opener and its exact Join carrier layout."""
     def with_identity(self, id: str, *, cache_key: str) -> Candidate:
         """Registers this candidate's identity and the host's cache key."""
     def join_only(self) -> Candidate:
@@ -1329,17 +1339,25 @@ class SessionController:
         session: Session,
         *,
         target: _t.SessionTarget,
-        bootstrap: str | None = None,
+        claims: Iterable[_t.MemberClaim] = (),
     ) -> SessionControl:
-        """Takes ownership of convergence for an established session."""
+        """Takes ownership of convergence for an established session.
+        `claims` attributes pipes the controller did not open in the same
+        step, so that its first plan already counts them; every other pipe
+        stays with the host. A claim that does not hold raises as in
+        `SessionControl.claim`: the session stays unmanaged and its members
+        unchanged."""
     def take_over(
         self,
         previous: SessionControl,
         *,
         target: _t.SessionTarget,
-        bootstrap: str | None = None,
+        claims: Iterable[_t.MemberClaim] = (),
     ) -> SessionControl:
-        """Replace the exact current binding while retaining the session."""
+        """Replaces the exact current binding while retaining the session.
+        `claims` applies as in `manage`; members the previous controller
+        owned keep their candidate without one. A failure leaves the
+        previous binding in charge."""
     def rekey_candidates(self, keys: Mapping[str, str]) -> None:
         """Moves registered candidates to new cache keys, for example after
         a network change. `keys` maps candidate identities to keys. A key
@@ -1431,7 +1449,46 @@ class SessionControl:
     """Control and progress for one managed session."""
 
     def set_target(self, target: _t.SessionTarget) -> None:
-        """Installs a new target, or accepts the identical current revision."""
+        """Installs a new target, or accepts the identical current revision.
+
+        While a capacity change that the host began is unfinished, the
+        controller still opens missing members, but begins to drain only
+        those that a `ReplaceIntent` names; a replacement already under way
+        goes on. It plans again once that change commits or rolls back."""
+    def claim(self, claim: _t.MemberClaim) -> None:
+        """Attributes pipes the controller did not open to one of its
+        candidates, for example one the host added after the binding. The
+        member counts from the next plan on. An attempt already running for
+        the same quota goes on; a member beyond the quota drains as usual.
+
+        Claiming a member that has the candidate sets its `keep`, and changes
+        nothing when that is the same. Keeping a member withdraws an
+        unfinished change of this controller that is going to drain it.
+
+        Raises SessionControllerError and changes nothing for a claim that
+        does not hold, with `kind` "NoEligibleCandidate" for an unregistered
+        candidate, "UnknownPipe" for a pipe that is unknown or gone,
+        "Capacity" while an unfinished capacity change added the member or is
+        going to drain it (the claim can be repeated once the change ended;
+        for a member that has the candidate, a change of this controller
+        that is going to drain it does not count),
+        "StaleDecision" for a member that got the candidate under a different
+        registration, "StaleBinding" for a replaced or released binding and
+        "Invalid" for every other mismatch (see `MemberClaim`)."""
+    def unclaim(self, member: int) -> None:
+        """Returns an attributed member (`MemberSnapshot.id`) to the host. It
+        keeps its pipes, its member ID, its age and the pipe settings in
+        force; it loses its candidate and `keep`. Its health feedback ends
+        without counting a fault, its rotation limits end, and the quota it
+        filled is filled again. An unfinished change of this controller that
+        is going to drain the member is withdrawn. Unclaiming a member
+        without a candidate changes nothing.
+
+        Raises SessionControllerError and changes nothing, with `kind`
+        "UnknownMember" for a member that is unknown or gone, "Capacity"
+        while an unfinished capacity change added the member or one of the
+        host is going to drain it, "Invalid" for a draining member and
+        "StaleBinding" for a replaced or released binding."""
     def update_eligibility(self, update: _t.EligibilityUpdate) -> None:
         """Replaces this binding's direction qualifications. A candidate
         degraded in a direction a start needs ranks after the others of its
@@ -2158,6 +2215,11 @@ class SessionInfo:
     @property
     def rtt(self) -> float | None:
         """Smoothed RTT in seconds, once sampled."""
+    @property
+    def idle_timeout(self) -> float | None:
+        """The effective idle timeout in seconds: the smaller of the two
+        ends' `Timeouts.max_idle_timeout`, this end's own before the peer's
+        is known; `None` when neither end has one."""
     @property
     def protocol(self) -> str | None:
         """The application protocol (carrier ALPN or `Config.runtime.protocols`)."""

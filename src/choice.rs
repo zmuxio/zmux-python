@@ -36,14 +36,17 @@ pub(crate) fn result_obj(
     }
 }
 
-pub(crate) fn connect(
-    addr: &str,
-) -> impl Fn() -> std::pin::Pin<Box<dyn Future<Output = std::io::Result<tokio::net::TcpStream>> + Send>>
-+ Send
-+ Sync
-+ 'static {
+/// A plain connection under way and its metadata.
+type Connecting = std::pin::Pin<
+    Box<dyn Future<Output = std::io::Result<(tokio::net::TcpStream, zmux::CarrierInfo)>> + Send>,
+>;
+
+pub(crate) fn connect(addr: &str) -> impl Fn() -> Connecting + Send + Sync + 'static {
     let addr = addr.to_owned();
-    move || Box::pin(crate::tcp_nodelay(addr.clone()))
+    move || {
+        let tcp = crate::tcp_nodelay(addr.clone());
+        Box::pin(async move { Ok((tcp.await?, zmux::CarrierInfo::new())) })
+    }
 }
 
 /// One carrier kind a carrier choice may use; each constructor is named
@@ -233,21 +236,32 @@ impl Candidate {
         ))
     }
 
-    /// Registers a host opener and its exact Join carrier layout.
-    #[staticmethod]
-    #[pyo3(signature = (kind, *, layout, open))]
-    fn custom(
+    /// Registers a host opener and its carrier layout, or a claim-only
+    /// candidate without an opener.
+    #[new]
+    #[pyo3(
+        signature = (id, kind, opener=None, *, layout=None),
+        text_signature = "(id, kind, opener=None, *, layout=())"
+    )]
+    fn new(
         py: Python<'_>,
+        id: &str,
         kind: &str,
-        layout: &Bound<'_, PyAny>,
-        open: Py<PyAny>,
+        opener: Option<Py<PyAny>>,
+        layout: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let kind = self::kind(kind)?;
-        let layout = crate::control::layout(layout)?;
-        let lp = crate::rt::LoopRef::running(py, "Candidate.custom")?;
-        let opener = crate::control::opener(open, lp);
-        let candidate = zmux::control::Candidate::new(crate::kind_of(&kind).as_str(), kind, opener);
-        Ok(Self(candidate.with_layout(layout)))
+        let candidate = if let Some(open) = opener {
+            let lp = crate::rt::LoopRef::running(py, "Candidate")?;
+            zmux::control::Candidate::new(id, kind, crate::control::opener(open, lp))
+        } else {
+            zmux::control::Candidate::claim_only(id, kind)
+        };
+        let layout = layout.map(crate::control::layout).transpose()?;
+        Ok(Self(match layout {
+            Some(layout) if !layout.is_empty() => candidate.with_layout(layout),
+            _ => candidate,
+        }))
     }
 
     /// Registers this candidate's identity and the host's cache key.

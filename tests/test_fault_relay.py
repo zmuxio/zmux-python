@@ -342,11 +342,7 @@ async def test_the_last_pipe_cut_resumes_without_loss() -> None:
                 async def dial(_: zmux.OpenRequest) -> tuple[zmux.PipeIo]:
                     return (await zmux.dial_tcp(*raddr),)
 
-                candidate = zmux.control.Candidate.custom(
-                    "streaming",
-                    layout=(zmux.AttachmentSpec(zmux.Directions.BOTH),),
-                    open=dial,
-                ).with_identity("relay", cache_key="relay")
+                candidate = zmux.control.Candidate("relay", "streaming", dial)
                 controller = zmux.control.SessionController(
                     "fault-relay", candidates=[candidate]
                 )

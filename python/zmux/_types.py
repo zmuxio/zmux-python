@@ -2599,15 +2599,19 @@ class Liveness:
     it; else at least 1, any larger value safe): how long a suspect pipe
     stays suspect before it fails. It is off by default on a carrier that
     reports its own failure (`PipeIo.reports_failure`). `standby_probe` (1 s, at least 1; `None` off: standby pipes are
-    probed at `probe_interval`). `probe_interval` (15 s, at least 1; `None`
-    turns the idle probes off). `probe_jitter` (0.25, in [0, 1); 0 gives
-    the fixed schedule tests use)."""
+    probed at `probe_interval`). `probe_interval` (`AUTO`; else at least 1;
+    `None` turns the idle probes off): how often an idle pipe is probed.
+    `AUTO` is half the effective idle timeout (`SessionInfo.idle_timeout`),
+    at least 1 s, and 15 s without one: 15 s with the default timeout, and
+    rarer once both ends agree on a longer one. A longer interval only
+    delays the detection of a pipe that dies while idle. `probe_jitter`
+    (0.25, in [0, 1); 0 gives the fixed schedule tests use)."""
 
     keep_alive_period: float | None = _LIVENESS["keep_alive_period"]
     suspect_floor: float = _LIVENESS["suspect_floor"]
     dead_timeout: float | Auto | None = _LIVENESS["dead_timeout"]
     standby_probe: float | None = _LIVENESS["standby_probe"]
-    probe_interval: float | None = _LIVENESS["probe_interval"]
+    probe_interval: float | Auto | None = _LIVENESS["probe_interval"]
     probe_jitter: float = _LIVENESS["probe_jitter"]
 
 
@@ -3134,7 +3138,10 @@ class MemberSnapshot(NamedTuple):
     stable: Directions
     complete: bool
     held: tuple[int, ...]
-    """Its held attachments: kept and probed, covering no direction."""
+    """Its held attachments: joined and probed, covering no direction."""
+    kept: bool
+    """The controller counts the member but does not retire it
+    (`MemberClaim.keep`)."""
 
 
 class AttemptCause(_Enum):
@@ -3541,6 +3548,40 @@ class ReplaceIntent:
     direction."""
     avoid: tuple[CandidateAvoidance, ...] = field(default=(), kw_only=True)
     """Candidates excluded from this replacement while their exclusions are active."""
+
+
+@dataclass(frozen=True, slots=True)
+class MemberClaim:
+    """Pipes the controller did not open that together form one member of a
+    candidate: the session's first pipe or pipes the host added
+    (`SessionController.manage`, `SessionController.take_over`,
+    `SessionControl.claim`).
+
+    The carrier kind (`PipeIo.carrier_kind`) and variant of every pipe are the
+    candidate's, and the directions of the pipes match its layout one to one. The pipes are whole
+    members without a candidate, confirmed, available and not draining, that
+    no unfinished capacity change added or is going to drain. The peer's
+    pipes belong to the peer; the first pipe can be claimed at both ends.
+    Claiming exactly one member that already has this candidate, whoever
+    opened it, only sets its `keep`.
+
+    Several pipes become one member with the lowest of their member IDs. From
+    then on the controller treats it as one it opened itself: it fills
+    quotas, rotates, and drains when the target no longer wants it, unless
+    it is kept. The candidate and `keep` belong to the member: they stay when
+    the binding is released or taken over, until `SessionControl.unclaim`."""
+
+    candidate: str
+    """ID of the registered candidate."""
+    pipes: tuple[int, ...]
+    """IDs of all the member's pipes (`Pipe.id`)."""
+    keep: bool = False
+    """Leaves the retirement of the member to the host. The member counts
+    toward the quotas, which take kept members before others, but the
+    controller does not drain it: not beyond the quotas, not for a target
+    that no longer wants it, and not in a rotation, an upgrade or a change of
+    carrier. The host retires it with a capacity change, a `ReplaceIntent`
+    that names it, or by closing its pipes."""
 
 
 class CandidateEligibility(_Enum):

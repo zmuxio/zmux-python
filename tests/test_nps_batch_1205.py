@@ -10,7 +10,8 @@ from typing import Any
 
 import pytest
 import zmux
-from test_nps_z_batch import multipath
+from test_next_batch import addition
+from test_nps_z_batch import multipath, pooled
 from zmux import PipeStats
 
 NODE = zmux.StaticKey.from_scalar(hashlib.sha256(b"node").digest())
@@ -103,11 +104,9 @@ def candidate(identity: str, key: str) -> zmux.control.Candidate:
     async def dial(request: zmux.OpenRequest) -> tuple[zmux.PipeIo]:
         raise OSError("not dialled")
 
-    return zmux.control.Candidate.custom(
-        "streaming",
-        layout=(zmux.AttachmentSpec(zmux.Directions.BOTH),),
-        open=dial,
-    ).with_identity(identity, cache_key=key)
+    return zmux.control.Candidate(identity, "streaming", dial).with_identity(
+        identity, cache_key=key
+    )
 
 
 async def test_rekey_candidates_is_atomic_and_validated() -> None:
@@ -310,3 +309,148 @@ def test_datagram_send_bytes_and_copy_counters() -> None:
         "datagram_copy_independence_dropped",
     ):
         assert name in fields
+
+
+# ---- Member claims -------------------------------------------------------------------------------
+
+
+def claims_target(revision: int, count: int) -> zmux.control.SessionTarget:
+    quota = zmux.control.MemberQuota(
+        "q",
+        count=count,
+        directions=zmux.Directions.BOTH,
+        candidates=(zmux.control.TargetCandidate("a"),),
+    )
+    group = zmux.control.GroupTarget("g", quotas=(quota,))
+    return zmux.control.SessionTarget(revision, groups=(group,))
+
+
+def claims_controller(domain: str) -> zmux.control.SessionController:
+    async def dial(_: zmux.OpenRequest) -> tuple[zmux.PipeIo]:
+        raise AssertionError("the claimed pipes fill the quota")
+
+    candidate = zmux.control.Candidate("a", "streaming", dial)
+    return zmux.control.SessionController(domain, candidates=[candidate])
+
+
+@pytest.mark.parametrize("layout", [(), (zmux.AttachmentSpec(zmux.Directions.BOTH),)])
+async def test_a_claim_only_candidate_is_never_opened(
+    layout: tuple[zmux.AttachmentSpec, ...],
+) -> None:
+    candidate = zmux.control.Candidate("a", "streaming", layout=layout)
+    controller = zmux.control.SessionController("claim-only", candidates=[candidate])
+    async with zmux.Listener(config=pooled()) as listener, asyncio.timeout(20):
+        pipe = await zmux.dial_tcp(*await listener.serve_tcp("127.0.0.1", 0))
+        pipe.carrier_kind = "streaming"
+        client = await zmux.Session.start(pipe, role=zmux.Role.CLIENT, config=pooled())
+        try:
+            change = addition(client)
+            with pytest.raises(ValueError, match="no opener"):
+                change.start_member(0, open=candidate)
+            change.cancel()
+
+            control = controller.manage(
+                client,
+                target=claims_target(1, 2),
+                claims=[zmux.control.MemberClaim("a", (0,), keep=True)],
+            )
+            while control.snapshot().blocked != "no_eligible_candidate":
+                await asyncio.sleep(0.01)
+            (member,) = client.membership.capacity().members
+            assert (member.candidate, member.kept) == ("a", True)
+            control.release()
+        finally:
+            client.abort(0)
+            controller.close()
+            await controller.done()
+
+
+async def test_a_controller_claims_pipes_of_the_host() -> None:
+    claim = zmux.control.MemberClaim
+    async with zmux.Listener(config=pooled()) as listener, asyncio.timeout(20):
+        addr = await listener.serve_tcp("127.0.0.1", 0)
+
+        async def dial() -> zmux.PipeIo:
+            pipe = await zmux.dial_tcp(*addr)
+            pipe.carrier_kind = "streaming"
+            return pipe
+
+        async def add() -> zmux.Pipe:
+            pipe = await client.add_pipe(await dial())
+            await pipe.wait_attached()
+            return pipe
+
+        client = await zmux.Session.start(
+            await dial(), role=zmux.Role.CLIENT, config=pooled()
+        )
+        first = await add()
+
+        def candidates() -> list[str | None]:
+            return [m.candidate for m in client.membership.capacity().members]
+
+        old = claims_controller("claims-old")
+        new = claims_controller("claims-new")
+        try:
+            for bad, kind in (
+                (claim("none", (first.id,)), "NoEligibleCandidate"),
+                (claim("a", (1 << 20,)), "UnknownPipe"),
+                (claim("a", ()), "Invalid"),
+            ):
+                with pytest.raises(zmux.control.SessionControllerError) as error:
+                    old.manage(
+                        client,
+                        target=claims_target(1, 2),
+                        claims=[claim("a", (0,)), bad],
+                    )
+                assert error.value.kind == kind
+                assert candidates() == [None, None]
+            with pytest.raises(ValueError, match="pipe=-1"):
+                old.manage(
+                    client, target=claims_target(1, 2), claims=[claim("a", (-1,))]
+                )
+
+            control = old.manage(
+                client,
+                target=claims_target(1, 2),
+                claims=(claim("a", (pipe,)) for pipe in (0, first.id)),
+            )
+            assert candidates() == ["a", "a"]
+            second = await add()
+            control.set_target(claims_target(2, 3))
+            control.claim(claim("a", (second.id,)))
+            control.claim(claim("a", (second.id,)))
+            assert candidates() == ["a", "a", "a"]
+
+            third = await add()
+            successor = new.take_over(
+                control, target=claims_target(1, 4), claims=[claim("a", (third.id,))]
+            )
+            assert candidates() == ["a"] * 4
+            with pytest.raises(zmux.control.SessionControllerError) as error:
+                control.claim(claim("a", (0,)))
+            assert error.value.kind == "StaleBinding"
+            # The host keeps the first member, then takes it back.
+            successor.claim(claim("a", (0,), keep=True))
+            successor.set_target(claims_target(2, 3))
+            members = client.membership.capacity().members
+            assert [m.kept for m in members] == [True, False, False, False]
+            with pytest.raises(zmux.control.SessionControllerError) as error:
+                successor.unclaim(1 << 20)
+            assert error.value.kind == "UnknownMember"
+            with pytest.raises(ValueError, match="member=-1"):
+                successor.unclaim(-1)
+            successor.unclaim(members[0].id)
+            successor.unclaim(members[0].id)
+            first_member = client.membership.capacity().members[0]
+            assert (first_member.id, first_member.candidate, first_member.kept) == (
+                members[0].id,
+                None,
+                False,
+            )
+            successor.release()
+        finally:
+            client.abort(0)
+            old.close()
+            new.close()
+            await old.done()
+            await new.done()
