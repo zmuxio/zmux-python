@@ -511,13 +511,6 @@ fn controller_error(e: zmux::control::ControllerError) -> PyErr {
     }
 }
 
-fn open_error(e: &std::io::Error) -> PyErr {
-    if let Some(error) = e.get_ref().and_then(|inner| inner.downcast_ref::<PyErr>()) {
-        return Python::attach(|py| error.clone_ref(py));
-    }
-    crate::raise_kind("ConnectError", e.to_string(), "Io", false, None)
-}
-
 fn attempt_result<'py>(py: Python<'py>, r: &zmux::AttemptResult) -> PyResult<Bound<'py, PyAny>> {
     types(py)?.getattr("AttemptResult")?.call1((
         r.id.0,
@@ -526,8 +519,8 @@ fn attempt_result<'py>(py: Python<'py>, r: &zmux::AttemptResult) -> PyResult<Bou
         kind_of(&r.reason),
         r.error.clone().map(|e| crate::pipe_err(e).into_value(py)),
         r.open_error
-            .as_deref()
-            .map(|e| open_error(e).into_value(py)),
+            .clone()
+            .map(|e| crate::io_err(e).into_value(py)),
         r.member.map(|id| id.0),
         PyTuple::new(py, pipe_ids(&r.pipes))?,
         PyTuple::new(py, r.tickets.iter().cloned().map(AccountingTicket))?,

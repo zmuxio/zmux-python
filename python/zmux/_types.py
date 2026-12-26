@@ -349,6 +349,7 @@ class ErrorKind(_Enum):
     UNAVAILABLE = "Unavailable"
     INVALID_CONTEXT = "InvalidContext"
     MALFORMED = "Malformed"
+    REDIRECT = "Redirect"
 
 
 class TransportErrorCode(enum.IntEnum):
@@ -4673,8 +4674,10 @@ class ListenerConfig:
     `Config` nor `None`, is a failure of the host: reported as unraisable,
     and the close is `INTERNAL_ERROR`. An invalid configuration, or one that
     changes parameters the peer was sent, refuses with `CONNECTION_REFUSED`.
-    A carrier that was not sent parameters closes without a byte instead,
-    so every exception of `offer_config` does. All count as `rejected`. The hooks may call the listener, `close` included.
+    A peer that was not sent parameters is still told of a `RefusalError`;
+    for the rest its carrier closes without a byte, as for every exception
+    of `offer_config`. All count as `rejected`. The hooks may call the
+    listener, `close` included.
     `logger` receives the failures of the listener's own callbacks that it
     contains; its sessions log through their `Config.hooks.logger`. The
     listener's logger runs on its event loop. A warning reports lines

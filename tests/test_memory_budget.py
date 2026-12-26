@@ -14,9 +14,11 @@ import zmux
 from support import (
     QUIET_LIVENESS,
     TEST_HOOKS,
+    WATCHDOG,
     manual_clock,
     quiesce,
     start_pending,
+    take_send_space,
     tcp_pair,
     until,
 )
@@ -661,6 +663,104 @@ async def test_broadcast_charges_one_live_bytes_object_once() -> None:
     assert not grants[0].alive()
 
 
+@pytest.mark.parametrize("limit", [0, 1, 1 << 20])
+async def test_open_streams_transfer_with_the_limit_below_use(limit: int) -> None:
+    size = 2 << 20
+    budget = zmux.MemoryBudget(None)
+    cfg = zmux.Config(memory_budget=budget)
+    async with (
+        asyncio.timeout(WATCHDOG),
+        tcp_pair(cfg, cfg.replace(memory_budget=None)) as (client, peer, _),
+    ):
+        send, recv = await client.open_bi()
+        await send.write(b".")
+        peer_send, peer_recv = await peer.accept_bi()
+        assert await peer_recv.read_exact(1) == b"."
+        assert budget.used() > limit
+        budget.set_limit(limit)
+        assert budget.limit() == limit and budget.pressure()
+
+        async def fill(stream: zmux.SendStream) -> None:
+            for _ in range(size // 65536):
+                await stream.write(bytes(65536))
+            await stream.finish()
+
+        async def drain(stream: zmux.RecvStream) -> None:
+            total = 0
+            while data := await stream.read():
+                total += len(data)
+            assert total == size
+
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(fill(send))
+            tasks.create_task(fill(peer_send))
+            tasks.create_task(drain(recv))
+            tasks.create_task(drain(peer_recv))
+        assert budget.snapshot().sequence == 1
+        budget.set_limit(None)
+
+
+@pytest.mark.parametrize("count", [1, 8])
+@pytest.mark.parametrize("piece", [217, 4681])
+async def test_unread_streams_leave_the_send_space_to_others(
+    count: int, piece: int
+) -> None:
+    window = 1 << 16
+    # The empty preamble and a first byte use two bytes of the window, and
+    # the pieces use up the rest.
+    pieces = (window - 2) // piece
+    assert pieces * piece == window - 2
+    budget = zmux.MemoryBudget(None)
+    windows = zmux.Windows(initial_stream_receive_window=window)
+    async with (
+        asyncio.timeout(WATCHDOG),
+        tcp_pair(
+            zmux.Config(memory_budget=budget), zmux.Config(windows=windows)
+        ) as pair,
+    ):
+        client, peer, _ = pair
+        streams = []
+        for _ in range(count + 1):
+            send = await client.open_uni()
+            await send.write(b".")
+            recv = await peer.accept_uni()
+            assert await recv.read_exact(1) == b"."
+            streams.append((send, recv))
+        budget.set_limit(0)
+        # The first preamble of a session has a random length.
+        (busy, reader), *unread = streams
+        taken = [0] * count
+        full = [asyncio.Event() for _ in range(count)]
+
+        async def fill(at: int) -> None:
+            while True:
+                await unread[at][0].write(bytes(piece))
+                taken[at] += 1
+                if taken[at] == pieces:
+                    full[at].set()
+
+        writers = [asyncio.create_task(fill(at)) for at in range(count)]
+        for event in full:
+            await event.wait()
+
+        async def send_all() -> None:
+            for _ in range(256):
+                await busy.write(bytes(4096))
+            await busy.finish()
+
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(send_all())
+            total = 0
+            while data := await reader.read():
+                total += len(data)
+            assert total == 1 << 20
+        assert taken == [pieces] * count
+        for writer in writers:
+            writer.cancel()
+        await asyncio.gather(*writers, return_exceptions=True)
+        budget.set_limit(None)
+
+
 @pytest.mark.skipif(not TEST_HOOKS, reason="requires Session.wait_quiescent")
 async def test_datagram_grants_reuse_queued_stream_root() -> None:
     budget = zmux.MemoryBudget(None)
@@ -820,11 +920,13 @@ async def test_shared_head_can_progress_without_copy_room() -> None:
         send = await client.open_uni()
         await send.flush()
         recv = await peer.accept_uni()
+        others = [await client.open_uni() for _ in range(3)]
         await quiesce(client, peer)
         root = bytes(range(256)) * 32
         held = native_hooks.send(send)._test_reserve_chunk(root)
         head = memoryview(root)[5:15]
         budget.set_limit(budget.used())
+        space = take_send_space(*others)
         try:
             assert send.try_write(bytearray(1)) == 0
             waiter = await start_pending(send.wait_writable)
@@ -837,6 +939,7 @@ async def test_shared_head_can_progress_without_copy_room() -> None:
                 await asyncio.gather(waiter, return_exceptions=True)
         finally:
             budget.set_limit(None)
+            space.clear()
         assert held.commit() == len(root)
         await send.finish()
         assert await recv.read_to_end() == bytes(head) + root

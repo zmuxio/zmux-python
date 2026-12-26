@@ -57,6 +57,7 @@ __all__ = [
     "PipeUsedError",
     "PipesLostError",
     "PreambleTooLargeError",
+    "RedirectError",
     "RefusalError",
     "ResumeFailedError",
     "ResumeTimeoutError",
@@ -147,7 +148,22 @@ class TakeoverReturnedError(ZmuxError):
 
 
 class ConnectError(ZmuxError, ConnectionError):
-    """Establishing a carrier or a session failed."""
+    """Establishing a carrier or a session failed. When the carrier's I/O
+    failed, `__cause__` is the exception of its error: the carrier's own one
+    (as `RedirectError`) or a built-in `OSError`."""
+
+
+class RedirectError(ConnectError):
+    """A redirect that the carrier did not follow: to another host, past the
+    bound, or one it may not repeat its request for. A session that lost its
+    carrier to one has it in the chain of `__cause__`."""
+
+    status: int = 0
+    """The redirect's status."""
+    location: str = ""
+    """Its `Location` field as it came, empty when it had none."""
+    reason: str = ""
+    """Why it was not followed."""
 
 
 class NoReplyError(ConnectError):
@@ -194,12 +210,13 @@ class HandshakeTimeoutError(SessionClosedError):
 
 class ResumeTimeoutError(SessionClosedError):
     """The resume grace period expired; `__cause__` is the last pipe's
-    failure."""
+    failure, whose own `__cause__` is the carrier's error if it had one."""
 
 
 class PipesLostError(SessionClosedError):
     """Every pipe in a direction was lost without resume; `__cause__` is the
-    last pipe's failure."""
+    last pipe's failure, whose own `__cause__` is the carrier's error if it
+    had one."""
 
 
 class ResumeFailedError(SessionClosedError):
@@ -357,7 +374,8 @@ class ListenerClosedError(ZmuxError):
 
 
 class PipeError(ZmuxError):
-    """A pipe operation failed."""
+    """A pipe operation failed. When the pipe's carrier failed with an error,
+    `__cause__` is that error's exception, as for `ConnectError`."""
 
     reason: str | None = None
     """Terminal Join attempt reason, when a prepared attachment failed."""
@@ -416,7 +434,7 @@ class VerifyRejectedError(ZmuxError):
 class RefusalError(VerifyRejectedError):
     """A refusal of a new session with an application close, raised by a
     secure server's `Gate.commit` or `ListenerConfig(session_config=...)`. The
-    peer sees it if it was sent the session's parameters."""
+    peer is always told its code and reason."""
 
     code: int = 0
     """Application error code."""

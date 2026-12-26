@@ -13,6 +13,7 @@ from support import (
     manual_clock,
     quiesce,
     start_pending,
+    take_send_space,
     tcp_pair,
     LOOPBACK,
 )
@@ -119,6 +120,7 @@ async def test_cancel_memory_waits() -> None:
         held = native_hooks.send(other)._test_reserve_chunk(bytes(32768))
         before = budget.used()
         budget.set_limit(before)
+        space = take_send_space(other)
         try:
             for operation in (
                 client.send_datagram_wait,
@@ -141,6 +143,7 @@ async def test_cancel_memory_waits() -> None:
                 await task
         finally:
             budget.set_limit(None)
+            space.clear()
             del held
             await other.finish()
         await send.send_datagram_wait_memory(bytearray(b"flow"))

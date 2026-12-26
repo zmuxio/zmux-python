@@ -335,8 +335,9 @@ class MemoryBudget:
     def limit(self) -> int | None:
         """The current byte limit, or `None` when unlimited."""
     def set_limit(self, limit: int | None) -> None:
-        """Changes the limit for all users. A limit below outstanding
-        commitments raises `InvalidArgumentError` and changes nothing."""
+        """Changes the limit for all users. Below outstanding commitments
+        nothing is taken back: open streams go on in the space their sessions
+        hold, and new work waits or fails until there is room."""
     def used(self) -> int:
         """Total committed bytes, including unused reservations."""
     def pressure(self) -> bool:
@@ -3353,8 +3354,8 @@ class Gate(Protocol):
     refuses too, from `commit` as a failure of the host (`INTERNAL_ERROR`).
     `credential` chooses the server's credential by the Handle, the Profile and the
     local context; `commit` admits the client after message 3, and its result is the
-    session's `admitted`. Raise `RefusalError` from `commit` to select an application
-    close when the client accepts early parameters. `resolve` runs before any
+    session's `admitted`. Raise `RefusalError` from `commit` to tell the client an
+    application close. `resolve` runs before any
     authentication: it returns the Handle's pre-shared key and, to give the
     Handle its own server key, that `StaticKey` (`None`: the `SecureServer`'s
     default). `credential` gets the KeyId of the static key the handshake uses
@@ -3447,10 +3448,10 @@ class SecureServer:
     offers them and they fit in the message; otherwise, and in Profiles 4 and 5, they
     follow once message 3 verified. Selection (`ListenerConfig(session_config=...)`)
     and session start require a successful commit and a listener taking new sessions.
-    A client the gate refuses with a `RefusalError` while the parameters went out
-    is told so with that application close; every other refusal is silent, and a `commit`
-    that raises anything but a `VerifyRejectedError` or `VerifyUnavailableError` fails
-    the host's hook (`INTERNAL_ERROR`)."""
+    A client the gate refuses with a `RefusalError` is always told so with that
+    application close. Any other refusal is told only behind parameters that went out:
+    as `CONNECTION_REFUSED`, or as `INTERNAL_ERROR` when `commit` raises anything but a
+    `VerifyRejectedError` or `VerifyUnavailableError`."""
 
     def __new__(
         cls,

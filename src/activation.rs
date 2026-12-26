@@ -79,7 +79,10 @@ fn join_error(e: &zmux::JoinError) -> PyErr {
         }
         E::Evicted => crate::raise("JoinEvictedError", e, true, None),
         E::ListenerClosed => crate::raise("ListenerClosedError", e, false, None),
-        E::PipeGone => crate::raise("PipeGoneError", e, true, None),
+        E::PipeGone(carrier) => crate::caused(
+            crate::raise("PipeGoneError", e, true, None),
+            carrier.as_ref().and_then(crate::carrier_cause),
+        ),
         E::PipeAborted => crate::raise("PipeAbortedError", e, false, None),
         E::Handshake(p) => crate::pipe_err(p.clone()),
         E::SessionLost(s) => crate::session_err(s.clone()),

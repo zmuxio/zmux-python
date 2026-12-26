@@ -223,11 +223,11 @@ fn credential_error(error: &seal::CredentialFailure, cause: Option<PyErr>) -> Py
 
 fn no_reply_cause(e: std::io::Error) -> PyErr {
     use std::io::ErrorKind;
-    if let Some(inner) = e.get_ref()
-        && inner.is::<PyErr>()
-    {
-        return crate::io_err(e);
+    let e = zmux::CarrierError::from(e);
+    if let Some(typed) = crate::typed_err(&e) {
+        return typed;
     }
+    let e = std::io::Error::from(e);
     let message = e.to_string();
     match e.kind() {
         ErrorKind::UnexpectedEof => PyEOFError::new_err(message),

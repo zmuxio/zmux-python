@@ -142,7 +142,7 @@ fn session_err(e: zmux::SessionError) -> PyErr {
     };
     let r = e.is_retryable();
     let last = match &e {
-        E::ResumeTimeout { last } | E::PipesLost { last } => *last,
+        E::ResumeTimeout { last } | E::PipesLost { last } => last.clone(),
         _ => None,
     };
     let err = match &e {
@@ -162,7 +162,10 @@ fn session_err(e: zmux::SessionError) -> PyErr {
         E::ResumeFailed { .. } => raise("ResumeFailedError", &e, r, code),
         _ => raise("SessionClosedError", &e, r, code),
     };
-    let cause = last.map(|l| pipe_err(zmux::PipeError::Failed(l)));
+    let cause = match &e {
+        E::HandshakeFailed(e) => carrier_cause(e),
+        _ => last.map(|l| pipe_err(zmux::PipeError::Failed(l))),
+    };
     let transport = match e {
         E::TransportClosed {
             frame_type,
@@ -312,6 +315,14 @@ fn pipe_err(e: zmux::PipeError) -> PyErr {
         zmux::PipeError::Failed(F::Aborted) => {
             raise("PipeAbortedError", &e, e.is_retryable(), None)
         }
+        zmux::PipeError::Failed(F::Carrier(carrier)) => caused(
+            raise("PipeError", &e, e.is_retryable(), None),
+            carrier_cause(carrier),
+        ),
+        zmux::PipeError::Io(error) => caused(
+            raise("PipeError", &e, e.is_retryable(), None),
+            carrier_cause(&error.clone().into()),
+        ),
         _ => raise("PipeError", &e, e.is_retryable(), None),
     }
 }
@@ -361,6 +372,10 @@ fn connect_err(e: zmux::ConnectError) -> PyErr {
         zmux::ConnectError::MemoryBudget => raise("MemoryBudgetError", &e, false, None),
         zmux::ConnectError::SessionLost(s) => session_err(s.clone()),
         zmux::ConnectError::InvalidConfig(_) => raise("InvalidArgumentError", &e, false, None),
+        zmux::ConnectError::Io(error) => caused(
+            raise("ConnectError", &e, e.is_retryable(), None),
+            carrier_cause(&error.clone().into()),
+        ),
         _ => raise("ConnectError", &e, e.is_retryable(), None),
     }
 }
@@ -378,22 +393,32 @@ fn py_io(e: PyErr) -> std::io::Error {
     std::io::Error::other(e)
 }
 
-/// Translates the typed error carried by I/O, or classifies an ordinary
-/// I/O failure as `ConnectError`.
-fn io_err(e: std::io::Error) -> PyErr {
+/// `err` with `cause` as its `__cause__`.
+pub(crate) fn caused(err: PyErr, cause: Option<PyErr>) -> PyErr {
+    let Some(cause) = cause else { return err };
+    rt::decorate(err, move |py, v| {
+        let _ = v.setattr("__cause__", cause.into_value(py));
+    })
+}
+
+/// The exception of the error a carrier failed with, when its type has one:
+/// the exception itself for a carrier in Python.
+pub(crate) fn typed_err(e: &zmux::CarrierError) -> Option<PyErr> {
+    let source = std::error::Error::source(e)?;
     macro_rules! dispatch {
         ($($ty:ty => $map:expr),+ $(,)?) => {
             $(
-                if e.get_ref().is_some_and(|inner| inner.is::<$ty>()) {
-                    let inner = e.into_inner().expect("checked error payload");
-                    let inner = inner.downcast::<$ty>().expect("checked error type");
-                    return ($map)(*inner);
+                if let Some(e) = source.downcast_ref::<$ty>() {
+                    return Some(($map)(e.clone()));
                 }
             )+
         };
     }
+    if let Some(e) = source.downcast_ref::<PyErr>() {
+        return Some(Python::attach(|py| e.clone_ref(py)));
+    }
     dispatch!(
-        PyErr => |e| e,
+        zmux::adapter::redirect::RedirectError => redirect_err,
         zmux::SessionError => session_err,
         zmux::ConnectError => connect_err,
         zmux::PipeError => pipe_err,
@@ -401,9 +426,40 @@ fn io_err(e: std::io::Error) -> PyErr {
         zmux::OpenError => open_err,
         zmux::DatagramError => datagram_err,
     );
-    let err = raise_kind("ConnectError", e.to_string(), "Io", false, None);
-    rt::decorate(err, move |py, v| {
-        let _ = v.setattr("__cause__", PyErr::from(e).into_value(py));
+    None
+}
+
+/// The `__cause__` of an exception that reports a failed carrier: the one
+/// of the carrier's error, else the built-in exception of an I/O error.
+/// `None` when the carrier reported no error.
+pub(crate) fn carrier_cause(e: &zmux::CarrierError) -> Option<PyErr> {
+    let io = e.io_error()?;
+    Some(typed_err(e).unwrap_or_else(|| match io.raw_os_error() {
+        Some(errno) => pyo3::exceptions::PyOSError::new_err((errno, io.to_string())),
+        None => std::io::Error::from(e.clone()).into(),
+    }))
+}
+
+/// Translates the typed error carried by I/O, or classifies an ordinary
+/// I/O failure as `ConnectError`.
+fn io_err(e: impl Into<zmux::CarrierError>) -> PyErr {
+    let e = e.into();
+    typed_err(&e).unwrap_or_else(|| {
+        let message = std::io::Error::from(e.clone()).to_string();
+        caused(
+            raise_kind("ConnectError", message, "Io", false, None),
+            carrier_cause(&e),
+        )
+    })
+}
+
+/// A redirect that a carrier did not follow.
+fn redirect_err(e: zmux::adapter::redirect::RedirectError) -> PyErr {
+    let err = raise_kind("RedirectError", e.to_string(), "Redirect", false, None);
+    rt::decorate(err, move |_, v| {
+        let _ = v.setattr("status", e.status);
+        let _ = v.setattr("location", e.location);
+        let _ = v.setattr("reason", e.reason);
     })
 }
 
@@ -909,6 +965,14 @@ fn panic_future(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
 #[pyfunction(name = "_error_data")]
 fn error_data() -> Vec<PyErr> {
     use zmux::{DetailKey, PipeFailure, SessionError};
+    let redirect = || {
+        let location = "https://elsewhere.example/".to_owned();
+        std::io::Error::from(zmux::adapter::redirect::RedirectError::new(
+            307,
+            location,
+            "not followed",
+        ))
+    };
     vec![
         session_err(SessionError::TransportClosed {
             code: zmux::TransportErrorCode(7),
@@ -928,6 +992,20 @@ fn error_data() -> Vec<PyErr> {
             last: Some(PipeFailure::Aborted),
         }),
         session_err(SessionError::PipesLost { last: None }),
+        session_err(SessionError::PipesLost {
+            last: Some(PipeFailure::Carrier(redirect().into())),
+        }),
+        session_err(SessionError::HandshakeFailed(redirect().into())),
+        connect_err(zmux::ConnectError::Io(redirect().into())),
+        pipe_err(zmux::PipeError::Io(
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "gone").into(),
+        )),
+        pipe_err(zmux::PipeError::Failed(PipeFailure::Carrier(
+            py_io(PyValueError::new_err("carrier")).into(),
+        ))),
+        pipe_err(zmux::PipeError::Failed(PipeFailure::Carrier(
+            std::io::ErrorKind::UnexpectedEof.into(),
+        ))),
     ]
 }
 
@@ -2838,7 +2916,7 @@ impl QuicServer {
             let incoming = endpoint
                 .accept()
                 .await
-                .ok_or_else(|| io_err(std::io::ErrorKind::NotConnected.into()))?;
+                .ok_or_else(|| io_err(std::io::Error::from(std::io::ErrorKind::NotConnected)))?;
             let connection = incoming
                 .await
                 .map_err(|e| io_err(std::io::Error::other(e)))?;
@@ -4822,7 +4900,7 @@ fn event_obj(py: Python<'_>, e: &zmux::SessionEvent) -> PyResult<Py<PyAny>> {
             carrier,
         } => {
             d.set_item("pipe", pipe.get())?;
-            d.set_item("failure", failure.map(|f| f.to_string()))?;
+            d.set_item("failure", failure.as_ref().map(ToString::to_string))?;
             d.set_item("carrier", carrier.map(zmux::CarrierKind::name))?;
             "PipeFailed"
         }
@@ -5425,7 +5503,7 @@ fn stats_dict<'p>(py: Python<'p>, s: &zmux::PipeStats) -> PyResult<Bound<'p, PyA
         "injection_rejected_overhead_limit",
         s.injection_rejected_overhead_limit,
     )?;
-    d.set_item("health", host::health(py, s.health)?)?;
+    d.set_item("health", host::health(py, &s.health)?)?;
     d.set_item(
         "accounting",
         s.accounting
@@ -5512,7 +5590,7 @@ fn stats_dict<'p>(py: Python<'p>, s: &zmux::PipeStats) -> PyResult<Bound<'p, PyA
     d.set_item("outbound", s.outbound.map(|x| kind_of(&x)))?;
     d.set_item("attached_for", s.attached_for.as_secs_f64())?;
     d.set_item("epoch", s.epoch)?;
-    d.set_item("failure", s.failure.map(|x| x.to_string()))?;
+    d.set_item("failure", s.failure.as_ref().map(ToString::to_string))?;
     d.set_item("send_priority_source", kind_of(&s.send_priority_source))?;
     d.set_item("standby_source", kind_of(&s.standby_source))?;
     d.set_item(
@@ -5598,7 +5676,7 @@ fn pipes_of(py: Python<'_>, pipes: Vec<zmux::Pipe>, owner: &Py<Session>) -> Vec<
 impl Pipe {
     /// Returns the session owner's current directional health observation.
     fn health<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
-        self.0.health().map(|h| host::health(py, h)).transpose()
+        self.0.health().map(|h| host::health(py, &h)).transpose()
     }
 
     /// Requests evidence for the attachment's current stability round.

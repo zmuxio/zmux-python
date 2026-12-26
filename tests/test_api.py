@@ -238,10 +238,11 @@ async def test_memory_budget_shared_by_outgoing_and_accepted_sessions() -> None:
             await native_hooks.session(accepted).wait_quiescent()
             both = budget.used()
             assert both > first
-            with pytest.raises(zmux.InvalidArgumentError, match="memory_budget"):
-                budget.set_limit(both - 1)
-            assert budget.limit() == 1 << 30
+            budget.set_limit(both - 1)
+            assert budget.limit() == both - 1
             assert budget.used() == both
+            assert budget.pressure()
+            budget.set_limit(1 << 30)
             assert not budget.pressure()
 
             changes: asyncio.Queue[zmux.PressureEvent] = asyncio.Queue()
@@ -256,9 +257,9 @@ async def test_memory_budget_shared_by_outgoing_and_accepted_sessions() -> None:
                 funded = budget.used()
                 budget.set_limit(funded)
                 assert await changes.get() == zmux.PressureEvent(
-                    1, True, funded, funded
+                    3, True, funded, funded
                 )
-                assert await changes.get() == zmux.PressureEvent(2, False, funded, None)
+                assert await changes.get() == zmux.PressureEvent(4, False, funded, None)
                 assert not budget.pressure()
             finally:
                 budget.on_pressure(None)

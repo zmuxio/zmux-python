@@ -5,7 +5,7 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use super::{config_err, lock, ranged_opt, rt, types};
+use super::{lock, ranged_opt, rt, types};
 
 // The session and aggregate records have identical attribution fields.
 // Read each field from the supplied cut, never via another live query.
@@ -131,11 +131,12 @@ impl MemoryBudget {
         self.core().limit()
     }
 
-    /// Changes the limit for every user of this budget. A limit below
-    /// existing commitments raises `InvalidArgumentError` and changes nothing.
+    /// Changes the limit for every user of this budget. Below existing
+    /// commitments nothing is taken back: open streams go on in the space
+    /// their sessions hold, and new work waits or fails until there is room.
     #[pyo3(signature = (limit))]
-    fn set_limit(&self, #[pyo3(from_py_with = ranged_opt)] limit: Option<u64>) -> PyResult<()> {
-        self.core().set_limit(limit).map_err(config_err)
+    fn set_limit(&self, #[pyo3(from_py_with = ranged_opt)] limit: Option<u64>) {
+        self.core().set_limit(limit);
     }
 
     /// Total committed bytes, including unused reservations.

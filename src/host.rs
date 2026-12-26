@@ -131,7 +131,7 @@ fn direction_evidence(
         .call1((evidence.generation, monotonic(py, evidence.since)?))
 }
 
-pub(crate) fn health(py: Python<'_>, h: zmux::PipeHealth) -> PyResult<Bound<'_, PyAny>> {
+pub(crate) fn health<'py>(py: Python<'py>, h: &zmux::PipeHealth) -> PyResult<Bound<'py, PyAny>> {
     types(py)?.getattr("PipeHealth")?.call1((
         h.seq,
         direction_health(py, h.send)?,
@@ -147,7 +147,7 @@ pub(crate) fn health(py: Python<'_>, h: zmux::PipeHealth) -> PyResult<Bound<'_, 
             .transpose()?,
         h.eligible_for_new_data,
         h.since_join.as_secs_f64(),
-        h.failure.map(|failure| failure.to_string()),
+        h.failure.as_ref().map(ToString::to_string),
         h.settled(),
     ))
 }
@@ -163,7 +163,7 @@ pub(crate) fn health_change<'py>(
             types(py)?.getattr("CarrierFailure")?.call1((
                 event.report.connection.get(),
                 event.report.round.get(),
-                kind_of(&event.report.kind),
+                kind_of(&event.report.error),
                 dur(event.report.retry_after),
                 monotonic(py, event.at)?,
                 at(py, event.retry_at)?,
@@ -179,7 +179,7 @@ pub(crate) fn health_change<'py>(
         kind_of(&c.reason),
         monotonic(py, c.at)?,
         c.since_join.as_secs_f64(),
-        c.failure.map(|failure| failure.to_string()),
+        c.failure.as_ref().map(ToString::to_string),
         physical,
     ))
 }

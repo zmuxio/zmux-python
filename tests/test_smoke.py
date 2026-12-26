@@ -3281,10 +3281,17 @@ async def test_expired_split_half_cannot_join_its_replacement(first: str) -> Non
     ):
         addr = await serve_test_http(listener)
         expired = await _split_half(addr, sockets=sockets, token=token, method=first)
-        await clock.wait_for_timer(handshake_timeout)
-        clock.advance(handshake_timeout)
+        # The half waits from its hand-over to the listener, which may follow
+        # the response, and the connection has a timer of its own.
+        eof = asyncio.create_task(expired.wait_eof())
+        while not eof.done():
+            timer = asyncio.ensure_future(clock.wait_for_timer(handshake_timeout))
+            await asyncio.wait((eof, timer), return_when=asyncio.FIRST_COMPLETED)
+            if not eof.done():
+                clock.advance(handshake_timeout)
+            timer.cancel()
         with contextlib.suppress(ConnectionResetError):
-            await expired.wait_eof()
+            await eof
         expired.close()
         assert listener.stats().sessions == 0
         # Establish a real session over this same token, in the opposite order.

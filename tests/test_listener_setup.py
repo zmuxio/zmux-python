@@ -385,6 +385,26 @@ async def test_a_session_configuration_refuses_as_the_kind_of_its_exception(
     assert seen == ([failure] if failed else [])
 
 
+async def test_an_application_refusal_needs_no_offered_parameters() -> None:
+    offered: list[zmux.Config | None] = []
+
+    def select(request: zmux.SessionRequest) -> None:
+        offered.append(request.offered)
+        raise zmux.RefusalError(42, reason="full")
+
+    budget = zmux.MemoryBudget(64 << 10)
+    async with (
+        asyncio.timeout(WATCHDOG),
+        listener_with(session_config=select, memory_budget=budget) as listener,
+    ):
+        addr = await listener.serve_tcp(LOOPBACK, 0)
+        closed = await close_of(dial(addr))
+        assert isinstance(closed, zmux.ApplicationClosedError) and closed.remote
+        assert (closed.code, closed.reason) == (42, b"full")
+        await until(listener, lambda: listener.stats().rejected == 1)
+    assert offered == [None]
+
+
 def test_the_hooks_that_do_not_await_refuse_a_coroutine_function() -> None:
     async def offer(_: zmux.OfferRequest) -> None: ...
 

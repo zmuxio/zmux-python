@@ -286,6 +286,23 @@ async def native_call[T](
         restore()
 
 
+def take_send_space(*streams: zmux.SendStream) -> list[object]:
+    """Holds the space a session keeps for its writes below the budget's
+    limit, so that the budget alone decides about the next one. The send
+    buffers of the streams need room for 32 KiB and as much to spare."""
+    held: list[object] = []
+    size = 8192
+    # One byte would share the interpreter's own object.
+    while size > 1:
+        before = len(held)
+        for stream in streams:
+            with suppress(zmux.MemoryBudgetError):
+                held.append(native_hooks.send(stream)._test_reserve_chunk(bytes(size)))
+        if len(held) == before:
+            size //= 2
+    return held
+
+
 async def start_pending[T](start: Callable[[], Awaitable[T]]) -> asyncio.Task[T]:
     """Start a native operation and wait until Rust has polled it as pending."""
     if not TEST_HOOKS:
