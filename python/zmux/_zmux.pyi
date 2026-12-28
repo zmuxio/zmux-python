@@ -1185,6 +1185,16 @@ class CarrierCache:
     ) -> None:
         """Creates an empty cache with optional scoring and retry settings.
 
+        Scoring history has a `half_life` of 6 h by default. `drop_window`
+        sets the observation period (60 s), `performance_window` the default
+        lifetime of performance samples (60 s), and `health_reset` the continuous
+        healthy interval that clears cooldown (10 min). Durations are in seconds.
+
+        `backoff` defaults to 1 s to 6 h with up to 20% downward jitter.
+        `retry_profile` defaults to no short-drop floor. The short-drop-resilient
+        profile uses 30 s to 30 min with ±20% jitter and a 10 min floor after
+        three short drops in 10 min.
+
         `rtt_quantizer` maps an RTT in seconds to the value the score uses
         (for example a bucket, so that small differences do not reorder
         candidates). It runs on every score, is light and without side
@@ -1228,6 +1238,9 @@ class CarrierCache:
         observation: _t.CarrierObservation | None = None,
     ) -> bool:
         """Apply a sequenced observation and return whether it was new.
+
+        For SURVIVED, `at` ends the observation window (now if omitted).
+        The member joined one `drop_window` earlier.
 
         The observation's RTT is in seconds. Pass None for an unknown RTT or
         0.0 for a measured zero RTT.

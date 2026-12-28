@@ -2960,7 +2960,7 @@ class CarrierScore(NamedTuple):
     rtt: CarrierMeasurement | None
     rate: CarrierMeasurement | None
     cooldown_level: int
-    """Committed cooldown rounds since the last health reset, including
+    """Committed cooldown rounds since the last reset, including
     after the cooldown expired."""
 
 

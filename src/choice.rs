@@ -348,6 +348,16 @@ fn wall_time(nanos: i64) -> SystemTime {
 }
 
 /// Shared scoring history and retry admission for carrier candidates.
+///
+/// Scoring history has a `half_life` of 6 h by default. `drop_window`
+/// sets the observation period (60 s), `performance_window` the default
+/// lifetime of performance samples (60 s), and `health_reset` the continuous
+/// healthy interval that clears cooldown (10 min). Durations are in seconds.
+///
+/// `backoff` defaults to 1 s to 6 h with up to 20% downward jitter.
+/// `retry_profile` defaults to no short-drop floor. The short-drop-resilient
+/// profile uses 30 s to 30 min with ±20% jitter and a 10 min floor after
+/// three short drops in 10 min.
 #[pyclass(frozen, module = "zmux.control")]
 pub(crate) struct CarrierCache(pub(crate) zmux::control::CarrierCache);
 
@@ -559,6 +569,8 @@ impl CarrierCache {
     }
 
     /// Applies a typed observation once. Returns whether the observation was new.
+    /// For SURVIVED, `at` ends the observation window (now if omitted).
+    /// The member joined one `drop_window` earlier.
     #[pyo3(signature = (source, *, sequence, outcome, observation=None))]
     fn report(
         &self,
