@@ -19,6 +19,7 @@ from support import (
     TEST_HOOKS,
     WATCHDOG,
     manual_clock,
+    quiesce,
     start_pending,
     until,
 )
@@ -228,14 +229,14 @@ async def test_memory_budget_shared_by_outgoing_and_accepted_sessions() -> None:
     )
     budget = zmux.MemoryBudget(1 << 30)
     assert budget.used() == 0
-    async with pair(cfg.replace(memory_budget=budget), cfg) as (outgoing, _, _):
-        # Retire transient handshake buffers before sampling the shared budget.
-        await native_hooks.session(outgoing).wait_quiescent()
+    async with pair(cfg.replace(memory_budget=budget), cfg) as (outgoing, peer, _):
+        # A late peer ACK can release the sender's batch samples after a local barrier.
+        await quiesce(outgoing, peer)
         first = budget.used()
         assert first > 0
         listener = zmux.ListenerConfig(memory_budget=budget)
-        async with pair(cfg, cfg, listener_config=listener) as (_, accepted, _):
-            await native_hooks.session(accepted).wait_quiescent()
+        async with pair(cfg, cfg, listener_config=listener) as (dialer, accepted, _):
+            await quiesce(dialer, accepted)
             both = budget.used()
             assert both > first
             budget.set_limit(both - 1)

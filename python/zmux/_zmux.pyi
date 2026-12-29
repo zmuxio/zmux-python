@@ -2584,10 +2584,14 @@ class Session:
         frame even with nothing written). A stream that is opened but never
         written stays invisible to the peer."""
     async def accept_bi(self) -> BiStream:
-        """The next bidirectional stream the peer opened;
-        `SessionClosedError` once the session ended."""
+        """Accept the next bidirectional stream, including through async iteration.
+
+        During a peer close, both accept methods deliver queued streams in
+        order before raising the session error. Each acceptance advances the
+        read drain within its total limit. A local close or abort discards
+        queued streams."""
     async def accept_uni(self) -> RecvStream:
-        """The next unidirectional stream the peer opened."""
+        """Accept the next unidirectional stream, draining offers as in `accept_bi`."""
     async def send_datagram_wait(
         self, data: Buffer, *, options: _t.DatagramSendOptions | None = None
     ) -> None:

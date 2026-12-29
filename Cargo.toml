@@ -13,15 +13,15 @@ crate-type = ["cdylib"]
 pyo3 = { version = "0.30.1", features = ["abi3-py312"] }
 tokio = { version = "1.55.1", features = ["net", "rt-multi-thread", "sync", "io-util", "time"] }
 bytes = "1.12.2"
-zmux = "1.4.12"
-zmux-shaping = { version = "1.4.12", features = ["tokio"] }
-zmux-rustls = "1.4.12"
-zmux-quinn = { version = "1.4.12", features = ["rustls-ring"] }
-zmux-websocket = "1.4.12"
-zmux-seal = "1.4.12"
-zmux-http = { version = "1.4.12", features = ["websocket"] }
-zmux-h3 = "1.4.12"
-zmux-webtransport = "1.4.12"
+zmux = "1.4.13"
+zmux-shaping = { version = "1.4.13", features = ["tokio"] }
+zmux-rustls = "1.4.13"
+zmux-quinn = { version = "1.4.13", features = ["rustls-ring"] }
+zmux-websocket = "1.4.13"
+zmux-seal = "1.4.13"
+zmux-http = { version = "1.4.13", features = ["websocket"] }
+zmux-h3 = "1.4.13"
+zmux-webtransport = "1.4.13"
 http = "1.6.0"
 tokio-tungstenite = { version = "0.30.0", default-features = false }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }

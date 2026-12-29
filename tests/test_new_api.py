@@ -31,12 +31,16 @@ async def test_preamble_priority() -> None:
             send, recv = await c.open_bi(peer_priority=zmux.Priority(2, True))
             await send.write(b"x")
             _, remote = await asyncio.wait_for(s.accept_bi(), 5)
+            assert await remote.read_exact(1) == b"x"
             assert remote.preamble_priority == zmux.Priority(2, True)
             assert recv.preamble_priority is None
-            plain, _ = await c.open_bi()
+            recv.stop(0)
+            plain, reply = await c.open_bi()
             await plain.write(b"x")
             _, remote = await asyncio.wait_for(s.accept_bi(), 5)
+            assert await remote.read_exact(1) == b"x"
             assert remote.preamble_priority is None
+            reply.stop(0)
 
 
 async def test_join_prefix_needs_a_hello() -> None:

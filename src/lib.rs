@@ -4438,7 +4438,9 @@ impl Session {
         Ok(SendStream::wrap(send))
     }
 
-    /// Accept the next bidirectional stream.
+    /// Accept the next bidirectional stream. During a peer close, take
+    /// queued streams before reporting the session error. Acceptance advances
+    /// the read drain. A local close or abort discards pending offers.
     fn accept_bi<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
         let s = self.0.clone();
         returned_first(py, self.2.bi.get_or_init(Arc::default), async move {
@@ -4447,7 +4449,7 @@ impl Session {
         })
     }
 
-    /// Accept the next unidirectional stream.
+    /// Accept the next unidirectional stream, draining offers as in `accept_bi`.
     fn accept_uni<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
         let s = self.0.clone();
         returned_first(py, self.2.uni.get_or_init(Arc::default), async move {

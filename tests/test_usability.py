@@ -241,6 +241,7 @@ async def test_cancel_listener_shutdown() -> None:
             await task
         with pytest.raises(zmux.ListenerClosedError):
             await listener.accept()
+        assert await incoming.read_exact(7) == b"pending"
         await asyncio.gather(client.wait_closed(), server.wait_closed())
         assert server.stats().drain_outcome != "handed_off"
         assert incoming.id is not None

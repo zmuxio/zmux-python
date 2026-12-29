@@ -112,6 +112,8 @@ async def tcp_pair(
     server: zmux.Config | None = None,
     max_record: int = 0,
     listener_config: zmux.ListenerConfig | None = None,
+    *,
+    clock: _zmux._TestClock | None = None,
 ) -> AsyncIterator[tuple[zmux.Session, zmux.Session, zmux.Listener]]:
     async with (
         asyncio.timeout(WATCHDOG),
@@ -132,7 +134,15 @@ async def tcp_pair(
                 await c.wait_closed()
             else:
                 s.abort(0)
-                await asyncio.gather(c.wait_closed(), s.wait_closed())
+                closing = asyncio.gather(c.wait_closed(), s.wait_closed())
+                try:
+                    # Either driver may arm linger after the other has begun closing.
+                    while clock is not None and not closing.done():
+                        clock.advance(60)
+                        await asyncio.sleep(0)
+                    await closing
+                finally:
+                    closing.cancel()
 
 
 @asynccontextmanager

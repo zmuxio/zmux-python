@@ -1,7 +1,5 @@
 """A stream open drives cover injection with no timer in the definition."""
 
-import asyncio
-
 import pytest
 from support import with_cover, with_ongoing
 
@@ -50,22 +48,16 @@ async def cover_after_open(
                 definition=STREAM_OPEN_COVER,
                 budget=cover_budget(ceiling, ongoing),
             )
-            send, _recv = await client.open_bi()
+            send, recv = await client.open_bi()
             await send.write(b"x" * 10)
             await send.finish()
             _, s_recv = await server.accept_bi()
             assert await s_recv.read_to_end() == b"x" * 10
-            for _ in range(200):
-                st = client.shaping.stats()
-                if (
-                    st["injection_accepted_requests"]
-                    + st["injection_rejected_requests"]
-                ):
-                    # nothing follows the outcome
-                    await asyncio.sleep(0.05)
-                    return client.shaping.stats()
-                await asyncio.sleep(0.01)
-            return client.shaping.stats()
+            # Let the outcome run through the machine before checking for extra actions.
+            await client.observation.ping()
+            stats = client.shaping.stats()
+            recv.stop(0)
+            return stats
 
 
 async def test_stream_open_injects() -> None:
@@ -114,7 +106,7 @@ async def peer_opened(bidi: bool) -> zmux.shaping.ShapingStats:
                 await s_send.write(b"hi")
                 c_send, c_recv = await client.accept_bi()
                 assert await c_recv.read(2) == b"hi"
-                await asyncio.sleep(0.05)
+                await client.observation.ping()
                 st = client.shaping.stats()
                 assert st["injection_accepted_requests"] == 0, st
                 assert st["injection_rejected_requests"] == 0, st
@@ -127,7 +119,7 @@ async def peer_opened(bidi: bool) -> zmux.shaping.ShapingStats:
                 await s_send.finish()
                 c_recv = await client.accept_uni()
                 assert await c_recv.read_to_end() == b"hi"
-            await asyncio.sleep(0.05)
+            await client.observation.ping()
             return client.shaping.stats()
 
 

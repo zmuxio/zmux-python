@@ -51,14 +51,14 @@ func shape(c *zmux.Conn) {
 	if err != nil {
 		die("def: %v", err)
 	}
-	if err := c.SetShaper(f.Compile(machine.Options{}).Policy()); err != nil {
+	if err := c.Shaping().SetShaper(f.Compile(machine.Options{}).Policy()); err != nil {
 		die("set shaper: %v", err)
 	}
 }
 
 func report(c *zmux.Conn) {
-	st := c.ShapingStats()
-	overhead := c.ShapingReadings().Accounts["ongoing"].ConsumedBytes
+	st := c.Shaping().Stats()
+	overhead := c.Shaping().Readings().Accounts["ongoing"].ConsumedBytes
 	fmt.Printf("STATS extra_bytes=%d clamped=%d faults=%d\n", overhead, st.Clamped, st.Faults)
 	if os.Getenv("SHAPE_DEF") != "" && (overhead == 0 || st.Faults != 0) {
 		die("not shaped")
@@ -75,14 +75,14 @@ func server(ctx context.Context) {
 	if err != nil {
 		die("%v", err)
 	}
-	c, err := zmux.Server(ctx, nc, &zmux.Config{})
+	c, err := zmux.Start(ctx, zmux.NetPipe(nc), zmux.RoleServer, &zmux.Config{})
 	if err != nil {
 		die("%v", err)
 	}
 	shape(c)
 	var wg sync.WaitGroup
 	for range streams {
-		s, err := c.AcceptStream(ctx)
+		s, err := c.AcceptBi(ctx)
 		if err != nil {
 			die("accept: %v", err)
 		}
@@ -94,11 +94,13 @@ func server(ctx context.Context) {
 			if _, err := s.Write(b); err != nil {
 				die("write: %v", err)
 			}
-			s.Close()
+			if err := s.Close(); err != nil {
+				die("close stream: %v", err)
+			}
 		})
 	}
 	wg.Wait()
-	<-c.Context().Done()
+	<-c.Done()
 	report(c)
 	fmt.Println("OK")
 }
@@ -108,7 +110,7 @@ func client(ctx context.Context, addr string) {
 	if err != nil {
 		die("%v", err)
 	}
-	c, err := zmux.Client(ctx, nc, &zmux.Config{})
+	c, err := zmux.Start(ctx, zmux.NetPipe(nc), zmux.RoleClient, &zmux.Config{})
 	if err != nil {
 		die("%v", err)
 	}
@@ -116,14 +118,18 @@ func client(ctx context.Context, addr string) {
 	var wg sync.WaitGroup
 	for i := range streams {
 		wg.Go(func() {
-			s, err := c.OpenStreamSync(ctx)
+			s, err := c.OpenBi(ctx)
 			if err != nil {
 				die("open: %v", err)
 			}
 			p := payload(i)
 			go func() {
-				s.Write(p)
-				s.Close()
+				if _, err := s.Write(p); err != nil {
+					die("write: %v", err)
+				}
+				if err := s.Close(); err != nil {
+					die("close stream: %v", err)
+				}
 			}()
 			b, err := io.ReadAll(s)
 			if err != nil || !bytes.Equal(b, p) {
@@ -132,8 +138,10 @@ func client(ctx context.Context, addr string) {
 		})
 	}
 	wg.Wait()
-	c.Close()
-	<-c.Context().Done()
+	if err := c.Close(); err != nil {
+		die("close session: %v", err)
+	}
+	<-c.Done()
 	report(c)
 	fmt.Println("OK")
 }
