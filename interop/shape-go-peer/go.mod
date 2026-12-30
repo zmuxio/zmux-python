@@ -2,7 +2,7 @@ module github.com/zmuxio/zmux-python/interop/shape-go-peer
 
 go 1.27
 
-require github.com/zmuxio/zmux-go v1.6.23
+require github.com/zmuxio/zmux-go v1.6.24
 
 require (
 	github.com/djylb/netx v0.0.0-20261226232130-18733d09a3cb // indirect
