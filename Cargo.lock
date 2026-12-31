@@ -82,14 +82,14 @@ dependencies = [
  "regex",
  "rustc-hash",
  "shlex",
- "syn 3.0.12",
+ "syn 3.0.14",
 ]
 
 [[package]]
 name = "bitflags"
-version = "2.13.3"
+version = "2.13.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b5a669bcc736fea33ebf6dd91582933f8a3a409fec6b08e0a36d401736a86a6"
+checksum = "c2d47281998f4d2ec3a63acf067df95af90e24463102b0e318f2bc3a979722cf"
 
 [[package]]
 name = "block-buffer"
@@ -331,7 +331,7 @@ checksum = "c6232dd377dcc64799954cbd3a9bb882e9cdc1308ccd87b1c098f1fb2eaf82a8"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.12",
+ "syn 3.0.14",
 ]
 
 [[package]]
@@ -846,7 +846,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "53ad01308a93d9ba66b6b77b596766a6dd1a38a62eecdfc5337bc0d320a13a2e"
 dependencies = [
  "quote",
- "syn 3.0.12",
+ "syn 3.0.14",
 ]
 
 [[package]]
@@ -1106,7 +1106,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "34578cb2432d558ff01ef44f21674a72cdce9992b1ee50048d0f27c8f7ffdf40"
 dependencies = [
  "proc-macro2",
- "syn 3.0.12",
+ "syn 3.0.14",
 ]
 
 [[package]]
@@ -1182,7 +1182,7 @@ dependencies = [
  "proc-macro2",
  "pyo3-macros-backend",
  "quote",
- "syn 3.0.12",
+ "syn 3.0.14",
 ]
 
 [[package]]
@@ -1194,7 +1194,7 @@ dependencies = [
  "heck",
  "proc-macro2",
  "quote",
- "syn 3.0.12",
+ "syn 3.0.14",
 ]
 
 [[package]]
@@ -1446,14 +1446,14 @@ checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.12",
+ "syn 3.0.14",
 ]
 
 [[package]]
 name = "serde_json"
-version = "1.0.157"
+version = "1.0.158"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+checksum = "32677bed4724cf5acfc0a6e253be59bdf934239bd35e0e5f7c67966db69bf39a"
 dependencies = [
  "itoa",
  "memchr",
@@ -1537,9 +1537,9 @@ dependencies = [
 
 [[package]]
 name = "syn"
-version = "3.0.12"
+version = "3.0.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b72eeaa69e2cd64084ba427a92c2838858189ee7942021345e2e5cedf20f3ae5"
+checksum = "eb102dd243519ded5f695c9d8e4dcf10756668fc35e65f6ed224d41b6f616c01"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1554,7 +1554,7 @@ checksum = "901704edd0dfe137f1987838ee4f259e4e063c31371bdb423f7ae38ec6f77f02"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.12",
+ "syn 3.0.14",
 ]
 
 [[package]]
@@ -1565,22 +1565,22 @@ checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 
 [[package]]
 name = "thiserror"
-version = "2.0.27"
+version = "2.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea02127266918ef4da7ab8c4599b7fbd21e7bc6627fc2454b9834b3a17cfb7c6"
+checksum = "4dc5c747d4823c24c0773989248e657999da4f3e6eba09d54d797c5f3f74dced"
 dependencies = [
  "thiserror-impl",
 ]
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.27"
+version = "2.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8affb847cf9e2042115052c2c7103652ebffd3a83225849e2434b0266e7a0e1f"
+checksum = "285a655135c72c8fd80c76908cedb9aeff76faef0b3dc113efee16578a50aa0d"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.12",
+ "syn 3.0.14",
  "unicode-ident",
 ]
 
@@ -1674,7 +1674,7 @@ checksum = "78773a2a397f451582ce068015985c33193cf6dea8b74d2a639fe457b2f07b0e"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.12",
+ "syn 3.0.14",
 ]
 
 [[package]]
@@ -1808,9 +1808,9 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "uuid"
-version = "1.30.0"
+version = "1.30.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22fba122fa19a06b197404c06a270ca3f71336b6be37e3caacbb1f8060bd844b"
+checksum = "d565c3f46bc4b62bdbff868a5e8625e36af4ec6e6f1d95e4a0a224166335fdb7"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",
@@ -1863,7 +1863,7 @@ dependencies = [
  "bumpalo",
  "proc-macro2",
  "quote",
- "syn 3.0.12",
+ "syn 3.0.14",
  "wasm-bindgen-shared",
 ]
 
@@ -2025,7 +2025,7 @@ checksum = "ec8ebde2db3681e8c9980cc27822030e68752690ddfa9473e739aeb4dbde6d71"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.12",
+ "syn 3.0.14",
  "synstructure",
 ]
 
@@ -2066,7 +2066,7 @@ checksum = "f75b4683f6c7f45248d4d64056a24298c6281e0993356d7d1b4a1a962ef10d4a"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.12",
+ "syn 3.0.14",
  "synstructure",
 ]
 
@@ -2106,7 +2106,7 @@ checksum = "c3743ddbf47738d929cd1ae2e199d40d0162979dfe31aef8ae646d2bf00bf97a"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.12",
+ "syn 3.0.14",
 ]
 
 [[package]]
@@ -2117,9 +2117,9 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zmux"
-version = "1.4.14"
+version = "1.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "216a14ece4039fe7724e23e7b73e1bf66690703de0798f65f2574a90b46b9900"
+checksum = "f00c7f45f694614b9c97ce0955dea7df13fbe75ffdef093b4bdd94ea03b9d511"
 dependencies = [
  "aes-gcm",
  "atomic-waker",
@@ -2140,9 +2140,9 @@ dependencies = [
 
 [[package]]
 name = "zmux-h3"
-version = "1.4.14"
+version = "1.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3fa18a8fe085442b61e6b44392c76a4e9937aead1775bd184c4d21929f0d41c5"
+checksum = "339383ad13caf97026eccb544b9d49ea239e79e87155ba6980533bae601ff01d"
 dependencies = [
  "bytes",
  "h3",
@@ -2156,9 +2156,9 @@ dependencies = [
 
 [[package]]
 name = "zmux-http"
-version = "1.4.14"
+version = "1.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83c9cd2d614b8ed0a2ad70bb55c021b53f96523e9d21dee4e34998e4c1bfce6b"
+checksum = "599b8438feb03d1df24e75574709953ac58e01c1411f3224c35ab9a2a2f5580f"
 dependencies = [
  "atomic-waker",
  "base64",
@@ -2176,9 +2176,9 @@ dependencies = [
 
 [[package]]
 name = "zmux-http-head"
-version = "1.4.14"
+version = "1.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a44c7b973c380b2388c604a7c6e8d2db2ed4293069c40f9487d889b34344242a"
+checksum = "b7ab4fa5369d26784ad094d71ffa6e3e5e47fb79acee8f6056954e1475a5286c"
 dependencies = [
  "http",
  "zmux",
@@ -2186,7 +2186,7 @@ dependencies = [
 
 [[package]]
 name = "zmux-python"
-version = "0.5.13"
+version = "0.5.14"
 dependencies = [
  "bytes",
  "http",
@@ -2210,9 +2210,9 @@ dependencies = [
 
 [[package]]
 name = "zmux-quinn"
-version = "1.4.14"
+version = "1.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "92cffd50406dc8d18c412be69e5cd5a0959cc2f386345f730e1f6626b3cddab1"
+checksum = "1fe881825a1c46cae5087d046fc35ddcd97835c8b64fdeff8a3cb6baec1c91c5"
 dependencies = [
  "bytes",
  "quinn",
@@ -2223,9 +2223,9 @@ dependencies = [
 
 [[package]]
 name = "zmux-rustls"
-version = "1.4.14"
+version = "1.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b7beeeeb38b856de1db1b57f05070d36cd24e007ed6dc33a9336d793ebe5e7f"
+checksum = "b052b5152c3d4951af86c0a14b25030f6661fa7db6c9401e88e65dbafa79bdca"
 dependencies = [
  "tokio",
  "tokio-rustls",
@@ -2234,9 +2234,9 @@ dependencies = [
 
 [[package]]
 name = "zmux-seal"
-version = "1.4.14"
+version = "1.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1cc2abce131fce86abf18a936aaaf269f494fd05bf27fe7e873df159f9918ac"
+checksum = "f9b75df9addeb41c9422d020d6d2f92ceca8327ddab3c8e59c8de86c37ab9a9a"
 dependencies = [
  "tokio",
  "zmux",
@@ -2245,9 +2245,9 @@ dependencies = [
 
 [[package]]
 name = "zmux-seal-proto"
-version = "1.4.14"
+version = "1.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e9a5897658d065ee63bfa44854f49b89a9e1194534bd8e618a480d9c02a78f7"
+checksum = "877567ecbeb9432c0077df7267e0d62bf6fb8a8b0982bba37dd93fd8146eeb85"
 dependencies = [
  "libcrux-ml-dsa",
  "zmux",
@@ -2255,9 +2255,9 @@ dependencies = [
 
 [[package]]
 name = "zmux-shaping"
-version = "1.4.14"
+version = "1.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d047d6097e2df3045dbfffd61576c666e0a023f07ac64cb8fcf6378dcf9ab09"
+checksum = "b5d6749355a295b74f99d3bb5dd8c94a051a8e6305480e0132bc69fc76454514"
 dependencies = [
  "getrandom 0.4.4",
  "rand_chacha",
@@ -2266,9 +2266,9 @@ dependencies = [
 
 [[package]]
 name = "zmux-websocket"
-version = "1.4.14"
+version = "1.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f0e07cecdf6b496f3f885d43d948bda2902f2e5286cee9abf210111acc8a5222"
+checksum = "d8e3c637eb035b559bf8850862dbf595cea64155236164ad92cb2bcca120175f"
 dependencies = [
  "futures-util",
  "httparse",
@@ -2284,9 +2284,9 @@ dependencies = [
 
 [[package]]
 name = "zmux-webtransport"
-version = "1.4.14"
+version = "1.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e97a7dd82729ad7bfa9e5348cc91584f03da0b5af502c0a314227a25a8476671"
+checksum = "5a0233724ab91bdb05dcee2ba9d962a47066d698fc6f2ea3a42cd38737399598"
 dependencies = [
  "bytes",
  "futures-util",
